@@ -38,6 +38,7 @@ jobs:
         working-directory: ipados
         run: |
           swiftc -swift-version 5 \
+            Sources/Video/RenderSubmissionGate.swift \
             Sources/Video/HEVCAnnexBParser.swift \
             Sources/Video/DualStreamFramePairer.swift \
             Tests/StreamReadinessTests.swift \

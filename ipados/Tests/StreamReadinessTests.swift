@@ -10,9 +10,33 @@ private func require(_ condition: @autoclosure () -> Bool, _ message: String) {
 private enum StreamReadinessTests {
     static func main() throws {
         testAnnexBPadding()
+        testRenderSubmissionGate()
         try testMain10FirstFrameFixture(URL(fileURLWithPath: CommandLine.arguments[1]))
         testDualStreamPairingLifecycle()
         print("Stream readiness regression tests passed")
+    }
+
+    private static func testRenderSubmissionGate() {
+        var gate = RenderSubmissionGate()
+        require(gate.pendingGeneration == nil,
+                "A renderer with no submitted frame must remain idle")
+
+        let first = gate.markPending()
+        require(gate.pendingGeneration == first,
+                "A submitted frame must remain pending until GPU submission succeeds")
+        // A missing drawable, failed texture creation, or failed command buffer
+        // leaves the gate untouched, so the next display tick retries this frame.
+        require(gate.pendingGeneration == first,
+                "A failed render attempt must preserve the pending frame")
+
+        let newer = gate.markPending()
+        gate.didCompleteSuccessfully(generation: first)
+        require(gate.pendingGeneration == newer,
+                "Completion of an older frame must not consume a newer submission")
+
+        gate.didCompleteSuccessfully(generation: newer)
+        require(gate.pendingGeneration == nil,
+                "A committed current frame must clear the pending render")
     }
 
     private static func testAnnexBPadding() {

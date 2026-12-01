@@ -22,12 +22,13 @@ final class MetalVideoRenderer {
     private weak var metalLayer: CAMetalLayer?
 
     private let frameLock = NSLock()
+    private var inFlightGenerations = Set<UInt64>()
     private var latestBaseBuffer: CVPixelBuffer?
     private var latestChromaBuffer: CVPixelBuffer?
     private var latestColorSpace: TxdrColorSpace = .displayP3Sdr
     private var latestChromaMode: TxdrChromaMode = .yuv420
     private var latestFullRange: Bool = false
-    private var hasNewFrame: Bool = false
+    private var renderSubmissionGate = RenderSubmissionGate()
     private var oledBlackMode: Bool = false
     private var oledPixelShiftEnabled: Bool = false
     private var shiftCounter: UInt64 = 0
@@ -88,7 +89,7 @@ final class MetalVideoRenderer {
     func setOledBlack(_ enabled: Bool) {
         frameLock.lock()
         oledBlackMode = enabled
-        hasNewFrame = true
+        _ = renderSubmissionGate.markPending()
         frameLock.unlock()
     }
 
@@ -111,7 +112,7 @@ final class MetalVideoRenderer {
         latestColorSpace = colorSpace
         latestChromaMode = chromaMode
         latestFullRange = fullRange
-        hasNewFrame = true
+        _ = renderSubmissionGate.markPending()
         frameLock.unlock()
     }
 
@@ -119,7 +120,8 @@ final class MetalVideoRenderer {
         guard let layer = metalLayer, let cache = textureCache else { return }
 
         frameLock.lock()
-        let shouldRender = hasNewFrame || oledBlackMode
+        let generation = renderSubmissionGate.pendingGeneration
+        let shouldRender = generation.map { !inFlightGenerations.contains($0) } ?? false
         let baseBuf = latestBaseBuffer
         let chromaBuf = latestChromaBuffer
         let cs = latestColorSpace
@@ -127,17 +129,18 @@ final class MetalVideoRenderer {
         let fr = latestFullRange
         let isBlack = oledBlackMode
         let shiftOn = oledPixelShiftEnabled
-        hasNewFrame = false
         frameLock.unlock()
 
         guard shouldRender else { return }
         if !isBlack && baseBuf == nil { return }
 
-        let startUs = MonotonicClock.nowMicros()
+        let renderStart = CACurrentMediaTime()
 
         autoreleasepool {
             guard let drawable = layer.nextDrawable(),
                   let cmdBuf = commandQueue.makeCommandBuffer() else { return }
+
+            var cvMetalTextures: [CVMetalTexture] = []
 
             let rpd = MTLRenderPassDescriptor()
             rpd.colorAttachments[0].texture = drawable.texture
@@ -166,35 +169,68 @@ final class MetalVideoRenderer {
             }
 
             if !isBlack, let base = baseBuf {
-                guard let texY = makeTexture(from: base, planeIndex: 0, cache: cache),
-                      let texUV = makeTexture(from: base, planeIndex: 1, cache: cache) else {
+                guard let y = makeTexture(from: base, planeIndex: 0, cache: cache),
+                      let uv = makeTexture(from: base, planeIndex: 1, cache: cache) else {
                     enc.endEncoding()
                     return
                 }
-                enc.setFragmentTexture(texY, index: 0)
-                enc.setFragmentTexture(texUV, index: 1)
-                if uniforms.chromaMode == 1, let cBuf = chromaBuf,
-                   let texC = makeTexture(from: cBuf, planeIndex: 0, cache: cache) {
-                    enc.setFragmentTexture(texC, index: 2)
+                cvMetalTextures.append(contentsOf: [y.cvTexture, uv.cvTexture])
+                enc.setFragmentTexture(y.texture, index: 0)
+                enc.setFragmentTexture(uv.texture, index: 1)
+                if uniforms.chromaMode == 1, let cBuf = chromaBuf {
+                    guard let chroma = makeTexture(from: cBuf, planeIndex: 0, cache: cache) else {
+                        enc.endEncoding()
+                        return
+                    }
+                    cvMetalTextures.append(chroma.cvTexture)
+                    enc.setFragmentTexture(chroma.texture, index: 2)
                 } else {
-                    enc.setFragmentTexture(texY, index: 2)
+                    enc.setFragmentTexture(y.texture, index: 2)
                 }
             }
 
-            enc.setFragmentBytes(&uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            if !isBlack {
+                enc.setFragmentBytes(&uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
             enc.endEncoding()
 
+            if let generation {
+                frameLock.lock()
+                guard renderSubmissionGate.pendingGeneration == generation else {
+                    frameLock.unlock()
+                    return
+                }
+                inFlightGenerations.insert(generation)
+                frameLock.unlock()
+            }
+
+            if !isBlack {
+                drawable.addPresentedHandler { [weak self] presented in
+                    guard presented.presentedTime >= renderStart else { return }
+                    let us = min((presented.presentedTime - renderStart) * 1_000_000, Double(UInt32.max))
+                    self?.onFramePresented?(UInt32(us))
+                }
+            }
             cmdBuf.present(drawable)
-            cmdBuf.addCompletedHandler { [weak self] _ in
-                let elapsed = UInt32(min(UInt64(UInt32.max), MonotonicClock.nowMicros() &- startUs))
-                self?.onFramePresented?(elapsed)
+            cmdBuf.addCompletedHandler { [weak self, cvMetalTextures] completedBuffer in
+                _ = cvMetalTextures // Retain CoreVideo wrappers until GPU work completes.
+                guard let self else { return }
+                self.frameLock.lock()
+                if let generation {
+                    self.inFlightGenerations.remove(generation)
+                }
+                if completedBuffer.status == .completed, let generation {
+                    self.renderSubmissionGate.didCompleteSuccessfully(generation: generation)
+                }
+                self.frameLock.unlock()
+
             }
             cmdBuf.commit()
         }
     }
 
-    private func makeTexture(from pixelBuffer: CVPixelBuffer, planeIndex: Int, cache: CVMetalTextureCache) -> MTLTexture? {
+    private func makeTexture(from pixelBuffer: CVPixelBuffer, planeIndex: Int, cache: CVMetalTextureCache) -> (texture: MTLTexture, cvTexture: CVMetalTexture)? {
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
         let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, planeIndex)
         let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, planeIndex)
@@ -221,6 +257,7 @@ final class MetalVideoRenderer {
             &cvTex
         )
         guard status == kCVReturnSuccess, let cvTex else { return nil }
-        return CVMetalTextureGetTexture(cvTex)
+        guard let texture = CVMetalTextureGetTexture(cvTex) else { return nil }
+        return (texture, cvTex)
     }
 }

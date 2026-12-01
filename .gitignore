@@ -1,0 +1,33 @@
+# Build outputs
+windows/build/
+windows/out/
+windows/third_party/downloads/
+windows/vdd/downloaded/
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+!windows/third_party/webview2/build/native/x64/WebView2LoaderStatic.lib
+*.exp
+*.ilk
+*.log
+*.pfx
+*.cer
+*.pvk
+
+# Keep archived release metadata & notes tracked; large local binaries ignored by default unless explicitly added
+releases/*/binaries/
+
+# macOS / Xcode
+.DS_Store
+ipados/*.xcodeproj/
+ipados/DerivedData/
+ipados/build/
+*.ipa
+
+# IDE
+.vs/
+.vscode/
+.idea/
+CMakeUserPresets.json

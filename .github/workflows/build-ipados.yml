@@ -1,0 +1,90 @@
+name: Build iPadOS Unsigned IPA
+
+on:
+  pull_request:
+    paths:
+      - "ipados/**"
+      - "protocol/**"
+      - ".github/workflows/build-ipados.yml"
+  push:
+    branches: [ "main" ]
+    paths:
+      - "ipados/**"
+      - "protocol/**"
+      - ".github/workflows/build-ipados.yml"
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: "Release version label (e.g. v0.1.0-alpha)"
+        required: false
+        default: "v0.1.0-alpha"
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipados-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Run stream readiness regression tests
+        working-directory: ipados
+        run: |
+          swiftc -swift-version 5 \
+            Sources/Video/HEVCAnnexBParser.swift \
+            Sources/Video/DualStreamFramePairer.swift \
+            Tests/StreamReadinessTests.swift \
+            -o "$RUNNER_TEMP/stream-readiness-tests"
+          "$RUNNER_TEMP/stream-readiness-tests" Tests/Fixtures/first-frame-main10.hevc
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ipados
+        run: xcodegen generate
+
+      - name: Compile unsigned iPadOS app
+        working-directory: ipados
+        run: |
+          xcodebuild \
+            -project TetherXDR.xcodeproj \
+            -scheme TetherXDR \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath ./DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO
+
+      - name: Package unsigned IPA
+        if: github.event_name != 'pull_request'
+        working-directory: ipados
+        run: |
+          rm -rf Payload TetherXDR-iPad-unsigned.ipa
+          mkdir -p Payload
+          APP_PATH=$(find ./DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: Built .app bundle not found!"
+            exit 1
+          fi
+          cp -R "$APP_PATH" Payload/
+          zip -qry TetherXDR-iPad-unsigned.ipa Payload
+          ls -lh TetherXDR-iPad-unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TetherXDR-iPad-unsigned-${{ github.event.inputs.version_tag || 'latest' }}
+          path: ipados/TetherXDR-iPad-unsigned.ipa
+          retention-days: 30

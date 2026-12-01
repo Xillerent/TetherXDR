@@ -1,0 +1,473 @@
+import UIKit
+import QuartzCore
+
+final class TelemetryState {
+    var connected: Bool = false
+    var statusText: String = "Waiting for Wired Connection"
+    var transportLabel: String = "USB / Wired"
+    var width: UInt16 = 2420
+    var height: UInt16 = 1668
+    var refreshHz: UInt16 = 120
+    var chromaMode: TxdrChromaMode = .yuv420
+    var colorSpace: TxdrColorSpace = .displayP3Sdr
+    var isHardwareDecode: Bool = true
+    var fps: Double = 0
+    var bitrateMbps: Double = 0
+    var captureMs: Double = 0
+    var convertMs: Double = 0
+    var encodeMs: Double = 0
+    var transferMs: Double = 0
+    var decodeMs: Double = 0
+    var renderMs: Double = 0
+    var totalMs: Double { captureMs + convertMs + encodeMs + transferMs + decodeMs + renderMs }
+}
+
+final class DisplayViewController: UIViewController {
+    private let metalTouchView = DisplayMetalTouchView()
+    private let renderer = MetalVideoRenderer()
+    private let decoder = DualVideoDecoderCoordinator()
+    private let server = WiredStreamServer()
+    private let audioPlayer = LowLatencyAudioPlayer()
+    private let decodeQueue = DispatchQueue(label: "com.tetherxdr.decode", qos: .userInteractive)
+
+    private var displayLink: CADisplayLink?
+    private var hudTimer: Timer?
+    private let telemetry = TelemetryState()
+    private let statsLock = NSLock()
+    private var presentedFramesInWindow: Int = 0
+    private var lastRenderUs: UInt32 = 0
+    private var lastDecodeUs: UInt32 = 0
+    private var lastTransferUs: UInt32 = 0
+    private var lastVideoFrameTime: CFTimeInterval = CACurrentMediaTime()
+
+    // UI Preferences
+    private var isChinese: Bool = true
+    private var hudVisible: Bool = true
+    private var oledProtectEnabled: Bool = true
+    private var oledIdleTimeoutSec: TimeInterval = 300 // 5 minutes idle -> pure black OLED protect
+    private var isOledBlackActive: Bool = false
+
+    // Overlay Views
+    private let idleCard = UIView()
+    private let idleTitleLabel = UILabel()
+    private let idleSubLabel = UILabel()
+    private let hudContainer = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+    private let hudLabel = UILabel()
+    private let pillButton = UIButton(type: .system)
+    private let settingsPanel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
+    private var settingsVisible = false
+
+    override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        setupMetalView()
+        setupOverlays()
+        setupBindings()
+        startDisplayLink()
+        startHudTimer()
+        server.startListening()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        metalTouchView.frame = view.bounds
+        let scale = view.window?.screen.nativeScale ?? UIScreen.main.nativeScale
+        renderer?.updateDrawableSize(bounds: view.bounds, scale: scale)
+    }
+
+    deinit {
+        displayLink?.invalidate()
+        hudTimer?.invalidate()
+        server.stop()
+        audioPlayer.stop()
+    }
+
+    private func setupMetalView() {
+        metalTouchView.frame = view.bounds
+        metalTouchView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(metalTouchView)
+        renderer?.attach(to: metalTouchView.metalLayer)
+    }
+
+    private func setupOverlays() {
+        // Standby / Waiting Card
+        idleCard.backgroundColor = UIColor(white: 0.08, alpha: 0.92)
+        idleCard.layer.cornerRadius = 20
+        idleCard.layer.borderWidth = 1
+        idleCard.layer.borderColor = UIColor(white: 1.0, alpha: 0.14).cgColor
+        idleCard.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(idleCard)
+
+        idleTitleLabel.font = .systemFont(ofSize: 28, weight: .bold)
+        idleTitleLabel.textColor = .white
+        idleTitleLabel.textAlignment = .center
+        idleTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        idleSubLabel.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
+        idleSubLabel.textColor = UIColor(white: 0.78, alpha: 1.0)
+        idleSubLabel.numberOfLines = 0
+        idleSubLabel.textAlignment = .center
+        idleSubLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        idleCard.addSubview(idleTitleLabel)
+        idleCard.addSubview(idleSubLabel)
+
+        NSLayoutConstraint.activate([
+            idleCard.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            idleCard.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            idleCard.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
+            idleTitleLabel.topAnchor.constraint(equalTo: idleCard.topAnchor, constant: 28),
+            idleTitleLabel.leadingAnchor.constraint(equalTo: idleCard.leadingAnchor, constant: 32),
+            idleTitleLabel.trailingAnchor.constraint(equalTo: idleCard.trailingAnchor, constant: -32),
+            idleSubLabel.topAnchor.constraint(equalTo: idleTitleLabel.bottomAnchor, constant: 14),
+            idleSubLabel.leadingAnchor.constraint(equalTo: idleCard.leadingAnchor, constant: 32),
+            idleSubLabel.trailingAnchor.constraint(equalTo: idleCard.trailingAnchor, constant: -32),
+            idleSubLabel.bottomAnchor.constraint(equalTo: idleCard.bottomAnchor, constant: -28)
+        ])
+
+        // Compact Performance HUD (top-left)
+        hudContainer.layer.cornerRadius = 12
+        hudContainer.clipsToBounds = true
+        hudContainer.layer.borderWidth = 0.5
+        hudContainer.layer.borderColor = UIColor(white: 1.0, alpha: 0.18).cgColor
+        hudContainer.translatesAutoresizingMaskIntoConstraints = false
+        hudContainer.isUserInteractionEnabled = false
+        view.addSubview(hudContainer)
+
+        hudLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .medium)
+        hudLabel.textColor = UIColor(red: 0.85, green: 0.96, blue: 1.0, alpha: 1.0)
+        hudLabel.numberOfLines = 0
+        hudLabel.translatesAutoresizingMaskIntoConstraints = false
+        hudContainer.contentView.addSubview(hudLabel)
+
+        NSLayoutConstraint.activate([
+            hudContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            hudContainer.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            hudLabel.topAnchor.constraint(equalTo: hudContainer.contentView.topAnchor, constant: 8),
+            hudLabel.bottomAnchor.constraint(equalTo: hudContainer.contentView.bottomAnchor, constant: -8),
+            hudLabel.leadingAnchor.constraint(equalTo: hudContainer.contentView.leadingAnchor, constant: 10),
+            hudLabel.trailingAnchor.constraint(equalTo: hudContainer.contentView.trailingAnchor, constant: -10)
+        ])
+
+        // Subtle Floating Control Pill (top-right)
+        pillButton.setTitle("XDR", for: .normal)
+        pillButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+        pillButton.tintColor = UIColor(white: 1.0, alpha: 0.85)
+        pillButton.backgroundColor = UIColor(white: 0.1, alpha: 0.55)
+        pillButton.layer.cornerRadius = 14
+        pillButton.layer.borderWidth = 0.5
+        pillButton.layer.borderColor = UIColor(white: 1.0, alpha: 0.2).cgColor
+        pillButton.translatesAutoresizingMaskIntoConstraints = false
+        pillButton.addTarget(self, action: #selector(toggleSettingsPanel), for: .touchUpInside)
+        view.addSubview(pillButton)
+
+        NSLayoutConstraint.activate([
+            pillButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            pillButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            pillButton.widthAnchor.constraint(equalToConstant: 52),
+            pillButton.heightAnchor.constraint(equalToConstant: 28)
+        ])
+
+        // Quick Settings Drawer
+        settingsPanel.layer.cornerRadius = 16
+        settingsPanel.clipsToBounds = true
+        settingsPanel.isHidden = true
+        settingsPanel.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(settingsPanel)
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        settingsPanel.contentView.addSubview(stack)
+
+        stack.addArrangedSubview(makeActionButton(tag: 1, title: "HUD 性能浮窗：开 / 关"))
+        stack.addArrangedSubview(makeActionButton(tag: 2, title: "防误触 (Palm Rejection)：开 / 关"))
+        stack.addArrangedSubview(makeActionButton(tag: 3, title: "OLED 烧屏护屏：开 / 关"))
+        stack.addArrangedSubview(makeActionButton(tag: 4, title: "请求刷新关键帧 (IDR)"))
+        stack.addArrangedSubview(makeActionButton(tag: 5, title: "语言切换：中文 / English"))
+
+        NSLayoutConstraint.activate([
+            settingsPanel.topAnchor.constraint(equalTo: pillButton.bottomAnchor, constant: 8),
+            settingsPanel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            settingsPanel.widthAnchor.constraint(equalToConstant: 250),
+            stack.topAnchor.constraint(equalTo: settingsPanel.contentView.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: settingsPanel.contentView.bottomAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: settingsPanel.contentView.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: settingsPanel.contentView.trailingAnchor, constant: -12)
+        ])
+
+        refreshLocalizedTexts()
+    }
+
+    private func makeActionButton(tag: Int, title: String) -> UIButton {
+        let btn = UIButton(type: .system)
+        btn.tag = tag
+        btn.setTitle(title, for: .normal)
+        btn.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
+        btn.tintColor = .white
+        btn.backgroundColor = UIColor(white: 1.0, alpha: 0.12)
+        btn.layer.cornerRadius = 10
+        btn.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        btn.addTarget(self, action: #selector(handleSettingButton(_:)), for: .touchUpInside)
+        return btn
+    }
+
+    @objc private func toggleSettingsPanel() {
+        settingsVisible.toggle()
+        settingsPanel.isHidden = !settingsVisible
+    }
+
+    @objc private func handleSettingButton(_ sender: UIButton) {
+        switch sender.tag {
+        case 1:
+            hudVisible.toggle()
+            hudContainer.isHidden = !hudVisible
+        case 2:
+            metalTouchView.palmRejectionEnabled.toggle()
+        case 3:
+            oledProtectEnabled.toggle()
+            if !oledProtectEnabled {
+                isOledBlackActive = false
+                renderer?.setOledBlack(false)
+            }
+        case 4:
+            server.sendKeyframeRequest()
+        case 5:
+            isChinese.toggle()
+            refreshLocalizedTexts()
+        default:
+            break
+        }
+    }
+
+    private func setupBindings() {
+        metalTouchView.onToggleHudGesture = { [weak self] in
+            guard let self else { return }
+            self.hudVisible.toggle()
+            self.hudContainer.isHidden = !self.hudVisible
+        }
+
+        metalTouchView.onPenEvent = { [weak self] ev in
+            self?.wakeFromOledBlack()
+            self?.server.sendPenEvent(ev)
+        }
+
+        metalTouchView.onTouchBatch = { [weak self] pts, palm in
+            self?.wakeFromOledBlack()
+            self?.server.sendTouchBatch(pts, palmRejected: palm)
+        }
+
+        renderer?.onFramePresented = { [weak self] renderUs in
+            guard let self else { return }
+            self.statsLock.lock()
+            self.presentedFramesInWindow += 1
+            self.lastRenderUs = renderUs
+            self.statsLock.unlock()
+        }
+
+        server.onConnectionStateChanged = { [weak self] connected, msg in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.telemetry.connected = connected
+                self.telemetry.statusText = msg
+                self.idleCard.isHidden = connected
+                if !connected {
+                    // Keep VideoToolbox session teardown ordered with packet decoding.
+                    self.decodeQueue.async { [weak self] in
+                        self?.decoder.reset()
+                    }
+                    self.audioPlayer.stop()
+                    self.isOledBlackActive = false
+                    self.renderer?.setOledBlack(false)
+                }
+                self.refreshLocalizedTexts()
+            }
+        }
+
+        server.onHelloAck = { [weak self] ack in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.telemetry.width = ack.streamWidth
+                self.telemetry.height = ack.streamHeight
+                self.telemetry.refreshHz = ack.refreshHz
+                self.telemetry.chromaMode = ack.chromaMode
+                self.telemetry.colorSpace = ack.colorSpace
+                self.telemetry.transportLabel = (ack.transportActive == 2) ? "Wired NIC" : "USB usbmuxd"
+            }
+        }
+
+        server.onVideoPacket = { [weak self] meta, payload, transferUs in
+            guard let self else { return }
+            self.decodeQueue.async {
+                self.decoder.processVideoPacket(meta: meta, payload: payload) { baseBuf, chromaBuf, frameMeta, decodeUs in
+                    self.lastVideoFrameTime = CACurrentMediaTime()
+                    if self.isOledBlackActive {
+                        self.isOledBlackActive = false
+                        self.renderer?.setOledBlack(false)
+                    }
+                    self.renderer?.submitFrame(
+                        baseBuffer: baseBuf,
+                        chromaBuffer: chromaBuf,
+                        colorSpace: frameMeta.colorSpace,
+                        chromaMode: frameMeta.chromaMode,
+                        fullRange: frameMeta.flags.contains(.fullRange)
+                    )
+                    self.statsLock.lock()
+                    self.lastDecodeUs = decodeUs
+                    self.lastTransferUs = transferUs
+                    self.telemetry.captureMs = Double(frameMeta.captureUs) / 1000.0
+                    self.telemetry.convertMs = Double(frameMeta.convertUs) / 1000.0
+                    self.telemetry.encodeMs = Double(frameMeta.encodeUs) / 1000.0
+                    self.telemetry.transferMs = Double(transferUs) / 1000.0
+                    self.telemetry.decodeMs = Double(decodeUs) / 1000.0
+                    self.telemetry.bitrateMbps = Double(frameMeta.bitrateKbps) / 1000.0
+                    self.telemetry.isHardwareDecode = self.decoder.isHardwareAccelerated
+                    self.telemetry.colorSpace = frameMeta.colorSpace
+                    self.telemetry.chromaMode = frameMeta.chromaMode
+                    self.statsLock.unlock()
+                }
+            }
+        }
+
+        server.onAudioPacket = { [weak self] _, pcm in
+            self?.audioPlayer.enqueuePCM(pcm)
+        }
+
+        server.onDisplayState = { [weak self] state in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if state == .pcLockedOrSleep || state == .idleOledBlack {
+                    if self.oledProtectEnabled {
+                        self.isOledBlackActive = true
+                        self.renderer?.setOledBlack(true)
+                    }
+                } else if state == .active {
+                    self.wakeFromOledBlack()
+                }
+            }
+        }
+    }
+
+    private func wakeFromOledBlack() {
+        if isOledBlackActive {
+            isOledBlackActive = false
+            renderer?.setOledBlack(false)
+        }
+    }
+
+    private func startDisplayLink() {
+        let link = CADisplayLink(target: self, selector: #selector(onVSync))
+        // Force ProMotion 120Hz cadence on 11-inch iPad Pro (2025, M5)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    @objc private func onVSync() {
+        renderer?.renderOnVSync(screen: view.window?.screen ?? UIScreen.main)
+    }
+
+    private func startHudTimer() {
+        hudTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.statsLock.lock()
+            let fps = Double(self.presentedFramesInWindow) * 2.0
+            self.presentedFramesInWindow = 0
+            let renderUs = self.lastRenderUs
+            let decodeUs = self.lastDecodeUs
+            let transferUs = self.lastTransferUs
+            self.telemetry.fps = fps
+            self.telemetry.renderMs = Double(renderUs) / 1000.0
+            let isHw = self.telemetry.isHardwareDecode
+            self.statsLock.unlock()
+
+            if self.telemetry.connected {
+                let stats = TxdrClientStats(
+                    fps: Float(fps),
+                    decodeUs: decodeUs,
+                    renderUs: renderUs,
+                    transferUs: transferUs,
+                    droppedFrames: 0,
+                    decoderIsHw: isHw ? 1 : 0,
+                    thermalState: UInt8(ProcessInfo.processInfo.thermalState.rawValue)
+                )
+                self.server.sendClientStats(stats)
+
+                // Client-side OLED burn-in safety if stream freezes/idles
+                if self.oledProtectEnabled && !self.isOledBlackActive {
+                    if CACurrentMediaTime() - self.lastVideoFrameTime > self.oledIdleTimeoutSec {
+                        self.isOledBlackActive = true
+                        self.renderer?.setOledBlack(true)
+                    }
+                }
+            }
+            self.updateHudLabel()
+        }
+    }
+
+    private func refreshLocalizedTexts() {
+        let native = UIScreen.main.nativeBounds
+        let w = Int(max(native.width, native.height))
+        let h = Int(min(native.width, native.height))
+        let hz = UIScreen.main.maximumFramesPerSecond
+        if isChinese {
+            idleTitleLabel.text = "TetherXDR · 等待有线连接"
+            idleSubLabel.text = """
+            已就绪（原生 \(w)×\(h) @ \(hz)Hz · Ultra Retina XDR）
+            请用雷电 5 / USB 3.2 数据线连接 Windows 电脑并启动 TetherXDR。
+            三指双击可随时开关性能悬浮窗，右上角 XDR 按钮可调整护屏与防误触。
+            当前状态：\(telemetry.statusText)
+            """
+        } else {
+            idleTitleLabel.text = "TetherXDR · Ready for Wired Link"
+            idleSubLabel.text = """
+            Native \(w)×\(h) @ \(hz)Hz · Ultra Retina XDR
+            Connect your Windows PC with USB-C / Thunderbolt cable and launch TetherXDR.
+            3-finger double-tap toggles HUD · Tap XDR pill for OLED & Palm settings.
+            Status: \(telemetry.statusText)
+            """
+        }
+        updateHudLabel()
+    }
+
+    private func updateHudLabel() {
+        guard hudVisible else { return }
+        if !telemetry.connected {
+            hudLabel.text = isChinese ? "TetherXDR | 待机监听 :27420" : "TetherXDR | Listening :27420"
+            return
+        }
+        let chromaStr = (telemetry.chromaMode == .dualHw444BaseY || telemetry.chromaMode == .dualHw444ChromaUV) ? "4:4:4" : "4:2:0"
+        let colorStr: String
+        switch telemetry.colorSpace {
+        case .srgbRec709: colorStr = "sRGB"
+        case .displayP3Sdr: colorStr = "10b P3"
+        case .bt2020PqHdr10: colorStr = "HDR10"
+        }
+        let decTag = telemetry.isHardwareDecode ? "HW" : "SW"
+
+        if isChinese {
+            hudLabel.text = String(
+                format: "%.0f FPS | %dx%d %@ %@ | %@ %.0f Mbps [%@]\n采集 %.1f | 转换 %.1f | 编码 %.1f | 传输 %.1f | 解码 %.1f | 渲染 %.1f | 总 %.1f ms",
+                telemetry.fps, telemetry.width, telemetry.height, colorStr, chromaStr,
+                telemetry.transportLabel, telemetry.bitrateMbps, decTag,
+                telemetry.captureMs, telemetry.convertMs, telemetry.encodeMs,
+                telemetry.transferMs, telemetry.decodeMs, telemetry.renderMs, telemetry.totalMs
+            )
+        } else {
+            hudLabel.text = String(
+                format: "%.0f FPS | %dx%d %@ %@ | %@ %.0f Mbps [%@]\nCap %.1f | Conv %.1f | Enc %.1f | Net %.1f | Dec %.1f | Ren %.1f | Tot %.1f ms",
+                telemetry.fps, telemetry.width, telemetry.height, colorStr, chromaStr,
+                telemetry.transportLabel, telemetry.bitrateMbps, decTag,
+                telemetry.captureMs, telemetry.convertMs, telemetry.encodeMs,
+                telemetry.transferMs, telemetry.decodeMs, telemetry.renderMs, telemetry.totalMs
+            )
+        }
+    }
+}

@@ -1,0 +1,246 @@
+import UIKit
+import QuartzCore
+
+/// Full-screen Metal display surface + 240Hz Apple Pencil Pro & 10-finger multi-touch capture.
+final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
+    override class var layerClass: AnyClass { CAMetalLayer.self }
+    var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
+
+    var palmRejectionEnabled: Bool = true
+    var squeezeAction: UInt32 = 2     // 2=RightClick (customizable)
+    var doubleTapAction: UInt32 = 1   // 1=ToggleEraser (customizable)
+    var onPenEvent: ((TxdrPenEvent) -> Void)?
+    var onTouchBatch: (([TxdrTouchPoint], Bool) -> Void)?
+    var onToggleHudGesture: (() -> Void)?
+
+    private var activeFingerMap: [ObjectIdentifier: UInt32] = [:]
+    private var nextFingerId: UInt32 = 1
+    private var isPencilActiveOrHovering: Bool = false
+    private var lastPencilTime: CFTimeInterval = 0
+    private var isEraserToggled: Bool = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        commonSetup()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        commonSetup()
+    }
+
+    private func commonSetup() {
+        backgroundColor = .black
+        isMultipleTouchEnabled = true
+        isExclusiveTouch = true
+        contentScaleFactor = UIScreen.main.nativeScale
+
+        // Apple Pencil Pro Hover (altitude, azimuth, rollAngle, zOffset)
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        addGestureRecognizer(hover)
+
+        // Apple Pencil Pro Squeeze & Double-Tap interaction
+        let pencilInteraction = UIPencilInteraction()
+        pencilInteraction.delegate = self
+        addInteraction(pencilInteraction)
+
+        // Three-finger double-tap to toggle HUD / settings panel cleanly without colliding with 1-2 finger canvas gestures
+        let hudTap = UITapGestureRecognizer(target: self, action: #selector(handleHudToggleTap))
+        hudTap.numberOfTouchesRequired = 3
+        hudTap.numberOfTapsRequired = 2
+        hudTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        addGestureRecognizer(hudTap)
+    }
+
+    @objc private func handleHudToggleTap() {
+        onToggleHudGesture?()
+    }
+
+    // MARK: - Apple Pencil Pro Hover
+    @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
+        let loc = recognizer.location(in: self)
+        let norm = normalize(point: loc)
+        let alt = Float(recognizer.altitudeAngle)
+        let azVec = recognizer.azimuthUnitVector(in: self)
+        let (tiltX, tiltY) = computeTiltDegrees(altitude: alt, azVec: azVec)
+        let rollDeg = normalizedDegrees(Float(recognizer.rollAngle) * 180.0 / .pi)
+        let zVal = Float(recognizer.zOffset)
+
+        let state: UInt16
+        switch recognizer.state {
+        case .began, .changed:
+            isPencilActiveOrHovering = true
+            lastPencilTime = CACurrentMediaTime()
+            state = 0 // Hover
+        default:
+            isPencilActiveOrHovering = false
+            state = 5 // Leave
+        }
+
+        let ev = TxdrPenEvent(
+            normX: norm.x,
+            normY: norm.y,
+            pressure: 0,
+            tiltXDeg: tiltX,
+            tiltYDeg: tiltY,
+            rollDeg: rollDeg,
+            hoverZ: zVal,
+            state: state,
+            buttons: isEraserToggled ? (1 << 1) : 0,
+            actionCode: 0
+        )
+        onPenEvent?(ev)
+    }
+
+    // MARK: - Apple Pencil Pro Squeeze & Double-Tap
+    func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        if doubleTapAction == 1 {
+            isEraserToggled.toggle()
+        }
+        let ev = TxdrPenEvent(
+            normX: -1, normY: -1, pressure: 0,
+            tiltXDeg: 0, tiltYDeg: 0, rollDeg: 0, hoverZ: 0,
+            state: 0,
+            buttons: (1 << 3) | (isEraserToggled ? (1 << 1) : 0),
+            actionCode: doubleTapAction
+        )
+        onPenEvent?(ev)
+    }
+
+    func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+        guard squeeze.phase == .ended else { return }
+        if squeezeAction == 1 {
+            isEraserToggled.toggle()
+        }
+        let ev = TxdrPenEvent(
+            normX: -1, normY: -1, pressure: 0,
+            tiltXDeg: 0, tiltYDeg: 0, rollDeg: 0, hoverZ: 0,
+            state: 0,
+            buttons: (1 << 2) | (isEraserToggled ? (1 << 1) : 0),
+            actionCode: squeezeAction
+        )
+        onPenEvent?(ev)
+    }
+
+    // MARK: - 240Hz Coalesced Pencil & Multi-Touch
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        processTouches(touches, phaseState: 1, event: event)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        processTouches(touches, phaseState: 2, event: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        processTouches(touches, phaseState: 3, event: event)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        processTouches(touches, phaseState: 4, event: event)
+    }
+
+    private func processTouches(_ touches: Set<UITouch>, phaseState: UInt16, event: UIEvent?) {
+        var fingerPoints: [TxdrTouchPoint] = []
+        let now = CACurrentMediaTime()
+
+        for touch in touches {
+            if touch.type == .pencil {
+                isPencilActiveOrHovering = (phaseState == 1 || phaseState == 2)
+                lastPencilTime = now
+
+                let samples = event?.coalescedTouches(for: touch) ?? [touch]
+                for (idx, sample) in samples.enumerated() {
+                    let pt = sample.preciseLocation(in: self)
+                    let norm = normalize(point: pt)
+                    let maxForce = sample.maximumPossibleForce > 0 ? sample.maximumPossibleForce : 1.0
+                    let pressure = Float(min(max(sample.force / maxForce, 0.0), 1.0))
+                    let alt = Float(sample.altitudeAngle)
+                    let azVec = sample.azimuthUnitVector(in: self)
+                    let (tiltX, tiltY) = computeTiltDegrees(altitude: alt, azVec: azVec)
+                    let rollDeg = normalizedDegrees(Float(sample.rollAngle) * 180.0 / .pi)
+
+                    let sampleState: UInt16
+                    if phaseState == 1 && idx > 0 {
+                        sampleState = 2 // Coalesced samples after Down become Move
+                    } else if phaseState == 3 && idx < samples.count - 1 {
+                        sampleState = 2
+                    } else {
+                        sampleState = phaseState
+                    }
+
+                    let ev = TxdrPenEvent(
+                        normX: norm.x,
+                        normY: norm.y,
+                        pressure: sampleState == 3 || sampleState == 4 ? 0 : pressure,
+                        tiltXDeg: tiltX,
+                        tiltYDeg: tiltY,
+                        rollDeg: rollDeg,
+                        hoverZ: 0,
+                        state: sampleState,
+                        buttons: isEraserToggled ? (1 << 1) : 0,
+                        actionCode: 0
+                    )
+                    onPenEvent?(ev)
+                }
+            } else if touch.type == .direct {
+                // Palm rejection while pencil is active or within 250ms grace window
+                let palmActive = palmRejectionEnabled && (isPencilActiveOrHovering || (now - lastPencilTime) < 0.25)
+                let key = ObjectIdentifier(touch)
+                let pid: UInt32
+                if let existing = activeFingerMap[key] {
+                    pid = existing
+                } else {
+                    pid = nextFingerId
+                    nextFingerId = (nextFingerId % 64) + 1
+                    activeFingerMap[key] = pid
+                }
+                if phaseState == 3 || phaseState == 4 {
+                    activeFingerMap.removeValue(forKey: key)
+                }
+
+                if palmActive && phaseState != 3 && phaseState != 4 {
+                    continue
+                }
+
+                let pt = touch.preciseLocation(in: self)
+                let norm = normalize(point: pt)
+                let rad = Float(touch.majorRadius)
+                fingerPoints.append(TxdrTouchPoint(
+                    pointerId: pid,
+                    state: phaseState,
+                    normX: norm.x,
+                    normY: norm.y,
+                    radiusX: rad,
+                    radiusY: rad,
+                    pressure: 0.5
+                ))
+            }
+        }
+
+        if !fingerPoints.isEmpty {
+            onTouchBatch?(Array(fingerPoints.prefix(10)), false)
+        }
+    }
+
+    private func normalize(point: CGPoint) -> (x: Float, y: Float) {
+        let w = max(bounds.width, 1.0)
+        let h = max(bounds.height, 1.0)
+        let nx = Float(min(max(point.x / w, 0.0), 1.0))
+        let ny = Float(min(max(point.y / h, 0.0), 1.0))
+        return (nx, ny)
+    }
+
+    private func computeTiltDegrees(altitude: Float, azVec: CGVector) -> (Float, Float) {
+        // altitude = pi/2 is vertical (0 deg tilt), 0 is flat (90 deg tilt)
+        let tiltMag = max(0.0, min(90.0, (Float.pi * 0.5 - altitude) * 180.0 / Float.pi))
+        let tx = max(-90.0, min(90.0, Float(azVec.dx) * tiltMag))
+        let ty = max(-90.0, min(90.0, Float(azVec.dy) * tiltMag))
+        return (tx, ty)
+    }
+
+    private func normalizedDegrees(_ deg: Float) -> Float {
+        var r = deg.truncatingRemainder(dividingBy: 360.0)
+        if r < 0 { r += 360.0 }
+        return r
+    }
+}

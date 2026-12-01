@@ -1,0 +1,323 @@
+import Foundation
+
+/// Mirrors protocol/tetherxdr_protocol.h (little-endian, packed binary layout).
+enum TxdrProtocol {
+    static let magic: UInt32 = 0x52445854 // "TXDR"
+    static let version: UInt16 = 0x0001
+    static let defaultTcpPort: UInt16 = 27420
+    static let defaultUdpPort: UInt16 = 27421
+
+    static let headerSize = 32
+    static let videoMetaSize = 48
+    static let audioMetaSize = 16
+    static let pingPongSize = 24
+    static let helloReqSize = 80
+    static let helloAckSize = 24
+    static let configUpdateSize = 16
+    static let penEventSize = 40
+    static let touchBatchHeaderSize = 4
+    static let touchPointSize = 28
+    static let clientStatsSize = 24
+    static let displayStateSize = 8
+}
+
+enum TxdrPacketType: UInt16 {
+    case helloReq     = 0x0001
+    case helloAck     = 0x0002
+    case configUpdate = 0x0003
+    case ping         = 0x0004
+    case pong         = 0x0005
+    case videoFrame   = 0x0010
+    case keyframeReq  = 0x0011
+    case audioPacket  = 0x0020
+    case inputPen     = 0x0030
+    case inputTouch   = 0x0031
+    case clientStats  = 0x0040
+    case displayState = 0x0050
+}
+
+enum TxdrVideoCodec: UInt8 {
+    case hevc8Bit  = 1
+    case hevc10Bit = 2
+    case av110Bit  = 3
+}
+
+enum TxdrChromaMode: UInt8 {
+    case yuv420            = 0
+    case dualHw444BaseY    = 1
+    case dualHw444ChromaUV = 2
+    case singleStream444   = 3
+}
+
+enum TxdrColorSpace: UInt8 {
+    case srgbRec709    = 0
+    case displayP3Sdr  = 1
+    case bt2020PqHdr10 = 2
+}
+
+enum TxdrDisplayPowerState: UInt8 {
+    case active          = 0
+    case pcLockedOrSleep = 1
+    case idleOledBlack   = 2
+    case disconnecting   = 3
+}
+
+struct TxdrVideoFlags: OptionSet {
+    let rawValue: UInt8
+    static let keyframe  = TxdrVideoFlags(rawValue: 1 << 0)
+    static let hasConfig = TxdrVideoFlags(rawValue: 1 << 1)
+    static let fullRange = TxdrVideoFlags(rawValue: 1 << 2)
+    static let pairEnd   = TxdrVideoFlags(rawValue: 1 << 3)
+}
+
+struct TxdrPacketHeader {
+    var magic: UInt32 = TxdrProtocol.magic
+    var version: UInt16 = TxdrProtocol.version
+    var type: UInt16
+    var flags: UInt32 = 0
+    var payloadSize: UInt32
+    var seqId: UInt64
+    var timestampUs: UInt64
+
+    init(type: TxdrPacketType, flags: UInt32 = 0, payloadSize: UInt32, seqId: UInt64, timestampUs: UInt64) {
+        self.type = type.rawValue
+        self.flags = flags
+        self.payloadSize = payloadSize
+        self.seqId = seqId
+        self.timestampUs = timestampUs
+    }
+
+    init?(data: Data) {
+        guard data.count >= TxdrProtocol.headerSize else { return nil }
+        let m = data.readLE(UInt32.self, at: 0)
+        guard m == TxdrProtocol.magic else { return nil }
+        self.magic = m
+        self.version = data.readLE(UInt16.self, at: 4)
+        self.type = data.readLE(UInt16.self, at: 6)
+        self.flags = data.readLE(UInt32.self, at: 8)
+        self.payloadSize = data.readLE(UInt32.self, at: 12)
+        self.seqId = data.readLE(UInt64.self, at: 16)
+        self.timestampUs = data.readLE(UInt64.self, at: 24)
+    }
+
+    func encode() -> Data {
+        var d = Data(capacity: TxdrProtocol.headerSize)
+        d.appendLE(magic)
+        d.appendLE(version)
+        d.appendLE(type)
+        d.appendLE(flags)
+        d.appendLE(payloadSize)
+        d.appendLE(seqId)
+        d.appendLE(timestampUs)
+        return d
+    }
+}
+
+struct TxdrHelloReq {
+    var nativeWidth: UInt16
+    var nativeHeight: UInt16
+    var maxRefreshHz: UInt16
+    var scaleX100: UInt16
+    var capabilityFlags: UInt32
+    var edrHeadroomX100: UInt32
+    var deviceName: String
+
+    func encode() -> Data {
+        var d = Data(capacity: TxdrProtocol.helloReqSize)
+        d.appendLE(nativeWidth)
+        d.appendLE(nativeHeight)
+        d.appendLE(maxRefreshHz)
+        d.appendLE(scaleX100)
+        d.appendLE(capabilityFlags)
+        d.appendLE(edrHeadroomX100)
+        var nameBytes = [UInt8](repeating: 0, count: 64)
+        let utf8 = Array(deviceName.utf8.prefix(63))
+        for i in 0..<utf8.count { nameBytes[i] = utf8[i] }
+        d.append(contentsOf: nameBytes)
+        return d
+    }
+}
+
+struct TxdrHelloAck {
+    var streamWidth: UInt16
+    var streamHeight: UInt16
+    var refreshHz: UInt16
+    var codec: TxdrVideoCodec
+    var chromaMode: TxdrChromaMode
+    var colorSpace: TxdrColorSpace
+    var audioEnabled: Bool
+    var transportActive: UInt8
+    var targetBitrateKbps: UInt32
+    var hostTimeUs: UInt64
+
+    init?(data: Data) {
+        guard data.count >= TxdrProtocol.helloAckSize else { return nil }
+        self.streamWidth = data.readLE(UInt16.self, at: 0)
+        self.streamHeight = data.readLE(UInt16.self, at: 2)
+        self.refreshHz = data.readLE(UInt16.self, at: 4)
+        self.codec = TxdrVideoCodec(rawValue: data[data.startIndex + 6]) ?? .hevc10Bit
+        self.chromaMode = TxdrChromaMode(rawValue: data[data.startIndex + 7]) ?? .yuv420
+        self.colorSpace = TxdrColorSpace(rawValue: data[data.startIndex + 8]) ?? .displayP3Sdr
+        self.audioEnabled = data[data.startIndex + 9] != 0
+        self.transportActive = data[data.startIndex + 10]
+        self.targetBitrateKbps = data.readLE(UInt32.self, at: 12)
+        self.hostTimeUs = data.readLE(UInt64.self, at: 16)
+    }
+}
+
+struct TxdrVideoFrameMeta {
+    var frameId: UInt32
+    var width: UInt16
+    var height: UInt16
+    var codec: TxdrVideoCodec
+    var chromaMode: TxdrChromaMode
+    var colorSpace: TxdrColorSpace
+    var flags: TxdrVideoFlags
+    var captureUs: UInt32
+    var convertUs: UInt32
+    var encodeUs: UInt32
+    var captureQpcUs: UInt64
+    var sendQpcUs: UInt64
+    var bitrateKbps: UInt32
+
+    init?(data: Data) {
+        guard data.count >= TxdrProtocol.videoMetaSize else { return nil }
+        self.frameId = data.readLE(UInt32.self, at: 0)
+        self.width = data.readLE(UInt16.self, at: 4)
+        self.height = data.readLE(UInt16.self, at: 6)
+        self.codec = TxdrVideoCodec(rawValue: data[data.startIndex + 8]) ?? .hevc10Bit
+        self.chromaMode = TxdrChromaMode(rawValue: data[data.startIndex + 9]) ?? .yuv420
+        self.colorSpace = TxdrColorSpace(rawValue: data[data.startIndex + 10]) ?? .displayP3Sdr
+        self.flags = TxdrVideoFlags(rawValue: data[data.startIndex + 11])
+        self.captureUs = data.readLE(UInt32.self, at: 12)
+        self.convertUs = data.readLE(UInt32.self, at: 16)
+        self.encodeUs = data.readLE(UInt32.self, at: 20)
+        self.captureQpcUs = data.readLE(UInt64.self, at: 24)
+        self.sendQpcUs = data.readLE(UInt64.self, at: 32)
+        self.bitrateKbps = data.readLE(UInt32.self, at: 40)
+    }
+}
+
+struct TxdrAudioMeta {
+    var sampleRate: UInt32
+    var channels: UInt16
+    var bitsPerSample: UInt16
+    var codec: UInt8
+    var flags: UInt8
+    var frameSamples: UInt16
+    var sequence: UInt32
+
+    init?(data: Data) {
+        guard data.count >= TxdrProtocol.audioMetaSize else { return nil }
+        self.sampleRate = data.readLE(UInt32.self, at: 0)
+        self.channels = data.readLE(UInt16.self, at: 4)
+        self.bitsPerSample = data.readLE(UInt16.self, at: 6)
+        self.codec = data[data.startIndex + 8]
+        self.flags = data[data.startIndex + 9]
+        self.frameSamples = data.readLE(UInt16.self, at: 10)
+        self.sequence = data.readLE(UInt32.self, at: 12)
+    }
+}
+
+struct TxdrPenEvent {
+    var normX: Float
+    var normY: Float
+    var pressure: Float
+    var tiltXDeg: Float
+    var tiltYDeg: Float
+    var rollDeg: Float
+    var hoverZ: Float
+    var state: UInt16
+    var buttons: UInt16
+    var actionCode: UInt32
+
+    func encode() -> Data {
+        var d = Data(capacity: TxdrProtocol.penEventSize)
+        d.appendLE(normX.bitPattern)
+        d.appendLE(normY.bitPattern)
+        d.appendLE(pressure.bitPattern)
+        d.appendLE(tiltXDeg.bitPattern)
+        d.appendLE(tiltYDeg.bitPattern)
+        d.appendLE(rollDeg.bitPattern)
+        d.appendLE(hoverZ.bitPattern)
+        d.appendLE(state)
+        d.appendLE(buttons)
+        d.appendLE(actionCode)
+        d.appendLE(UInt32(0))
+        return d
+    }
+}
+
+struct TxdrTouchPoint {
+    var pointerId: UInt32
+    var state: UInt16
+    var normX: Float
+    var normY: Float
+    var radiusX: Float
+    var radiusY: Float
+    var pressure: Float
+
+    func encode(into d: inout Data) {
+        d.appendLE(pointerId)
+        d.appendLE(state)
+        d.appendLE(UInt16(0))
+        d.appendLE(normX.bitPattern)
+        d.appendLE(normY.bitPattern)
+        d.appendLE(radiusX.bitPattern)
+        d.appendLE(radiusY.bitPattern)
+        d.appendLE(pressure.bitPattern)
+    }
+}
+
+struct TxdrClientStats {
+    var fps: Float
+    var decodeUs: UInt32
+    var renderUs: UInt32
+    var transferUs: UInt32
+    var droppedFrames: UInt32
+    var decoderIsHw: UInt8
+    var thermalState: UInt8
+
+    func encode() -> Data {
+        var d = Data(capacity: TxdrProtocol.clientStatsSize)
+        d.appendLE(fps.bitPattern)
+        d.appendLE(decodeUs)
+        d.appendLE(renderUs)
+        d.appendLE(transferUs)
+        d.appendLE(droppedFrames)
+        d.append(decoderIsHw)
+        d.append(thermalState)
+        d.appendLE(UInt16(0))
+        return d
+    }
+}
+
+enum MonotonicClock {
+    private static var timebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return info
+    }()
+
+    static func nowMicros() -> UInt64 {
+        let ticks = mach_absolute_time()
+        let nanos = (ticks &* UInt64(timebase.numer)) / UInt64(timebase.denom)
+        return nanos / 1000
+    }
+}
+
+extension Data {
+    func readLE<T: FixedWidthInteger>(_ type: T.Type, at offset: Int) -> T {
+        let idx = self.startIndex + offset
+        var value: T = 0
+        _ = Swift.withUnsafeMutableBytes(of: &value) { dst in
+            self.copyBytes(to: dst, from: idx..<(idx + MemoryLayout<T>.size))
+        }
+        return T(littleEndian: value)
+    }
+
+    mutating func appendLE<T: FixedWidthInteger>(_ value: T) {
+        var le = value.littleEndian
+        Swift.withUnsafeBytes(of: &le) { self.append(contentsOf: $0) }
+    }
+}

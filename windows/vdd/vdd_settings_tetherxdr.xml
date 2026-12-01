@@ -11,7 +11,7 @@
         <g_refresh_rate>120</g_refresh_rate>
     </global>
     <resolutions>
-        <!-- 11-inch iPad Pro (2025 / M5) Ultra Retina XDR Native Landscape -->
+        <!-- 11-inch iPad Pro (2024 / M4) Ultra Retina XDR Native Landscape, 2420x1668@120 -->
         <resolution>
             <width>2420</width>
             <height>1668</height>
@@ -59,7 +59,7 @@
     <hdr_advanced>
         <hdr10_static_metadata>
             <enabled>true</enabled>
-            <!-- 11-inch iPad Pro 2025 Tandem OLED: 1000 nits full-screen / 1600 nits peak -->
+            <!-- 11-inch iPad Pro M4 Tandem OLED: 1000 nits full-screen / 1600 nits peak -->
             <max_display_mastering_luminance>1600.0</max_display_mastering_luminance>
             <min_display_mastering_luminance>0.0001</min_display_mastering_luminance>
             <max_content_light_level>1600</max_content_light_level>

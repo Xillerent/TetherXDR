@@ -179,9 +179,8 @@ void TetherEngine::HandleClientDisconnected() {
     telemetry_.bitrate_mbps = 0.0f;
 }
 
-bool TetherEngine::StartStreamingPipeline() {
+bool TetherEngine::StartStreamingPipeline(const AppConfig& cfg) {
     StopStreamingPipeline();
-    AppConfig cfg = GetConfig();
 
     if (cfg.auto_vdd_manage) {
         if (!vdd_.ActivateVirtualDisplay(cfg, active_monitor_)) {
@@ -250,6 +249,9 @@ void TetherEngine::MainLoop() {
     uint64_t lastPingUs = 0;
     uint64_t bytesWindow = 0;
     uint64_t bwWindowStartUs = MonotonicClock::NowMicros();
+    CapturedGpuFrame lastFrame{}; // Textures belong to the current capture pipeline.
+    AppConfig streamConfig;
+    bool firstFrameSent = false;
 
     while (running_.load()) {
         if (reconnect_requested_.exchange(false) || !transport_.IsConnected()) {
@@ -274,11 +276,15 @@ void TetherEngine::MainLoop() {
                 AppConfig cfg = GetConfig();
                 std::string activeTx;
                 hello_received_.store(false);
-                if (transport_.Connect(cfg, activeTx)) {
+                bool usbDevicePresent = false;
+                if (transport_.Connect(cfg, activeTx, &usbDevicePresent)) {
                     handshakeDeadlineUs = MonotonicClock::NowMicros() + 3000000ULL;
                     std::lock_guard<std::mutex> lk(tel_mu_);
                     telemetry_.active_transport = activeTx;
                     telemetry_.status_text = "Waiting for iPad handshake";
+                } else {
+                    std::lock_guard<std::mutex> lk(tel_mu_);
+                    telemetry_.status_text = usbDevicePresent ? "USB device present" : "Waiting for iPad";
                 }
             }
             Sleep(50);
@@ -297,8 +303,11 @@ void TetherEngine::MainLoop() {
         }
 
         if (reconfig_requested_.exchange(false) || !streaming_active_.load()) {
-            AppConfig cfg = GetConfig();
-            if (!StartStreamingPipeline()) {
+            lastFrame = {};
+            firstFrameSent = false;
+            streamConfig = GetConfig();
+            const auto& cfg = streamConfig;
+            if (!StartStreamingPipeline(cfg)) {
                 transport_.Disconnect();
                 StopStreamingPipeline();
                 vdd_.DeactivateVirtualDisplay();
@@ -347,11 +356,19 @@ void TetherEngine::MainLoop() {
             reconfig_requested_.store(true);
             continue;
         }
-        if (capStatus == 0) {
-            continue; // No desktop change
-        }
+        if (capStatus == 0 && (!lastFrame.base_p010 || !idr_requested_.load())) continue;
 
-        bool forceIdr = idr_requested_.exchange(false);
+        const bool forceIdr = idr_requested_.exchange(false);
+        if (capStatus > 0) {
+            lastFrame = gpuFrame;
+        } else {
+            // A decoder can request fresh parameter sets while the desktop is static.
+            // DXGI confirmed no change, so its last converted textures are still current.
+            gpuFrame = lastFrame;
+            gpuFrame.capture_qpc_us = MonotonicClock::NowMicros();
+            gpuFrame.capture_us = 0;
+            gpuFrame.convert_us = 0;
+        }
         DualEncodedResult enc{};
         if (!encoder_.EncodeFrame(gpuFrame.base_p010, gpuFrame.chroma_p010, forceIdr, enc)) {
             TXDR_LOG_ERR("NVENC frame failed: " + encoder_.LastError());
@@ -360,7 +377,7 @@ void TetherEngine::MainLoop() {
             continue;
         }
 
-        AppConfig cfg = GetConfig();
+        const auto& cfg = streamConfig;
         uint32_t fid = frame_id_counter_++;
         bool dual444 = (gpuFrame.chroma_p010 != nullptr && !enc.chroma_bitstream.empty());
 
@@ -401,6 +418,11 @@ void TetherEngine::MainLoop() {
                 continue;
             }
             bytesWindow += enc.chroma_bitstream.size();
+        }
+        if (!firstFrameSent) {
+            TXDR_LOG_INFO("First video frame sent: id=" + std::to_string(fid) +
+                          (dual444 ? ", base + chroma" : ", base only"));
+            firstFrameSent = true;
         }
 
         uint64_t endUs = MonotonicClock::NowMicros();

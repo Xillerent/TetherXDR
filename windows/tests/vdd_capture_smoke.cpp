@@ -1,0 +1,373 @@
+// Live, synthetic-only VDD -> DXGI capture -> NVENC smoke test.
+// It is inert unless invoked with --run-live. The only window it creates is an
+// opaque synthetic color-bar surface over the verified MttVDD desktop rectangle.
+#include "vdd/vdd_manager.h"
+#include "capture/dxgi_capture.h"
+#include "encode/nvenc_encoder.h"
+
+#include <windows.h>
+#include <d3d11.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+using namespace tetherxdr;
+
+namespace {
+constexpr uint16_t kWidth = 2420;
+constexpr uint16_t kHeight = 1668;
+constexpr uint16_t kRefreshHz = 120;
+constexpr std::array<COLORREF, 8> kBars = {
+    RGB(0, 0, 0), RGB(0, 0, 255), RGB(0, 255, 0), RGB(0, 255, 255),
+    RGB(255, 0, 0), RGB(255, 0, 255), RGB(255, 255, 0), RGB(255, 255, 255)
+};
+LONG g_patternFrame = 0;
+WNDPROC g_staticWindowProc = nullptr;
+
+LRESULT CALLBACK PatternWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_ERASEBKGND) return 1;
+    if (message == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        const LONG width = client.right - client.left;
+        for (size_t i = 0; i < kBars.size(); ++i) {
+            RECT bar{static_cast<LONG>((static_cast<int64_t>(width) * i) / kBars.size()), 0,
+                     static_cast<LONG>((static_cast<int64_t>(width) * (i + 1)) / kBars.size()), client.bottom};
+            HBRUSH brush = CreateSolidBrush(kBars[i]);
+            FillRect(dc, &bar, brush);
+            DeleteObject(brush);
+        }
+        const LONG markerLeft = 60 + (g_patternFrame * 185) % (width - 180);
+        RECT marker{markerLeft, 160, markerLeft + 80, 220};
+        HBRUSH markerBrush = CreateSolidBrush(RGB(255, 128, 0));
+        FillRect(dc, &marker, markerBrush);
+        DeleteObject(markerBrush);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        RECT label{24, 24, width - 24, 100};
+        DrawTextW(dc, L"TETHERXDR SYNTHETIC MttVDD CAPTURE TEST", -1, &label,
+                  DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    return g_staticWindowProc ? CallWindowProcW(g_staticWindowProc, hwnd, message, wParam, lParam)
+                              : DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+bool RectsOverlap(const RECT& a, const RECT& b) {
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+}
+
+bool IsIsolatedVirtualRect(const MonitorTargetInfo& target) {
+    for (DWORD i = 0;; ++i) {
+        DISPLAY_DEVICEW device{};
+        device.cb = sizeof(device);
+        if (!EnumDisplayDevicesW(nullptr, i, &device, 0)) break;
+        if (!(device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) || target.device_name == device.DeviceName) continue;
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        if (!EnumDisplaySettingsW(device.DeviceName, ENUM_CURRENT_SETTINGS, &mode)) continue;
+        RECT other{mode.dmPosition.x, mode.dmPosition.y,
+                   mode.dmPosition.x + static_cast<LONG>(mode.dmPelsWidth),
+                   mode.dmPosition.y + static_cast<LONG>(mode.dmPelsHeight)};
+        if (RectsOverlap(target.desktop_rect, other)) {
+            std::wcerr << L"Refusing live test: MttVDD rectangle overlaps another attached display ("
+                       << device.DeviceName << L").\n";
+            return false;
+        }
+    }
+    return true;
+}
+
+struct LiveCleanup {
+    VddManager& manager;
+    HWND window = nullptr;
+    bool restored = false;
+    ~LiveCleanup() {
+        CloseWindow();
+        if (!restored) manager.DeactivateVirtualDisplay();
+    }
+    void CloseWindow() {
+        if (window) { DestroyWindow(window); window = nullptr; }
+    }
+    bool CloseAndRestore() {
+        CloseWindow();
+        restored = manager.DeactivateVirtualDisplay();
+        return restored;
+    }
+};
+
+bool CreateBarsWindow(const MonitorTargetInfo& target, HWND& outWindow) {
+    const LONG width = target.desktop_rect.right - target.desktop_rect.left;
+    const LONG height = target.desktop_rect.bottom - target.desktop_rect.top;
+    if (width <= 0 || height <= 0 || static_cast<uint32_t>(width) != target.width ||
+        static_cast<uint32_t>(height) != target.height) return false;
+    SetLastError(ERROR_SUCCESS);
+    HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"STATIC", L"TetherXDR synthetic MttVDD capture pattern", WS_POPUP,
+        target.desktop_rect.left, target.desktop_rect.top, width, height,
+        nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!window) {
+        const DWORD error = GetLastError();
+        std::wcerr << L"Could not create the virtual-output-only pattern window (" << error << L").\n";
+        return false;
+    }
+    SetLastError(ERROR_SUCCESS);
+    g_staticWindowProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(
+        window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(PatternWindowProc)));
+    if (!g_staticWindowProc && GetLastError() != ERROR_SUCCESS) {
+        std::wcerr << L"Could not install the synthetic pattern paint handler (" << GetLastError() << L").\n";
+        DestroyWindow(window);
+        return false;
+    }
+    SetWindowPos(window, HWND_TOPMOST, target.desktop_rect.left, target.desktop_rect.top, width, height,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    UpdateWindow(window);
+    outWindow = window;
+    RECT actual{};
+    if (!GetWindowRect(window, &actual) || actual.left != target.desktop_rect.left ||
+        actual.top != target.desktop_rect.top || actual.right != target.desktop_rect.right ||
+        actual.bottom != target.desktop_rect.bottom) {
+        std::wcerr << L"Pattern window does not exactly cover the verified MttVDD output.\n";
+        return false;
+    }
+    return true;
+}
+
+bool SetPatternFrame(HWND window, int frameIndex) {
+    g_patternFrame = frameIndex;
+    if (!InvalidateRect(window, nullptr, FALSE) || !UpdateWindow(window)) return false;
+    return true;
+}
+
+bool PumpWindowMessages();
+
+bool WriteBytes(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return static_cast<bool>(out);
+}
+
+struct HevcSummary { bool vps = false, sps = false, pps = false, idr = false; };
+HevcSummary ScanHevc(const std::vector<uint8_t>& bytes) {
+    HevcSummary result{};
+    for (size_t i = 0; i + 4 < bytes.size();) {
+        size_t prefix = 0;
+        if (bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 1) prefix = 3;
+        else if (bytes[i] == 0 && bytes[i + 1] == 0 && bytes[i + 2] == 0 && bytes[i + 3] == 1) prefix = 4;
+        if (!prefix) { ++i; continue; }
+        const size_t h = i + prefix;
+        if (h + 1 < bytes.size()) {
+            const uint8_t type = static_cast<uint8_t>((bytes[h] >> 1) & 0x3f);
+            result.vps |= type == 32; result.sps |= type == 33; result.pps |= type == 34;
+            result.idr |= type == 19 || type == 20;
+        }
+        i = h + 2;
+    }
+    return result;
+}
+
+bool VerifyLumaBars(ID3D11Device* device, ID3D11DeviceContext* context,
+                    ID3D11Texture2D* p010, uint16_t width, uint16_t height, int frameIndex) {
+    D3D11_TEXTURE2D_DESC desc{};
+    p010->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_P010 || desc.Width != width || desc.Height != height) return false;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> staging;
+    HRESULT hr = device->CreateTexture2D(&desc, nullptr, &staging);
+    if (FAILED(hr)) { std::cerr << "P010 staging texture creation failed: 0x" << std::hex << hr << std::dec << '\n'; return false; }
+    context->CopyResource(staging.Get(), p010);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    hr = context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr)) { std::cerr << "P010 staging Map failed: 0x" << std::hex << hr << std::dec << '\n'; return false; }
+
+    bool valid = true;
+    int maxError = 0;
+    const int sampleY = height / 2;
+    for (size_t i = 0; i < kBars.size(); ++i) {
+        const int x = static_cast<int>((static_cast<uint32_t>(2 * i + 1) * width) / (2 * kBars.size()));
+        const auto* row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(mapped.pData) + sampleY * mapped.RowPitch);
+        const int actual = row[x] >> 6;
+        const double r = GetRValue(kBars[i]) / 255.0;
+        const double g = GetGValue(kBars[i]) / 255.0;
+        const double b = GetBValue(kBars[i]) / 255.0;
+        const int expected = static_cast<int>(std::lround((16.0 + 219.0 * (0.2126 * r + 0.7152 * g + 0.0722 * b)) * 1023.0 / 255.0));
+        const int error = std::abs(actual - expected);
+        maxError = std::max(maxError, error);
+        if (error > 55) valid = false;
+    }
+    const int markerX = 60 + (frameIndex * 185) % (width - 180) + 40;
+    const int markerY = 190;
+    const auto* markerRow = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(mapped.pData) + markerY * mapped.RowPitch);
+    const int markerActual = markerRow[markerX] >> 6;
+    const int markerExpected = static_cast<int>(std::lround((16.0 + 219.0 * (0.2126 + 0.7152 * (128.0 / 255.0))) * 1023.0 / 255.0));
+    const int markerError = std::abs(markerActual - markerExpected);
+    maxError = std::max(maxError, markerError);
+    if (markerError > 55) valid = false;
+    context->Unmap(staging.Get(), 0);
+    std::cout << "captured pattern frame " << frameIndex << " max luma error=" << maxError
+              << " marker=" << markerActual << '\n';
+    return valid;
+}
+
+bool AcquirePatternFrame(DxgiCapture& capture, HWND window, int frameIndex, CapturedGpuFrame& frame) {
+    if (!SetPatternFrame(window, frameIndex)) {
+        std::cerr << "Could not update moving pattern marker for frame " << frameIndex << '\n';
+        return false;
+    }
+    int status = 0;
+    for (int attempt = 0; attempt < 80; ++attempt) {
+        if (!PumpWindowMessages()) return false;
+        status = capture.AcquireAndConvertFrame(100, frame);
+        if (status < 0) break;
+        if (status == 1 && frame.base_p010 && frame.chroma_p010 &&
+            VerifyLumaBars(capture.GetDevice(), capture.GetContext(), frame.base_p010, kWidth, kHeight, frameIndex)) return true;
+    }
+    std::cerr << "No verified color-bar frame for moving marker index " << frameIndex << "; last capture status=" << status << '\n';
+    return false;
+}
+
+bool PumpWindowMessages() {
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) return false;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return true;
+}
+
+bool RunLive(const std::filesystem::path& outputDir) {
+    SetProcessDPIAware();
+    VddManager manager;
+    LiveCleanup cleanup{manager};
+    if (!manager.IsDriverInstalled()) { std::wcerr << L"Exact Root\\MttVDD device is not present.\n"; return false; }
+    AppConfig config{};
+    config.width = kWidth; config.height = kHeight; config.refresh_hz = kRefreshHz;
+    config.mirror_mode = false;
+    config.color_space = ColorSpace::SrgbRec709;
+    MonitorTargetInfo target{};
+    if (!manager.ActivateVirtualDisplay(config, target)) { std::wcerr << L"VddManager activation failed.\n"; return false; }
+    const auto exactTarget = manager.FindVirtualMonitor();
+    if (!target.found || !exactTarget.found || target.device_name != exactTarget.device_name ||
+        target.width != kWidth || target.height != kHeight || target.refresh_hz != kRefreshHz ||
+        !IsIsolatedVirtualRect(target)) {
+        std::wcerr << L"MttVDD target verification failed; refusing capture/window creation.\n";
+        return false;
+    }
+    std::wcout << L"Verified synthetic-only target: " << target.device_name << L" " << target.width << L"x" << target.height
+               << L" @ " << target.refresh_hz << L" Hz; rectangle " << target.desktop_rect.left << L"," << target.desktop_rect.top
+               << L" - " << target.desktop_rect.right << L"," << target.desktop_rect.bottom << L"\n";
+
+    if (!CreateBarsWindow(target, cleanup.window)) return false;
+    DxgiCapture capture;
+    if (!capture.Initialize(target.device_name, kWidth, kHeight, true, config.color_space)) {
+        std::wcerr << L"DxgiCapture initialization failed for the verified MttVDD output.\n";
+        return false;
+    }
+    DualNvEncEngine encoder;
+    if (!encoder.Initialize(capture.GetDevice(), kWidth, kHeight, kRefreshHz, 180, false)) {
+        std::cerr << "Single-stream NVENC initialization failed: " << encoder.LastError() << '\n';
+        return false;
+    }
+
+    constexpr int kEncodedFrames = 12;
+    DualEncodedResult single{};
+    for (int i = 0; i < kEncodedFrames; ++i) {
+        CapturedGpuFrame frame{};
+        if (!AcquirePatternFrame(capture, cleanup.window, i, frame)) return false;
+        DualEncodedResult packet{};
+        if (!encoder.EncodeFrame(frame.base_p010, nullptr, i == 0, packet) || packet.base_bitstream.empty()) {
+            std::cerr << "Single-stream EncodeFrame " << i << " failed: " << encoder.LastError() << '\n';
+            return false;
+        }
+        if (i == 0) single.is_keyframe = packet.is_keyframe;
+        single.base_bitstream.insert(single.base_bitstream.end(), packet.base_bitstream.begin(), packet.base_bitstream.end());
+    }
+    const HevcSummary singleNals = ScanHevc(single.base_bitstream);
+    if (single.base_bitstream.empty() || !single.is_keyframe || !singleNals.idr ||
+        !singleNals.vps || !singleNals.sps || !singleNals.pps) {
+        std::cerr << "Single-stream output lacks expected HEVC IDR/VPS/SPS/PPS.\n";
+        return false;
+    }
+    encoder.Shutdown();
+    if (!encoder.Initialize(capture.GetDevice(), kWidth, kHeight, kRefreshHz, 180, true)) {
+        std::cerr << "Dual-stream NVENC initialization failed: " << encoder.LastError() << '\n';
+        return false;
+    }
+    DualEncodedResult dual{};
+    for (int i = 0; i < kEncodedFrames; ++i) {
+        CapturedGpuFrame frame{};
+        if (!AcquirePatternFrame(capture, cleanup.window, i, frame)) return false;
+        DualEncodedResult packet{};
+        if (!encoder.EncodeFrame(frame.base_p010, frame.chroma_p010, i == 0, packet) ||
+            packet.base_bitstream.empty() || packet.chroma_bitstream.empty()) {
+            std::cerr << "Dual-stream EncodeFrame " << i << " failed: " << encoder.LastError() << '\n';
+            return false;
+        }
+        if (i == 0) dual.is_keyframe = packet.is_keyframe;
+        dual.base_bitstream.insert(dual.base_bitstream.end(), packet.base_bitstream.begin(), packet.base_bitstream.end());
+        dual.chroma_bitstream.insert(dual.chroma_bitstream.end(), packet.chroma_bitstream.begin(), packet.chroma_bitstream.end());
+    }
+    const HevcSummary baseNals = ScanHevc(dual.base_bitstream);
+    const HevcSummary chromaNals = ScanHevc(dual.chroma_bitstream);
+    const auto hasConfigIdr = [](const HevcSummary& n) { return n.idr && n.vps && n.sps && n.pps; };
+    if (dual.base_bitstream.empty() || dual.chroma_bitstream.empty() || !dual.is_keyframe ||
+        !hasConfigIdr(baseNals) || !hasConfigIdr(chromaNals)) {
+        std::cerr << "Dual-stream output lacks paired HEVC IDR/VPS/SPS/PPS.\n";
+        return false;
+    }
+
+    if (!outputDir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(outputDir, ec);
+        if (ec || !WriteBytes(outputDir / L"vdd_capture_single.hevc", single.base_bitstream) ||
+            !WriteBytes(outputDir / L"vdd_capture_dual_base.hevc", dual.base_bitstream) ||
+            !WriteBytes(outputDir / L"vdd_capture_dual_chroma.hevc", dual.chroma_bitstream)) {
+            std::cerr << "Could not write requested synthetic HEVC elementary streams.\n";
+            return false;
+        }
+        std::cout << "Synthetic HEVC outputs written under " << outputDir.string() << '\n';
+    }
+    std::cout << "Capture P010 pattern and " << kEncodedFrames << " single/dual HEVC frames encoded; bytes single/base/chroma="
+              << single.base_bitstream.size() << '/' << dual.base_bitstream.size() << '/' << dual.chroma_bitstream.size() << '\n';
+    encoder.Shutdown();
+    capture.Shutdown();
+    if (!cleanup.CloseAndRestore()) { std::wcerr << L"MttVDD topology restoration failed.\n"; return false; }
+    return true;
+}
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc < 2 || std::wstring(argv[1]) != L"--run-live" || argc > 4) {
+        std::wcerr << L"Inert by default. Usage: vdd_capture_smoke.exe --run-live [--out <directory>]\n";
+        return 2;
+    }
+    std::filesystem::path outputDir;
+    if (argc > 2) {
+        if (argc != 4 || std::wstring(argv[2]) != L"--out") {
+            std::wcerr << L"Expected optional --out <directory>.\n";
+            return 2;
+        }
+        outputDir = argv[3];
+    }
+    const bool passed = RunLive(outputDir);
+    std::wcout << (passed ? L"VDD capture-to-encode smoke PASSED.\n" : L"VDD capture-to-encode smoke FAILED.\n");
+    return passed ? 0 : 1;
+}

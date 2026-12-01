@@ -11,3 +11,6 @@
 | 有线环境 | 本机 Apple Devices 可用，实物 iPad 已配对。已安装已签名的 MttVDD，PnP 状态正常；显示器创建/恢复和设备上的画面以续作记录中的实测结果为准。 |
 
 可重复执行 `windows/scripts/build_windows.ps1 -IncludeTests` 和 `windows/scripts/verify_windows.ps1`。原始日志与码流在 `windows/out/verification/`。首版待验项目包括持续 120 Hz、色彩/HDR、两端整体延迟、Pencil/触控、音频和休眠恢复。
+
+## M4 有线首帧联调
+Windows 发布包已更新，见 releases/v0.1.0-alpha.2/。正式引擎、回环客户端的双流首帧、静止桌面补发关键帧和断线重连通过；实物 iPad16,3 的只读 USB 请求通过。虚拟扩展屏上的动画色标分别经过单流与双流采集、硬件编码、FFmpeg 逐帧解码比对（12 帧，含堆叠 Cb/Cr）；前后显示布局一致。完整证据在 windows/out/verification/{vdd-real,host-stream,usb-real}/。iPad 真机画面及笔以 continuation_state.md 的实时记录为准。

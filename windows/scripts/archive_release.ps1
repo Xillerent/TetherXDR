@@ -16,11 +16,15 @@ if (Test-Path (Join-Path $winRelease "TetherXDR.exe")) {
     $winZip = Join-Path $binDir "TetherXDR-Windows-x64-$VersionTag.zip"
     $items = @("TetherXDR.exe", "ui", "docs", "vdd") | ForEach-Object { Join-Path $winRelease $_ }
     $tempZip = Join-Path $binDir ("pending-" + [guid]::NewGuid() + ".zip")
-    Compress-Archive -LiteralPath $items -DestinationPath $tempZip
-    if (Test-Path -LiteralPath $winZip) {
-        [IO.File]::Replace($tempZip, $winZip, $null)
-    } else {
-        [IO.File]::Move($tempZip, $winZip)
+    try {
+        Compress-Archive -LiteralPath $items -DestinationPath $tempZip
+        if (Test-Path -LiteralPath $winZip) {
+            [IO.File]::Replace($tempZip, $winZip, [System.Management.Automation.Language.NullString]::Value)
+        } else {
+            [IO.File]::Move($tempZip, $winZip)
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tempZip) { Remove-Item -LiteralPath $tempZip }
     }
     Write-Host "Archived Windows build -> $winZip" -ForegroundColor Green
 }

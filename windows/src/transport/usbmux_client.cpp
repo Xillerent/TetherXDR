@@ -6,6 +6,7 @@
 #include <cstring>
 #include <mutex>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace tetherxdr {
@@ -200,17 +201,17 @@ std::vector<UsbIosDevice> UsbMuxClient::ListUsbDevices() {
     // complete dictionary first so fields from adjacent devices cannot bleed together.
     const std::regex devRe(R"(<key>DeviceID</key>\s*<integer>(\d+)</integer>)");
     const std::regex typeRe(R"(<key>ConnectionType</key>\s*<string>([^<]*)</string>)");
-    const std::regex serialRe(R"(<key>SerialNumber</key>\s*<string>([^<]*)</string>)");
+    std::unordered_set<long> seenDeviceIds;
     for (const auto& chunk : ExtractDeviceDicts(resp)) {
-        std::smatch mId, mType, mSer;
+        std::smatch mId, mType;
         if (!std::regex_search(chunk, mId, devRe)) continue;
         try {
             const long id = std::stol(mId[1].str());
             if (id <= 0 || id > std::numeric_limits<int32_t>::max()) continue;
+            if (!seenDeviceIds.insert(id).second) continue;
             UsbIosDevice d{};
             d.device_id = static_cast<int32_t>(id);
             if (std::regex_search(chunk, mType, typeRe)) d.connection_type = XmlUnescape(mType[1].str());
-            if (std::regex_search(chunk, mSer, serialRe)) d.serial = XmlUnescape(mSer[1].str());
             if (d.connection_type == "USB" || d.connection_type.empty()) devices.push_back(std::move(d));
         } catch (...) { /* malformed device entry: skip it */ }
     }
@@ -255,9 +256,18 @@ SOCKET UsbMuxClient::ConnectToDevicePort(int32_t deviceId, uint16_t devicePort) 
     int bufSize = 4 * 1024 * 1024;
     setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
-    DWORD streamTimeout = 1000;
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&streamTimeout), sizeof(streamTimeout));
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&streamTimeout), sizeof(streamTimeout));
+    // Lockdown/control replies are bounded above, but the tunneled video stream
+    // is intentionally idle between frames. A receive timeout here makes the
+    // production RecvLoop mistake a healthy quiet stream for a disconnect.
+    // Disconnect() calls shutdown() to interrupt a blocked stream recv; writes
+    // remain bounded so a stalled peer cannot indefinitely block shutdown.
+    DWORD noReceiveTimeout = 0;
+    DWORD streamSendTimeout = 1000;
+    if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&noReceiveTimeout), sizeof(noReceiveTimeout)) != 0 ||
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&streamSendTimeout), sizeof(streamSendTimeout)) != 0) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
 
     return s;
 }

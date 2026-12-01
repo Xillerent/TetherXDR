@@ -14,6 +14,8 @@ def files_for_checkpoint(root):
             folders[:] = [f for f in folders if f not in {
                 ".git", "__pycache__", "DerivedData", "webview2_data", "build", "out", "node_modules"
             } or (f == "build" and "third_party" in path.parts)]
+            if path == root / "windows":
+                folders[:] = [f for f in folders if not f.startswith("build-")]
             for filename in files:
                 yield path / filename
     for path in root.iterdir():

@@ -1,12 +1,12 @@
 # TetherXDR
 
-面向 **11 寸 iPad Pro（2025 / M5，Ultra Retina XDR 串联 OLED）** 与 **Windows 11（NVIDIA RTX 4080）** 深度定制的有线超低延迟高画质画面扩展与数位屏套件。
+面向 **11 寸 iPad Pro（2024 / M4，Ultra Retina XDR 串联 OLED）** 与 **Windows 11（NVIDIA RTX 4080）** 深度定制的有线超低延迟高画质画面扩展与数位屏套件。
 
 ## 核心特性目标
 - **原生点对点分辨率与高刷**：`2420 × 1668 @ 120Hz`（264 ppi），ProMotion 锁 120Hz，全屏无黑边沉浸显示。
 - **高色深与近无损画质**：
-  - 10-bit Display P3 广色域 & HDR10 / XDR 高动态范围（依托 Windows 11 `IddCx 1.10` + RTX 4080 DXGI 1.6 零拷贝 + M5 Metal `rgba16Float` EDR）。
-  - 专为 RTX 4080 双 NVENC + M5 设计的**双流纯硬解 4:4:4 10-bit** 模式（100% 硬件编解码，零 CPU 软解发热，代码红蓝细字与 3D 线框锐利如原生屏）。
+  - 10-bit Display P3 广色域 & HDR10 / XDR 高动态范围（依托 Windows 11 `IddCx 1.10` + RTX 4080 DXGI 1.6 零拷贝 + M4 Metal `rgba16Float` EDR）。
+  - 专为 RTX 4080 双 NVENC + M4 设计的**双流纯硬解 4:4:4 10-bit** 模式（100% 硬件编解码，零 CPU 软解发热，代码红蓝细字与 3D 线框锐利如原生屏）。
 - **有线双通道与即插即用**：
   - 默认 **自动模式**：优先探测高速有线直连网卡（USB-C 网卡直连 / 雷电桥接），无则毫秒级自动回退到 **USB 隧道（`usbmuxd`）**。
   - 插线自动创建虚拟显示器并连接、拔线自动销毁并还原主屏窗口布局、休眠/唤醒自动重连。

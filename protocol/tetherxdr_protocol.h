@@ -112,7 +112,7 @@ struct HelloReqPayload {
     uint16_t scale_x100;         // 200 (2.0x)
     uint32_t capability_flags;   // bit0=HEVC10, bit1=AV1_10, bit2=DUAL_444, bit3=EDR_HDR, bit4=PENCIL_PRO, bit5=AUDIO_PCM
     uint32_t edr_headroom_x100;  // e.g. 160 = 1.6x or 1600 nits hint
-    char     device_name[64];    // UTF-8 e.g. "iPad Pro 11 (M5)"
+    char     device_name[64];    // UTF-8 e.g. "iPad Pro 11 (M4)"
 };
 static_assert(sizeof(HelloReqPayload) == 80, "HelloReqPayload must be 80 bytes");
 

@@ -76,7 +76,7 @@
       <div class="logo">XDR</div>
       <div class="title">
         <h1>TetherXDR <span style="font-size:11px;color:var(--accent);font-weight:600;">v0.1.0-alpha</span></h1>
-        <p id="subtitle">11 寸 iPad Pro (2025 / M5) · 2420×1668 @ 120Hz 专属有线扩展</p>
+        <p id="subtitle">11 英寸 iPad Pro M4 · 2420×1668 @ 120Hz 有线扩展屏</p>
       </div>
     </div>
     <div class="header-actions">
@@ -127,7 +127,7 @@
       </div>
 
       <div class="row">
-        <div><label data-i18n="l_bitrate">目标码率：<span id="lblBitrate">180</span> Mbps</label><small data-i18n="s_bitrate">雷电 5 线材建议 140–240 Mbps 近无损</small></div>
+        <div><label data-i18n="l_bitrate">目标码率：<span id="lblBitrate">180</span> Mbps</label><small data-i18n="s_bitrate">提高码率可减轻压缩失真</small></div>
         <input type="range" id="rngBitrate" min="40" max="300" step="10" value="180" oninput="document.getElementById('lblBitrate').textContent=this.value" onchange="pushConfig()">
       </div>
 
@@ -193,13 +193,13 @@
 let lang = 'zh';
 const dict = {
   zh: {
-    subtitle: '11 寸 iPad Pro (2025 / M5) · 2420×1668 @ 120Hz 专属有线扩展',
+    subtitle: '11 英寸 iPad Pro M4 · 2420×1668 @ 120Hz 有线扩展屏',
     m_fps:'实时帧率', m_lat:'端到端延迟', m_bw:'实时码率', m_vdd:'虚拟显示器', m_mux:'Apple USB 服务', m_dev:'已连接设备',
     sec_display:'画面与编码引擎（RTX 4080 双 NVENC）', sec_link:'有线通道、外设与护屏', sec_lat:'全链路毫秒级分项延迟与诊断日志',
     l_res:'分辨率与刷新率', s_res:'原生 2420×1668@120Hz 点对点匹配',
     l_chroma:'色度模式（4:4:4 锐度）', s_chroma:'双流纯硬解 4:4:4 让代码红蓝细字零发虚',
     l_color:'色彩空间与 HDR', s_color:'10-bit Display P3 或 1600 尼特 HDR10',
-    l_bitrate:'目标码率：', s_bitrate:'雷电 5 线材建议 140–240 Mbps 近无损',
+    l_bitrate:'目标码率：', s_bitrate:'提高码率可减轻压缩失真',
     l_mirror:'镜像模式（默认扩展屏）', s_mirror:'关闭为独立扩展副屏，开启为同步镜像',
     l_tx:'有线传输通道', s_tx:'默认优先直连网卡，无则毫秒回退 USB 隧道',
     l_ip:'直连网卡目标 IP（可选）', s_ip:'留空自动探测；接入有线网卡直连时可指定',
@@ -210,13 +210,13 @@ const dict = {
     b_reconn:'立即重新探测连接', b_vdd:'安装/配置虚拟显示驱动', b_docs:'打开文档与排错目录'
   },
   en: {
-    subtitle: '11-inch iPad Pro (2025 / M5) · Native 2420×1668 @ 120Hz Wired Extension',
+    subtitle: '11-inch iPad Pro M4 · 2420×1668 @ 120Hz wired display',
     m_fps:'Live FPS', m_lat:'End-to-End', m_bw:'Bitrate', m_vdd:'Virtual Display', m_mux:'Apple USB Mux', m_dev:'Connected iPad',
     sec_display:'Display & Encoder (RTX 4080 Dual NVENC)', sec_link:'Wired Transport, Input & OLED Care', sec_lat:'Per-Stage Latency Telemetry & Logs',
     l_res:'Resolution & Refresh', s_res:'Native 2420×1668@120Hz pixel-perfect fit',
     l_chroma:'Chroma Pipeline (4:4:4)', s_chroma:'Dual-Stream HW 4:4:4 for razor-sharp code & UI',
     l_color:'Color Space & HDR', s_color:'10-bit Display P3 SDR or 1600-nit HDR10 XDR',
-    l_bitrate:'Target Bitrate: ', s_bitrate:'140–240 Mbps recommended over Thunderbolt 5 cable',
+    l_bitrate:'Target Bitrate: ', s_bitrate:'Higher bitrate reduces compression artifacts',
     l_mirror:'Mirror Display Mode', s_mirror:'Off = Extended Desktop, On = Cloned Display',
     l_tx:'Wired Transport Mode', s_tx:'Auto prefers Wired NIC with instant USB tunnel fallback',
     l_ip:'Direct Wired NIC IP (Optional)', s_ip:'Leave blank for auto-probe',
@@ -285,6 +285,11 @@ window.updateTelemetry = function(t) {
   document.getElementById('mVdd').textContent = t.vdd_active ? (lang==='zh'?'已激活':'Active') : (t.vdd_installed ? (lang==='zh'?'已就绪':'Ready') : (lang==='zh'?'未安装':'Missing'));
   document.getElementById('mMux').textContent = t.usbmux_available ? (lang==='zh'?'在线':'Online') : (lang==='zh'?'离线':'Offline');
   document.getElementById('mDev').textContent = t.device_name || '--';
+  const usbPresent = t.status_text === 'USB device present';
+  if (usbPresent) document.getElementById('mDev').textContent = lang === 'zh' ? 'USB 已接入' : 'USB device attached';
+  document.getElementById('mDevSub').textContent = t.connected ? t.active_transport :
+    usbPresent ? (lang === 'zh' ? '请在 iPad 上打开 TetherXDR' : 'Open TetherXDR on iPad') :
+    (lang === 'zh' ? '插线自动连接' : 'Connect a USB cable');
   document.getElementById('lCap').textContent = t.capture_ms.toFixed(1);
   document.getElementById('lConv').textContent = t.convert_ms.toFixed(1);
   document.getElementById('lEnc').textContent = t.encode_ms.toFixed(1);

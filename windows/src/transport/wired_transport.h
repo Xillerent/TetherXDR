@@ -17,7 +17,7 @@ public:
     WiredTransport();
     ~WiredTransport();
 
-    bool Connect(const AppConfig& cfg, std::string& outActiveTransport);
+    bool Connect(const AppConfig& cfg, std::string& outActiveTransport, bool* usbDevicePresent = nullptr);
     void Disconnect();
     bool IsConnected() const { return connected_.load(); }
 

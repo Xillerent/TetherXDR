@@ -1,5 +1,6 @@
 # Build outputs
 windows/build/
+windows/build-*/
 windows/out/
 windows/third_party/downloads/
 windows/vdd/downloaded/*

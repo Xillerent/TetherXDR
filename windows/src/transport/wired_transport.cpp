@@ -125,7 +125,8 @@ SOCKET WiredTransport::TryConnectWiredNic(const std::string& manualIp, uint16_t 
     return INVALID_SOCKET;
 }
 
-bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTransport) {
+bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTransport, bool* usbDevicePresent) {
+    if (usbDevicePresent) *usbDevicePresent = false;
     Disconnect();
     std::lock_guard<std::mutex> lifecycle(lifecycle_mu_);
     if (!winsock_ok_) return false;
@@ -144,12 +145,12 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
     if (s == INVALID_SOCKET &&
         (cfg.transport_mode == TransportMode::Auto || cfg.transport_mode == TransportMode::UsbMuxOnly)) {
         auto devs = UsbMuxClient::ListUsbDevices();
+        if (usbDevicePresent) *usbDevicePresent = !devs.empty();
         for (const auto& d : devs) {
             s = UsbMuxClient::ConnectToDevicePort(d.device_id, cfg.tcp_port);
             if (s != INVALID_SOCKET) {
                 outActiveTransport = "USB usbmuxd";
-                TXDR_LOG_INFO("Connected via USB usbmuxd tunnel to DeviceID=" + std::to_string(d.device_id) +
-                              " serial=" + d.serial);
+                TXDR_LOG_INFO("Connected via USB usbmuxd tunnel.");
                 break;
             }
         }
@@ -330,6 +331,18 @@ void WiredTransport::RecvLoop(SOCKET socket) {
     }
 
     bool trigger = connected_.exchange(false);
+    // The receive side owns the socket after a peer close or protocol error.
+    // Retire it here instead of waiting for the engine's next polling iteration
+    // to call Disconnect(). Disconnect() serializes socket ownership with
+    // send_mu_, so this is safe when a local shutdown caused recv() to return.
+    {
+        std::lock_guard<std::mutex> sendLock(send_mu_);
+        if (sock_ == socket) {
+            shutdown(sock_, SD_BOTH);
+            closesocket(sock_);
+            sock_ = INVALID_SOCKET;
+        }
+    }
     if (trigger && on_disconnect_) {
         on_disconnect_();
     }

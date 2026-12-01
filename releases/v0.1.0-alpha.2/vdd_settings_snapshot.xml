@@ -1,0 +1,81 @@
+<?xml version='1.0' encoding='utf-8'?>
+<vdd_settings>
+    <monitors>
+        <count>0</count>
+    </monitors>
+    <gpu>
+        <friendlyname>NVIDIA GeForce RTX 4080 Laptop GPU</friendlyname>
+    </gpu>
+    <global>
+        <g_refresh_rate>60</g_refresh_rate>
+        <g_refresh_rate>120</g_refresh_rate>
+    </global>
+    <resolutions>
+        <!-- 11-inch iPad Pro (2024 / M4) Ultra Retina XDR Native Landscape, 2420x1668@120 -->
+        <resolution>
+            <width>2420</width>
+            <height>1668</height>
+            <refresh_rate>120</refresh_rate>
+        </resolution>
+        <!-- Native Portrait -->
+        <resolution>
+            <width>1668</width>
+            <height>2420</height>
+            <refresh_rate>120</refresh_rate>
+        </resolution>
+        <!-- Optional 16:10 & 16:9 Presets -->
+        <resolution>
+            <width>2560</width>
+            <height>1600</height>
+            <refresh_rate>120</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>2560</width>
+            <height>1440</height>
+            <refresh_rate>120</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1920</width>
+            <height>1080</height>
+            <refresh_rate>120</refresh_rate>
+        </resolution>
+    </resolutions>
+    <options>
+        <CustomEdid>false</CustomEdid>
+        <PreventSpoof>false</PreventSpoof>
+        <EdidCeaOverride>false</EdidCeaOverride>
+        <HardwareCursor>true</HardwareCursor>
+        <!-- IMPORTANT: SDR10bit and HDRPlus are mutually exclusive in MttVDD! -->
+        <SDR10bit>true</SDR10bit>
+        <HDRPlus>false</HDRPlus>
+        <logging>false</logging>
+        <debuglogging>false</debuglogging>
+    </options>
+    <colour>
+        <SDR10bit>true</SDR10bit>
+        <HDRPlus>false</HDRPlus>
+        <ColourFormat>RGB</ColourFormat>
+    </colour>
+    <hdr_advanced>
+        <hdr10_static_metadata>
+            <enabled>true</enabled>
+            <!-- 11-inch iPad Pro M4 Tandem OLED: 1000 nits full-screen / 1600 nits peak -->
+            <max_display_mastering_luminance>1600.0</max_display_mastering_luminance>
+            <min_display_mastering_luminance>0.0001</min_display_mastering_luminance>
+            <max_content_light_level>1600</max_content_light_level>
+            <max_frame_avg_light_level>1000</max_frame_avg_light_level>
+        </hdr10_static_metadata>
+        <color_primaries>
+            <enabled>true</enabled>
+            <!-- Display P3 primaries (D65) -->
+            <red_x>0.680</red_x>
+            <red_y>0.320</red_y>
+            <green_x>0.265</green_x>
+            <green_y>0.690</green_y>
+            <blue_x>0.150</blue_x>
+            <blue_y>0.060</blue_y>
+            <white_x>0.3127</white_x>
+            <white_y>0.3290</white_y>
+        </color_primaries>
+    </hdr_advanced>
+</vdd_settings>

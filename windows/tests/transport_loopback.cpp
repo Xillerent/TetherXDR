@@ -126,6 +126,7 @@ struct SharedState {
     unsigned hellos = 0;
     unsigned disconnects = 0;
     bool callbackSendFailed = false;
+    unsigned peerClosures = 0;
     std::string serverError;
 };
 
@@ -188,14 +189,21 @@ bool RunSession(WiredTransport& transport, SharedState& state, int malformed, bo
         // Once the client calls Disconnect, shutdown must unblock this receive.
         char byte = 0;
         const int n = recv(client.value, &byte, 1, 0);
-        if (n != 0) SetServerError(state, n > 0 ? "unexpected extra bytes after expected frames" : "peer did not close cleanly before timeout/error");
+        if (n != 0) {
+            SetServerError(state, n > 0 ? "unexpected extra bytes after expected frames" : "peer did not close cleanly before timeout/error");
+        } else {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            ++state.peerClosures;
+            state.cv.notify_all();
+        }
     });
 
-    unsigned expectedHellos, expectedDisconnects;
+    unsigned expectedHellos, expectedDisconnects, expectedPeerClosures;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
         expectedHellos = state.hellos + 1;
         expectedDisconnects = state.disconnects + 1;
+        expectedPeerClosures = state.peerClosures + 1;
     }
     AppConfig config{};
     config.transport_mode = TransportMode::WiredNic;
@@ -222,6 +230,9 @@ bool RunSession(WiredTransport& transport, SharedState& state, int malformed, bo
     if (malformed) {
         disconnectObserved = WaitFor(state, [&] { return state.disconnects >= expectedDisconnects || !state.serverError.empty(); });
         disconnectObserved = disconnectObserved && !transport.IsConnected();
+        // Remote protocol failure must retire the host socket without waiting
+        // for the caller's later Disconnect() cleanup.
+        disconnectObserved = disconnectObserved && WaitFor(state, [&] { return state.peerClosures >= expectedPeerClosures || !state.serverError.empty(); });
     }
     transport.Disconnect();
     if (server.joinable()) server.join();

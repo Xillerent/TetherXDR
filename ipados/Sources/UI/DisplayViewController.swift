@@ -364,7 +364,7 @@ final class DisplayViewController: UIViewController {
 
     private func startDisplayLink() {
         let link = CADisplayLink(target: self, selector: #selector(onVSync))
-        // Force ProMotion 120Hz cadence on 11-inch iPad Pro (2025, M5)
+        // Request the native ProMotion cadence on the 11-inch iPad Pro (M4).
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         displayLink = link

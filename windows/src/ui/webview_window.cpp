@@ -75,7 +75,7 @@ bool WebViewWindow::CreateAndShow() {
     hwnd_ = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"TetherXDR Studio — 11\" iPad Pro (2025) 120Hz Wired Extension",
+        L"TetherXDR Studio — iPad Pro Wired Display",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT,
         1060, 780,

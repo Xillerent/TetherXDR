@@ -9,7 +9,6 @@ namespace tetherxdr {
 
 struct UsbIosDevice {
     int32_t device_id = 0;
-    std::string serial;
     std::string connection_type; // "USB"
 };
 

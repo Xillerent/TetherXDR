@@ -232,12 +232,19 @@ final class MetalVideoRenderer {
 
     private func makeTexture(from pixelBuffer: CVPixelBuffer, planeIndex: Int, cache: CVMetalTextureCache) -> (texture: MTLTexture, cvTexture: CVMetalTexture)? {
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        guard CVPixelBufferIsPlanar(pixelBuffer),
+              CVPixelBufferGetPlaneCount(pixelBuffer) == 2,
+              planeIndex == 0 || planeIndex == 1 else { return nil }
         let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, planeIndex)
         let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, planeIndex)
+        guard width > 0, height > 0 else { return nil }
 
         let mtlFormat: MTLPixelFormat
         let is10Bit = (pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
                        pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
+        let is8Bit = (pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                      pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        guard is10Bit || is8Bit else { return nil }
         if planeIndex == 0 {
             mtlFormat = is10Bit ? .r16Unorm : .r8Unorm
         } else {

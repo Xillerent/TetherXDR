@@ -1,5 +1,6 @@
 import UIKit
 import QuartzCore
+import CoreVideo
 
 final class TelemetryState {
     var connected: Bool = false
@@ -11,6 +12,7 @@ final class TelemetryState {
     var chromaMode: TxdrChromaMode = .yuv420
     var colorSpace: TxdrColorSpace = .displayP3Sdr
     var isHardwareDecode: Bool = true
+    var decodedFormat: String = ""
     var fps: Double = 0
     var bitrateMbps: Double = 0
     var captureMs: Double = 0
@@ -34,6 +36,7 @@ final class DisplayViewController: UIViewController {
     private var hudTimer: Timer?
     private let telemetry = TelemetryState()
     private let statsLock = NSLock()
+    private var lastPixelFormat: OSType = 0
     private var presentedFramesInWindow: Int = 0
     private var lastRenderUs: UInt32 = 0
     private var lastDecodeUs: UInt32 = 0
@@ -321,6 +324,7 @@ final class DisplayViewController: UIViewController {
                     )
                     self.statsLock.lock()
                     self.lastDecodeUs = decodeUs
+                    self.lastPixelFormat = CVPixelBufferGetPixelFormatType(baseBuf)
                     self.lastTransferUs = transferUs
                     self.telemetry.captureMs = Double(frameMeta.captureUs) / 1000.0
                     self.telemetry.convertMs = Double(frameMeta.convertUs) / 1000.0
@@ -381,6 +385,7 @@ final class DisplayViewController: UIViewController {
             let fps = Double(self.presentedFramesInWindow) * 2.0
             self.presentedFramesInWindow = 0
             let renderUs = self.lastRenderUs
+            let pixelFormat = self.lastPixelFormat
             let decodeUs = self.lastDecodeUs
             let transferUs = self.lastTransferUs
             self.telemetry.fps = fps
@@ -388,6 +393,11 @@ final class DisplayViewController: UIViewController {
             let isHw = self.telemetry.isHardwareDecode
             self.statsLock.unlock()
 
+            if pixelFormat != 0 {
+                self.telemetry.decodedFormat = withUnsafeBytes(of: pixelFormat.bigEndian) {
+                    String(decoding: $0, as: UTF8.self)
+                }
+            }
             if self.telemetry.connected {
                 let stats = TxdrClientStats(
                     fps: Float(fps),
@@ -450,7 +460,8 @@ final class DisplayViewController: UIViewController {
         case .displayP3Sdr: colorStr = "10b P3"
         case .bt2020PqHdr10: colorStr = "HDR10"
         }
-        let decTag = telemetry.isHardwareDecode ? "HW" : "SW"
+        let decTag = [telemetry.isHardwareDecode ? "HW" : "SW", telemetry.decodedFormat]
+            .filter { !$0.isEmpty }.joined(separator: " ")
 
         if isChinese {
             hudLabel.text = String(

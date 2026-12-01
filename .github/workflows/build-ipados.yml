@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   build-ipados-ipa:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -44,6 +44,18 @@ jobs:
             Tests/StreamReadinessTests.swift \
             -o "$RUNNER_TEMP/stream-readiness-tests"
           "$RUNNER_TEMP/stream-readiness-tests" Tests/Fixtures/first-frame-main10.hevc
+
+      - name: Decode Windows color bars with VideoToolbox
+        working-directory: ipados
+        run: |
+          swiftc -swift-version 5 \
+            Sources/Network/Protocol.swift \
+            Sources/Video/HEVCAnnexBParser.swift \
+            Sources/Video/DualStreamFramePairer.swift \
+            Sources/Video/VideoDecoder.swift \
+            Tests/VideoPixelTests.swift \
+            -o "$RUNNER_TEMP/video-pixel-tests"
+          "$RUNNER_TEMP/video-pixel-tests" Tests/Fixtures/m4-sdr-bars.hevc
 
       - name: Install XcodeGen
         run: brew install xcodegen

@@ -13,6 +13,8 @@ final class HevcStreamDecoder {
     private(set) var lastDecodeUs: UInt32 = 0
     private var currentWidth: UInt16 = 0
     private var currentHeight: UInt16 = 0
+    private var currentOutputPixelFormat: OSType?
+    private var lastLoggedOutputPixelFormat: OSType?
 
     func reset() {
         if let s = session {
@@ -24,6 +26,8 @@ final class HevcStreamDecoder {
         vps = nil
         sps = nil
         pps = nil
+        currentOutputPixelFormat = nil
+        lastLoggedOutputPixelFormat = nil
     }
 
     deinit {
@@ -31,7 +35,12 @@ final class HevcStreamDecoder {
     }
 
     /// Accepts Annex-B HEVC bitstream and synchronously returns decoded IOSurface-backed CVPixelBuffer.
-    func decodeAnnexB(_ annexB: Data, width: UInt16, height: UInt16) -> CVPixelBuffer? {
+    func decodeAnnexB(
+        _ annexB: Data,
+        width: UInt16,
+        height: UInt16,
+        outputPixelFormat: OSType = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+    ) -> CVPixelBuffer? {
         let startUs = MonotonicClock.nowMicros()
 
         if width != currentWidth || height != currentHeight {
@@ -64,8 +73,8 @@ final class HevcStreamDecoder {
             }
         }
 
-        if paramSetsUpdated || session == nil {
-            guard recreateSessionIfReady() else { return nil }
+        if paramSetsUpdated || session == nil || currentOutputPixelFormat != outputPixelFormat {
+            guard recreateSessionIfReady(outputPixelFormat: outputPixelFormat) else { return nil }
         }
 
         guard !sliceNals.isEmpty, let vtSession = session, let fmtDesc = formatDescription else {
@@ -126,6 +135,7 @@ final class HevcStreamDecoder {
         guard sbStatus == noErr, let sb = sampleBuffer else { return nil }
 
         var outputPixelBuffer: CVPixelBuffer?
+        var receivedPixelFormat: OSType?
         var infoFlags = VTDecodeInfoFlags()
         let decodeFlags: VTDecodeFrameFlags = [] // Synchronous low-latency single-frame decode
 
@@ -136,7 +146,11 @@ final class HevcStreamDecoder {
             infoFlagsOut: &infoFlags
         ) { status, _, imageBuffer, _, _ in
             if status == noErr, let img = imageBuffer {
-                outputPixelBuffer = img
+                let received = CVPixelBufferGetPixelFormatType(img)
+                receivedPixelFormat = received
+                if received == outputPixelFormat {
+                    outputPixelBuffer = img
+                }
             }
         }
 
@@ -144,11 +158,17 @@ final class HevcStreamDecoder {
             return nil
         }
 
+        if let pixelBuffer = outputPixelBuffer {
+            logOutputFormatIfNeeded(pixelBuffer)
+        } else if let receivedPixelFormat, receivedPixelFormat != outputPixelFormat {
+            logPixelFormatMismatchIfNeeded(expected: outputPixelFormat, actual: receivedPixelFormat)
+        }
+
         lastDecodeUs = UInt32(min(UInt64(UInt32.max), MonotonicClock.nowMicros() &- startUs))
         return outputPixelBuffer
     }
 
-    private func recreateSessionIfReady() -> Bool {
+    private func recreateSessionIfReady(outputPixelFormat: OSType) -> Bool {
         guard let vps = vps, let sps = sps, let pps = pps else { return false }
 
         if let s = session {
@@ -188,6 +208,7 @@ final class HevcStreamDecoder {
             kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true
         ]
         let destAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: NSNumber(value: outputPixelFormat),
             kCVPixelBufferMetalCompatibilityKey: true,
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
         ]
@@ -201,7 +222,10 @@ final class HevcStreamDecoder {
             outputCallback: nil,
             decompressionSessionOut: &newSession
         )
-        guard sStatus == noErr, let created = newSession else { return false }
+        guard sStatus == noErr, let created = newSession else {
+            NSLog("[TetherXDR] VT session creation failed: status=%d requestedPixelFormat=%@", sStatus, Self.pixelFormatLabel(outputPixelFormat))
+            return false
+        }
 
         VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
@@ -215,7 +239,38 @@ final class HevcStreamDecoder {
         }
 
         session = created
+        currentOutputPixelFormat = outputPixelFormat
         return true
+    }
+
+    private func logOutputFormatIfNeeded(_ pixelBuffer: CVPixelBuffer) {
+        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        guard lastLoggedOutputPixelFormat != pixelFormat else { return }
+        lastLoggedOutputPixelFormat = pixelFormat
+
+        let planeCount = CVPixelBufferGetPlaneCount(pixelBuffer)
+        var planeDetails: [String] = []
+        if planeCount > 0 {
+            for plane in 0..<planeCount {
+                planeDetails.append("\(CVPixelBufferGetWidthOfPlane(pixelBuffer, plane))x\(CVPixelBufferGetHeightOfPlane(pixelBuffer, plane)) stride=\(CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, plane))")
+            }
+        }
+        NSLog("[TetherXDR] VT output pixelFormat=%@ planar=%d planes=%d %@",
+              Self.pixelFormatLabel(pixelFormat), CVPixelBufferIsPlanar(pixelBuffer) ? 1 : 0,
+              planeCount, planeDetails.joined(separator: "; "))
+    }
+
+    private func logPixelFormatMismatchIfNeeded(expected: OSType, actual: OSType) {
+        guard lastLoggedOutputPixelFormat != actual else { return }
+        lastLoggedOutputPixelFormat = actual
+        NSLog("[TetherXDR] VT output pixel format mismatch: expected %@, got %@",
+              Self.pixelFormatLabel(expected), Self.pixelFormatLabel(actual))
+    }
+
+    private static func pixelFormatLabel(_ format: OSType) -> String {
+        let bytes = (0..<4).map { shift in UInt8((format >> UInt32((3 - shift) * 8)) & 0xff) }
+        let fourCC = String(bytes: bytes, encoding: .ascii) ?? "????"
+        return String(format: "%@ (0x%08X)", fourCC, format)
     }
 
 }
@@ -242,14 +297,17 @@ final class DualVideoDecoderCoordinator {
         payload: Data,
         onReady: (_ base: CVPixelBuffer, _ chroma: CVPixelBuffer?, _ meta: TxdrVideoFrameMeta, _ decodeUs: UInt32) -> Void
     ) {
+        let outputPixelFormat = decodedPixelFormat(for: meta)
         switch meta.chromaMode {
         case .yuv420, .singleStream444:
-            if let buf = baseDecoder.decodeAnnexB(payload, width: meta.width, height: meta.height) {
+            if let buf = baseDecoder.decodeAnnexB(payload, width: meta.width, height: meta.height,
+                                                  outputPixelFormat: outputPixelFormat) {
                 onReady(buf, nil, meta, baseDecoder.lastDecodeUs)
             }
 
         case .dualHw444BaseY:
-            if let buf = baseDecoder.decodeAnnexB(payload, width: meta.width, height: meta.height) {
+            if let buf = baseDecoder.decodeAnnexB(payload, width: meta.width, height: meta.height,
+                                                  outputPixelFormat: outputPixelFormat) {
                 if meta.flags.contains(.pairEnd) {
                     onReady(buf, nil, meta, baseDecoder.lastDecodeUs)
                     framePairer.reset()
@@ -259,12 +317,24 @@ final class DualVideoDecoderCoordinator {
             }
 
         case .dualHw444ChromaUV:
-            if let chromaBuf = chromaDecoder.decodeAnnexB(payload, width: meta.width, height: meta.height) {
+            if let chromaBuf = chromaDecoder.decodeAnnexB(payload, width: meta.width, height: meta.height,
+                                                          outputPixelFormat: outputPixelFormat) {
                 if let pair = framePairer.takePair(frameId: meta.frameId, chroma: chromaBuf) {
                     let combinedDecodeUs = max(baseDecoder.lastDecodeUs, chromaDecoder.lastDecodeUs)
                     onReady(pair.base, pair.chroma, pair.metadata, combinedDecodeUs)
                 }
             }
         }
+    }
+
+    private func decodedPixelFormat(for meta: TxdrVideoFrameMeta) -> OSType {
+        if meta.codec == .hevc8Bit {
+            return meta.flags.contains(.fullRange)
+                ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }
+        return meta.flags.contains(.fullRange)
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
     }
 }

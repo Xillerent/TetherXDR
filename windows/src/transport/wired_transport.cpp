@@ -1,0 +1,338 @@
+#include "transport/wired_transport.h"
+#include "transport/usbmux_client.h"
+#include "core/clock.h"
+#include "core/logger.h"
+
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <algorithm>
+#include <climits>
+#include <cstring>
+
+namespace tetherxdr {
+
+WiredTransport::WiredTransport() {
+    WSADATA wsa{};
+    winsock_ok_ = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+}
+
+WiredTransport::~WiredTransport() {
+    Disconnect();
+    if (winsock_ok_) WSACleanup();
+}
+
+SOCKET WiredTransport::TryConnectTcpWithTimeout(const std::string& ip, uint16_t port, int timeoutMs) {
+    if (ip.empty()) return INVALID_SOCKET;
+
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
+
+    u_long nonBlocking = 1;
+    ioctlsocket(s, FIONBIO, &nonBlocking);
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
+        closesocket(s);
+        return INVALID_SOCKET;
+    }
+
+    int rc = connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (rc != 0) {
+        int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+            closesocket(s);
+            return INVALID_SOCKET;
+        }
+        fd_set writeSet;
+        FD_ZERO(&writeSet);
+        FD_SET(s, &writeSet);
+        timeval tv{};
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+        if (select(0, nullptr, &writeSet, nullptr, &tv) <= 0) {
+            closesocket(s);
+            return INVALID_SOCKET;
+        }
+        int soErr = 0;
+        int optLen = sizeof(soErr);
+        getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soErr), &optLen);
+        if (soErr != 0) {
+            closesocket(s);
+            return INVALID_SOCKET;
+        }
+    }
+
+    nonBlocking = 0;
+    ioctlsocket(s, FIONBIO, &nonBlocking);
+
+    BOOL nodelay = TRUE;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    int bufSize = 4 * 1024 * 1024;
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bufSize), sizeof(bufSize));
+    DWORD sendTimeoutMs = 1000;
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sendTimeoutMs), sizeof(sendTimeoutMs));
+    return s;
+}
+
+SOCKET WiredTransport::TryConnectWiredNic(const std::string& manualIp, uint16_t port) {
+    if (!manualIp.empty()) {
+        return TryConnectTcpWithTimeout(manualIp, port, 120);
+    }
+
+    // Probe Apple USB-NCM / Thunderbolt Bridge / ICS common peer subnets on active wired Ethernet NICs
+    ULONG bufLen = 15000;
+    std::vector<uint8_t> buf(bufLen);
+    auto* addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST, nullptr, addrs, &bufLen) == ERROR_BUFFER_OVERFLOW) {
+        buf.resize(bufLen);
+        addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data());
+    }
+    if (GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST, nullptr, addrs, &bufLen) != NO_ERROR) {
+        return INVALID_SOCKET;
+    }
+
+    for (auto* a = addrs; a != nullptr; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp) continue;
+        if (a->IfType != IF_TYPE_ETHERNET_CSMACD) continue;
+
+        std::wstring desc(a->Description ? a->Description : L"");
+        bool looksWiredPeer = (desc.find(L"Apple") != std::wstring::npos ||
+                               desc.find(L"USB") != std::wstring::npos ||
+                               desc.find(L"Thunderbolt") != std::wstring::npos ||
+                               desc.find(L"NCM") != std::wstring::npos);
+        if (!looksWiredPeer) continue;
+
+        for (auto* ua = a->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+            if (ua->Address.lpSockaddr->sa_family != AF_INET) continue;
+            auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
+            uint32_t ipHost = ntohl(sin->sin_addr.s_addr);
+            // Common peer gateway (.1) on Apple NCM 172.20.10.x or ICS 192.168.137.x
+            uint32_t peer1 = (ipHost & 0xFFFFFF00u) | 1u;
+            in_addr peerAddr{};
+            peerAddr.s_addr = htonl(peer1);
+            char ipStr[32]{};
+            inet_ntop(AF_INET, &peerAddr, ipStr, sizeof(ipStr));
+            SOCKET s = TryConnectTcpWithTimeout(ipStr, port, 60);
+            if (s != INVALID_SOCKET) {
+                TXDR_LOG_INFO(std::string("Connected via Direct Wired NIC peer: ") + ipStr);
+                return s;
+            }
+        }
+    }
+    return INVALID_SOCKET;
+}
+
+bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTransport) {
+    Disconnect();
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mu_);
+    if (!winsock_ok_) return false;
+
+    SOCKET s = INVALID_SOCKET;
+    outActiveTransport = "None";
+
+    // Auto mode: Wired NIC first -> instant fallback to usbmuxd USB tunnel
+    if (cfg.transport_mode == TransportMode::Auto || cfg.transport_mode == TransportMode::WiredNic) {
+        s = TryConnectWiredNic(cfg.wired_nic_ip, cfg.tcp_port);
+        if (s != INVALID_SOCKET) {
+            outActiveTransport = "Wired NIC";
+        }
+    }
+
+    if (s == INVALID_SOCKET &&
+        (cfg.transport_mode == TransportMode::Auto || cfg.transport_mode == TransportMode::UsbMuxOnly)) {
+        auto devs = UsbMuxClient::ListUsbDevices();
+        for (const auto& d : devs) {
+            s = UsbMuxClient::ConnectToDevicePort(d.device_id, cfg.tcp_port);
+            if (s != INVALID_SOCKET) {
+                outActiveTransport = "USB usbmuxd";
+                TXDR_LOG_INFO("Connected via USB usbmuxd tunnel to DeviceID=" + std::to_string(d.device_id) +
+                              " serial=" + d.serial);
+                break;
+            }
+        }
+    }
+
+    if (s == INVALID_SOCKET) {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> sendLock(send_mu_);
+        sock_ = s;
+        connected_.store(true);
+    }
+    recv_thread_ = std::thread(&WiredTransport::RecvLoop, this, s);
+    return true;
+}
+
+void WiredTransport::Disconnect() {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mu_);
+    bool wasConnected = connected_.exchange(false);
+    {
+        std::lock_guard<std::mutex> sendLock(send_mu_);
+        if (sock_ != INVALID_SOCKET) {
+            shutdown(sock_, SD_BOTH);
+            closesocket(sock_);
+            sock_ = INVALID_SOCKET;
+        }
+    }
+    if (recv_thread_.joinable()) {
+        // The receive callback never owns lifecycle operations; external Stop/Connect
+        // can safely wait for it to observe shutdown and exit.
+        if (std::this_thread::get_id() != recv_thread_.get_id()) recv_thread_.join();
+    }
+    if (wasConnected) {
+        TXDR_LOG_INFO("WiredTransport disconnected.");
+    }
+}
+
+void WiredTransport::BreakSocketLocked() {
+    connected_.store(false);
+    if (sock_ != INVALID_SOCKET) shutdown(sock_, SD_BOTH);
+}
+
+bool WiredTransport::SendBuffersLocked(WSABUF* buffers, DWORD count, DWORD expected) {
+    DWORD remaining = expected;
+    DWORD index = 0;
+    while (remaining && index < count) {
+        DWORD sent = 0;
+        if (WSASend(sock_, buffers + index, count - index, &sent, 0, nullptr, nullptr) != 0 || sent == 0) {
+            BreakSocketLocked();
+            return false;
+        }
+        remaining -= sent;
+        while (sent && index < count) {
+            if (sent >= buffers[index].len) {
+                sent -= buffers[index].len;
+                ++index;
+            } else {
+                buffers[index].buf += sent;
+                buffers[index].len -= sent;
+                sent = 0;
+            }
+        }
+    }
+    if (remaining != 0) { BreakSocketLocked(); return false; }
+    return true;
+}
+
+bool WiredTransport::SendPacket(PacketType type, const void* payload, uint32_t payloadSize, uint32_t flags) {
+    std::lock_guard<std::mutex> lk(send_mu_);
+    if (!connected_.load() || sock_ == INVALID_SOCKET || payloadSize > 16u * 1024u * 1024u || (payloadSize && !payload)) return false;
+
+    PacketHeader hdr{};
+    hdr.magic = kProtocolMagic;
+    hdr.version = kProtocolVersion;
+    hdr.type = static_cast<uint16_t>(type);
+    hdr.flags = flags;
+    hdr.payload_size = payloadSize;
+    hdr.seq_id = send_seq_.fetch_add(1);
+    hdr.timestamp_us = MonotonicClock::NowMicros();
+
+    WSABUF bufs[2];
+    DWORD bufCount = 1;
+    bufs[0].buf = reinterpret_cast<CHAR*>(&hdr);
+    bufs[0].len = sizeof(hdr);
+    if (payload && payloadSize > 0) {
+        bufs[1].buf = reinterpret_cast<CHAR*>(const_cast<void*>(payload));
+        bufs[1].len = payloadSize;
+        bufCount = 2;
+    }
+
+    return SendBuffersLocked(bufs, bufCount, static_cast<DWORD>(sizeof(hdr)) + payloadSize);
+}
+
+bool WiredTransport::SendVideoFrame(const VideoFrameMeta& meta, const uint8_t* bitstream, uint32_t bitstreamSize) {
+    std::lock_guard<std::mutex> lk(send_mu_);
+    if (!connected_.load() || sock_ == INVALID_SOCKET || bitstreamSize == 0 || !bitstream ||
+        bitstreamSize > 16u * 1024u * 1024u - sizeof(VideoFrameMeta)) return false;
+
+    VideoFrameMeta stamped = meta;
+    stamped.send_qpc_us = MonotonicClock::NowMicros();
+
+    PacketHeader hdr{};
+    hdr.magic = kProtocolMagic;
+    hdr.version = kProtocolVersion;
+    hdr.type = static_cast<uint16_t>(PacketType::VideoFrame);
+    hdr.flags = 0;
+    hdr.payload_size = static_cast<uint32_t>(sizeof(VideoFrameMeta) + bitstreamSize);
+    hdr.seq_id = send_seq_.fetch_add(1);
+    hdr.timestamp_us = stamped.send_qpc_us;
+
+    WSABUF bufs[3];
+    bufs[0].buf = reinterpret_cast<CHAR*>(&hdr);
+    bufs[0].len = sizeof(hdr);
+    bufs[1].buf = reinterpret_cast<CHAR*>(&stamped);
+    bufs[1].len = sizeof(stamped);
+    bufs[2].buf = reinterpret_cast<CHAR*>(const_cast<uint8_t*>(bitstream));
+    bufs[2].len = bitstreamSize;
+
+    return SendBuffersLocked(bufs, 3, static_cast<DWORD>(sizeof(hdr) + sizeof(stamped) + bitstreamSize));
+}
+
+bool WiredTransport::SendAudioPacket(const AudioPacketMeta& meta, const uint8_t* pcm, uint32_t pcmSize) {
+    std::lock_guard<std::mutex> lk(send_mu_);
+    if (!connected_.load() || sock_ == INVALID_SOCKET || (pcmSize && !pcm) ||
+        pcmSize > 16u * 1024u * 1024u - sizeof(AudioPacketMeta)) return false;
+
+    PacketHeader hdr{};
+    hdr.magic = kProtocolMagic;
+    hdr.version = kProtocolVersion;
+    hdr.type = static_cast<uint16_t>(PacketType::AudioPacket);
+    hdr.flags = 0;
+    hdr.payload_size = static_cast<uint32_t>(sizeof(AudioPacketMeta) + pcmSize);
+    hdr.seq_id = send_seq_.fetch_add(1);
+    hdr.timestamp_us = MonotonicClock::NowMicros();
+
+    WSABUF bufs[3];
+    bufs[0].buf = reinterpret_cast<CHAR*>(&hdr);
+    bufs[0].len = sizeof(hdr);
+    bufs[1].buf = reinterpret_cast<CHAR*>(const_cast<AudioPacketMeta*>(&meta));
+    bufs[1].len = sizeof(meta);
+    bufs[2].buf = reinterpret_cast<CHAR*>(const_cast<uint8_t*>(pcm));
+    bufs[2].len = pcmSize;
+
+    return SendBuffersLocked(bufs, 3, static_cast<DWORD>(sizeof(hdr) + sizeof(meta) + pcmSize));
+}
+
+bool WiredTransport::SendPing() {
+    PingPongPayload p{};
+    p.host_send_us = MonotonicClock::NowMicros();
+    return SendPacket(PacketType::Ping, &p, sizeof(p));
+}
+
+void WiredTransport::RecvLoop(SOCKET socket) {
+    auto recvExact = [&](void* dst, size_t len) -> bool {
+        char* p = reinterpret_cast<char*>(dst);
+        size_t got = 0;
+        while (got < len && connected_.load()) {
+            int r = recv(socket, p + got, static_cast<int>(std::min<size_t>(len - got, INT_MAX)), 0);
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return got == len;
+    };
+
+    while (connected_.load()) {
+        PacketHeader hdr{};
+        if (!recvExact(&hdr, sizeof(hdr))) break;
+        if (hdr.magic != kProtocolMagic || hdr.version != kProtocolVersion || hdr.payload_size > 16 * 1024 * 1024) break;
+
+        std::vector<uint8_t> payload(hdr.payload_size);
+        if (hdr.payload_size > 0 && !recvExact(payload.data(), hdr.payload_size)) break;
+
+        if (on_packet_) {
+            on_packet_(hdr, payload);
+        }
+    }
+
+    bool trigger = connected_.exchange(false);
+    if (trigger && on_disconnect_) {
+        on_disconnect_();
+    }
+}
+
+} // namespace tetherxdr

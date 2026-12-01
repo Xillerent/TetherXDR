@@ -1,0 +1,235 @@
+#include "encode/nvenc_encoder.h"
+
+#include <windows.h>
+#include <wrl/client.h>
+#include <ffnvcodec/nvEncodeAPI.h>
+#include <algorithm>
+#include <chrono>
+#include <sstream>
+
+namespace tetherxdr {
+namespace {
+using Clock = std::chrono::steady_clock;
+
+std::string StatusText(NVENCSTATUS status) {
+    return "NVENC status " + std::to_string(static_cast<int>(status));
+}
+
+bool Check(NVENCSTATUS s, std::string& error, const char* operation) {
+    if (s == NV_ENC_SUCCESS) return true;
+    error = std::string(operation) + " failed: " + StatusText(s);
+    return false;
+}
+
+struct ApiHolder {
+    HMODULE module = nullptr;
+    NV_ENCODE_API_FUNCTION_LIST api{};
+    bool Load(std::string& error) {
+        module = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module) {
+            error = "NVIDIA NVENC runtime nvEncodeAPI64.dll is unavailable (install/update the NVIDIA driver).";
+            return false;
+        }
+        using CreateInstanceFn = NVENCSTATUS (NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*);
+        auto create = reinterpret_cast<CreateInstanceFn>(GetProcAddress(module, "NvEncodeAPICreateInstance"));
+        if (!create) {
+            error = "NVENC runtime does not export NvEncodeAPICreateInstance.";
+            FreeLibrary(module);
+            module = nullptr;
+            return false;
+        }
+        api.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+        if (!Check(create(&api), error, "NvEncodeAPICreateInstance")) {
+            FreeLibrary(module);
+            module = nullptr;
+            api = {};
+            return false;
+        }
+        return true;
+    }
+    ~ApiHolder() { if (module) FreeLibrary(module); }
+};
+}
+
+class NvencSession {
+public:
+    ~NvencSession() { Close(); }
+
+    bool Open(ApiHolder* sharedApi, ID3D11Device* device, uint32_t width, uint32_t height,
+              uint32_t fps, uint32_t bitrate, std::string& error) {
+        api_ = sharedApi;
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open{};
+        open.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        open.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
+        open.device = device;
+        open.apiVersion = NVENCAPI_VERSION;
+        if (!Check(api_->api.nvEncOpenEncodeSessionEx(&open, &encoder_), error, "nvEncOpenEncodeSessionEx")) return false;
+
+        NV_ENC_PRESET_CONFIG preset{};
+        preset.version = NV_ENC_PRESET_CONFIG_VER;
+        preset.presetCfg.version = NV_ENC_CONFIG_VER;
+        if (!Check(api_->api.nvEncGetEncodePresetConfigEx(encoder_, NV_ENC_CODEC_HEVC_GUID,
+                    NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset), error,
+                    "nvEncGetEncodePresetConfigEx")) return false;
+        NV_ENC_CONFIG config = preset.presetCfg;
+        config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN10_GUID;
+        config.gopLength = NVENC_INFINITE_GOPLENGTH;
+        config.frameIntervalP = 1;
+        config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        config.rcParams.averageBitRate = std::max<uint32_t>(bitrate, 1000000u);
+        config.rcParams.maxBitRate = config.rcParams.averageBitRate;
+        config.rcParams.enableLookahead = 0;
+        config.rcParams.enableAQ = 0;
+        config.encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
+        config.encodeCodecConfig.hevcConfig.chromaFormatIDC = 1;
+        config.encodeCodecConfig.hevcConfig.inputBitDepth = NV_ENC_BIT_DEPTH_10;
+        config.encodeCodecConfig.hevcConfig.outputBitDepth = NV_ENC_BIT_DEPTH_10;
+        config.encodeCodecConfig.hevcConfig.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+
+        NV_ENC_INITIALIZE_PARAMS init{};
+        init.version = NV_ENC_INITIALIZE_PARAMS_VER;
+        init.encodeGUID = NV_ENC_CODEC_HEVC_GUID;
+        init.presetGUID = NV_ENC_PRESET_P4_GUID;
+        init.encodeWidth = width; init.encodeHeight = height;
+        init.darWidth = width; init.darHeight = height;
+        init.frameRateNum = fps; init.frameRateDen = 1;
+        init.enablePTD = 1; init.enableEncodeAsync = 0;
+        init.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        init.encodeConfig = &config;
+        if (!Check(api_->api.nvEncInitializeEncoder(encoder_, &init), error, "nvEncInitializeEncoder")) return false;
+
+        NV_ENC_CREATE_BITSTREAM_BUFFER create{};
+        create.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+        if (!Check(api_->api.nvEncCreateBitstreamBuffer(encoder_, &create), error, "nvEncCreateBitstreamBuffer")) return false;
+        bitstream_ = create.bitstreamBuffer;
+        width_ = width; height_ = height; gop_ = std::max<uint32_t>(fps * 2u, 1u);
+        return true;
+    }
+
+    bool Encode(ID3D11Texture2D* texture, bool forceIdr, uint64_t frameIndex,
+                std::vector<uint8_t>& bytes, bool& keyframe, std::string& error) {
+        if (!texture || !encoder_) { error = "Encode called with no texture or initialized NVENC session."; return false; }
+        D3D11_TEXTURE2D_DESC desc{}; texture->GetDesc(&desc);
+        if (desc.Width != width_ || desc.Height != height_ || desc.Format != DXGI_FORMAT_P010) {
+            error = "NVENC input texture must be P010 and match the configured dimensions."; return false;
+        }
+
+        NV_ENC_REGISTER_RESOURCE reg{};
+        reg.version = NV_ENC_REGISTER_RESOURCE_VER;
+        reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+        reg.width = width_; reg.height = height_;
+        reg.resourceToRegister = texture;
+        reg.bufferFormat = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+        if (!Check(api_->api.nvEncRegisterResource(encoder_, &reg), error, "nvEncRegisterResource")) return false;
+
+        NV_ENC_MAP_INPUT_RESOURCE map{};
+        map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+        map.registeredResource = reg.registeredResource;
+        bool mapped = false, locked = false;
+        auto cleanup = [&]() {
+            if (locked) api_->api.nvEncUnlockBitstream(encoder_, bitstream_);
+            if (mapped) api_->api.nvEncUnmapInputResource(encoder_, map.mappedResource);
+            api_->api.nvEncUnregisterResource(encoder_, reg.registeredResource);
+        };
+        if (!Check(api_->api.nvEncMapInputResource(encoder_, &map), error, "nvEncMapInputResource")) {
+            api_->api.nvEncUnregisterResource(encoder_, reg.registeredResource); return false;
+        }
+        mapped = true;
+        NV_ENC_PIC_PARAMS pic{};
+        pic.version = NV_ENC_PIC_PARAMS_VER;
+        pic.inputWidth = width_; pic.inputHeight = height_;
+        pic.inputBuffer = map.mappedResource;
+        pic.bufferFmt = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+        pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+        pic.outputBitstream = bitstream_;
+        pic.frameIdx = static_cast<uint32_t>(frameIndex);
+        pic.inputTimeStamp = frameIndex;
+        if (forceIdr || frameIndex % gop_ == 0) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+        NVENCSTATUS status = api_->api.nvEncEncodePicture(encoder_, &pic);
+        if (status != NV_ENC_SUCCESS) { error = "nvEncEncodePicture failed: " + StatusText(status); cleanup(); return false; }
+
+        NV_ENC_LOCK_BITSTREAM lock{};
+        lock.version = NV_ENC_LOCK_BITSTREAM_VER;
+        lock.outputBitstream = bitstream_;
+        lock.doNotWait = 0;
+        status = api_->api.nvEncLockBitstream(encoder_, &lock);
+        if (!Check(status, error, "nvEncLockBitstream")) { cleanup(); return false; }
+        locked = true;
+        const auto* data = static_cast<const uint8_t*>(lock.bitstreamBufferPtr);
+        bytes.assign(data, data + lock.bitstreamSizeInBytes);
+        keyframe = lock.pictureType == NV_ENC_PIC_TYPE_IDR;
+        cleanup();
+        return true;
+    }
+
+    void Close() {
+        if (encoder_ && api_) {
+            if (bitstream_) api_->api.nvEncDestroyBitstreamBuffer(encoder_, bitstream_);
+            api_->api.nvEncDestroyEncoder(encoder_);
+        }
+        bitstream_ = nullptr; encoder_ = nullptr; api_ = nullptr;
+    }
+
+private:
+    ApiHolder* api_ = nullptr;
+    void* encoder_ = nullptr;
+    NV_ENC_OUTPUT_PTR bitstream_ = nullptr;
+    uint32_t width_ = 0, height_ = 0, gop_ = 240;
+};
+
+DualNvEncEngine::DualNvEncEngine() = default;
+DualNvEncEngine::~DualNvEncEngine() { Shutdown(); }
+
+bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t height,
+                                 uint16_t refreshHz, uint32_t bitrateMbps, bool dual444) {
+    Shutdown(); last_error_.clear();
+    if (!device || !width || !height || !refreshHz || !bitrateMbps) {
+        last_error_ = "NVENC initialization requires a D3D11 device, nonzero dimensions, refresh rate, and bitrate.";
+        return false;
+    }
+    // Own the API module for the lifetime of both sessions. The static is intentionally
+    // process-lived because session objects hold its function table.
+    static ApiHolder api;
+    if (!api.module && !api.Load(last_error_)) return false;
+    base_ = std::make_unique<NvencSession>();
+    // Allocate the target bitrate in proportion to coded pixels; the two streams sum to
+    // the requested target instead of each independently consuming the full bitrate.
+    const uint64_t total = static_cast<uint64_t>(bitrateMbps) * 1000000ULL;
+    const uint64_t divisor = dual444 ? 3ULL : 1ULL;
+    const uint32_t baseRate = static_cast<uint32_t>(std::min<uint64_t>(total / divisor, UINT32_MAX));
+    if (!base_->Open(&api, device, width, height, refreshHz, baseRate, last_error_)) { Shutdown(); return false; }
+    if (dual444) {
+        chroma_ = std::make_unique<NvencSession>();
+        const uint32_t chromaRate = static_cast<uint32_t>(std::min<uint64_t>(total * 2ULL / 3ULL, UINT32_MAX));
+        if (!chroma_->Open(&api, device, width, static_cast<uint32_t>(height) * 2u,
+                           refreshHz, chromaRate, last_error_)) { Shutdown(); return false; }
+    }
+    width_ = width; height_ = height; refresh_hz_ = refreshHz; dual_ = dual444;
+    return true;
+}
+
+void DualNvEncEngine::Shutdown() {
+    chroma_.reset(); base_.reset();
+    width_ = height_ = refresh_hz_ = 0; frame_index_ = 0; dual_ = false;
+}
+
+bool DualNvEncEngine::EncodeFrame(ID3D11Texture2D* baseP010, ID3D11Texture2D* chromaP010,
+                                 bool forceIdr, DualEncodedResult& result) {
+    result = {};
+    if (!base_) { last_error_ = "NVENC encoder has not been initialized."; return false; }
+    const auto start = Clock::now();
+    bool baseKey = false, chromaKey = false;
+    const uint64_t frameIndex = frame_index_++;
+    if (!base_->Encode(baseP010, forceIdr, frameIndex, result.base_bitstream, baseKey, last_error_)) return false;
+    if (dual_) {
+        if (!chromaP010 || !chroma_ || !chroma_->Encode(chromaP010, forceIdr, frameIndex,
+                result.chroma_bitstream, chromaKey, last_error_)) {
+            result = {}; return false;
+        }
+    }
+    result.is_keyframe = baseKey && (!dual_ || chromaKey);
+    result.encode_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
+    return true;
+}
+
+} // namespace tetherxdr

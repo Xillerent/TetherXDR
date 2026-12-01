@@ -1,0 +1,90 @@
+cmake_minimum_required(VERSION 3.24)
+project(TetherXDR VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(MSVC)
+    add_compile_options(/W3 /EHsc /utf-8 /MP /DNOMINMAX /DWIN32_LEAN_AND_MEAN /DUNICODE /D_UNICODE)
+endif()
+
+# Locate bundled third-party headers/libs
+file(GLOB NV_HEADER_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nv-codec-headers/*/include")
+set(WV2_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/build/native/include")
+set(WV2_LIB_FILE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/build/native/x64/WebView2LoaderStatic.lib")
+
+set(TETHERXDR_SOURCES
+    src/main.cpp
+    src/core/engine.cpp
+    src/vdd/vdd_manager.cpp
+    src/capture/dxgi_capture.cpp
+    src/encode/nvenc_encoder.cpp
+    src/transport/usbmux_client.cpp
+    src/transport/wired_transport.cpp
+    src/input/input_injector.cpp
+    src/audio/wasapi_capture.cpp
+    src/ui/webview_window.cpp
+)
+
+add_executable(TetherXDR WIN32 ${TETHERXDR_SOURCES})
+
+target_include_directories(TetherXDR PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../protocol"
+    ${NV_HEADER_DIRS}
+    "${WV2_INCLUDE_DIR}"
+)
+
+target_link_libraries(TetherXDR PRIVATE
+    "${WV2_LIB_FILE}"
+    d3d11
+    dxgi
+    d3dcompiler
+    ws2_32
+    iphlpapi
+    ole32
+    oleaut32
+    shlwapi
+    shell32
+    user32
+    gdi32
+    avrt
+    mmdevapi
+    winmm
+    dwmapi
+    advapi32
+)
+
+option(TETHERXDR_BUILD_TESTS "Build local hardware verification tools" OFF)
+if(TETHERXDR_BUILD_TESTS)
+    add_executable(tetherxdr_vdd_smoke tests/vdd_smoke.cpp src/vdd/vdd_manager.cpp)
+    target_include_directories(tetherxdr_vdd_smoke PRIVATE src ../protocol)
+    target_link_libraries(tetherxdr_vdd_smoke PRIVATE setupapi user32 advapi32)
+    add_executable(tetherxdr_gpu_smoke tests/gpu_smoke.cpp src/encode/nvenc_encoder.cpp)
+    target_include_directories(tetherxdr_gpu_smoke PRIVATE src ../protocol ${NV_HEADER_DIRS})
+    target_link_libraries(tetherxdr_gpu_smoke PRIVATE d3d11 dxgi)
+    add_executable(tetherxdr_transport_loopback tests/transport_loopback.cpp
+        src/transport/wired_transport.cpp src/transport/usbmux_client.cpp)
+    target_include_directories(tetherxdr_transport_loopback PRIVATE src ../protocol)
+    target_link_libraries(tetherxdr_transport_loopback PRIVATE ws2_32 iphlpapi)
+    enable_testing()
+    add_test(NAME transport_loopback COMMAND tetherxdr_transport_loopback)
+    set_tests_properties(transport_loopback PROPERTIES TIMEOUT 30)
+endif()
+
+# Keep the portable runtime assets up to date on an HTML-only build as well.
+add_custom_target(tetherxdr_assets
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/ui" "$<TARGET_FILE_DIR:TetherXDR>/ui"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../docs" "$<TARGET_FILE_DIR:TetherXDR>/docs"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:TetherXDR>/vdd"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/vdd/install_vdd.ps1"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vdd/vdd_settings_tetherxdr.xml" "$<TARGET_FILE_DIR:TetherXDR>/vdd"
+    VERBATIM)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vdd/downloaded/25.7.23/VirtualDisplayDriver/MttVDD.inf")
+    add_custom_command(TARGET tetherxdr_assets POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/vdd/downloaded/25.7.23/VirtualDisplayDriver"
+            "$<TARGET_FILE_DIR:TetherXDR>/vdd/downloaded/25.7.23/VirtualDisplayDriver" VERBATIM)
+endif()
+add_dependencies(TetherXDR tetherxdr_assets)

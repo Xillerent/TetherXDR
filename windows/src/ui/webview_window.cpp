@@ -1,0 +1,309 @@
+#include "ui/webview_window.h"
+#include "core/logger.h"
+
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <shlwapi.h>
+#include <wrl/event.h>
+#include <wtsapi32.h>
+#include <sstream>
+#include <iomanip>
+#include <regex>
+
+#pragma comment(lib, "wtsapi32.lib")
+
+namespace tetherxdr {
+
+using Microsoft::WRL::Callback;
+using Microsoft::WRL::ComPtr;
+
+static constexpr UINT_PTR kTimerTelemetryId = 1001;
+
+static std::string EscapeJson(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (char c : s) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': break;
+        case '\t': out += "  "; break;
+        default:
+            if (static_cast<unsigned char>(c) >= 0x20) out += c;
+            break;
+        }
+    }
+    return out;
+}
+
+static std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+static std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+WebViewWindow::WebViewWindow(HINSTANCE hInst, TetherEngine& engine)
+    : hinst_(hInst), engine_(engine) {}
+
+WebViewWindow::~WebViewWindow() {
+    if (hwnd_) {
+        WTSUnRegisterSessionNotification(hwnd_);
+    }
+}
+
+bool WebViewWindow::CreateAndShow() {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WebViewWindow::WndProc;
+    wc.hInstance = hinst_;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = CreateSolidBrush(RGB(11, 13, 18));
+    wc.lpszClassName = L"TetherXDRMainWindow";
+    RegisterClassExW(&wc);
+
+    hwnd_ = CreateWindowExW(
+        0,
+        wc.lpszClassName,
+        L"TetherXDR Studio — 11\" iPad Pro (2025) 120Hz Wired Extension",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        1060, 780,
+        nullptr, nullptr, hinst_, this);
+
+    if (!hwnd_) return false;
+
+    // Enable Windows 11 dark title bar
+    BOOL darkMode = TRUE;
+    DwmSetWindowAttribute(hwnd_, 20, &darkMode, sizeof(darkMode));
+
+    // Register lock/unlock & sleep/wake notifications for OLED burn-in care & auto-reconnect
+    WTSRegisterSessionNotification(hwnd_, NOTIFY_FOR_THIS_SESSION);
+
+    ShowWindow(hwnd_, SW_SHOW);
+    UpdateWindow(hwnd_);
+
+    InitWebView();
+    SetTimer(hwnd_, kTimerTelemetryId, 500, nullptr);
+    return true;
+}
+
+int WebViewWindow::RunMessageLoop() {
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return static_cast<int>(msg.wParam);
+}
+
+LRESULT CALLBACK WebViewWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    WebViewWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        self = reinterpret_cast<WebViewWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    } else {
+        self = reinterpret_cast<WebViewWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (self) {
+        return self->HandleMessage(hwnd, msg, wp, lp);
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT WebViewWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_SIZE:
+        ResizeWebView();
+        return 0;
+    case WM_TIMER:
+        if (wp == kTimerTelemetryId) {
+            PushTelemetryToUi();
+        }
+        return 0;
+    case WM_POWERBROADCAST:
+        if (wp == PBT_APMSUSPEND) {
+            engine_.NotifyPowerEvent(true);
+        } else if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+            engine_.NotifyPowerEvent(false);
+        }
+        return TRUE;
+    case WM_WTSSESSION_CHANGE:
+        if (wp == WTS_SESSION_LOCK) {
+            engine_.NotifyPowerEvent(true);
+        } else if (wp == WTS_SESSION_UNLOCK) {
+            engine_.NotifyPowerEvent(false);
+        }
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, kTimerTelemetryId);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void WebViewWindow::ResizeWebView() {
+    if (!controller_ || !hwnd_) return;
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    controller_->put_Bounds(rc);
+}
+
+void WebViewWindow::InitWebView() {
+    wchar_t exePath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    PathRemoveFileSpecW(exePath);
+    std::wstring userDataDir = std::wstring(exePath) + L"\\webview2_data";
+    std::wstring uiIndex = std::wstring(exePath) + L"\\ui\\index.html";
+
+    CreateCoreWebView2EnvironmentWithOptions(
+        nullptr,
+        userDataDir.c_str(),
+        nullptr,
+        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+            [this, uiIndex](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
+                if (FAILED(hr) || !env) {
+                    TXDR_LOG_ERR("WebView2 environment creation failed hr=" + std::to_string(hr));
+                    return hr;
+                }
+                env->CreateCoreWebView2Controller(
+                    hwnd_,
+                    Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                        [this, uiIndex](HRESULT hr2, ICoreWebView2Controller* ctrl) -> HRESULT {
+                            if (FAILED(hr2) || !ctrl) return hr2;
+                            controller_ = ctrl;
+                            controller_->get_CoreWebView2(&webview_);
+                            ResizeWebView();
+
+                            if (webview_) {
+                                webview_->add_WebMessageReceived(
+                                    Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+                                        [this](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                                            LPWSTR msgRaw = nullptr;
+                                            if (SUCCEEDED(args->TryGetWebMessageAsString(&msgRaw)) && msgRaw) {
+                                                HandleWebMessage(msgRaw);
+                                                CoTaskMemFree(msgRaw);
+                                            }
+                                            return S_OK;
+                                        }).Get(),
+                                    nullptr);
+
+                                std::wstring fileUrl = L"file:///" + uiIndex;
+                                for (auto& ch : fileUrl) {
+                                    if (ch == L'\\') ch = L'/';
+                                }
+                                webview_->Navigate(fileUrl.c_str());
+                            }
+                            return S_OK;
+                        }).Get());
+                return S_OK;
+            }).Get());
+}
+
+void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
+    std::string json = WideToUtf8(jsonW);
+
+    auto getStr = [&](const std::string& key) -> std::string {
+        std::regex re("\"" + key + "\"\\s*:\\s*\"([^\"]*)\"");
+        std::smatch m;
+        return std::regex_search(json, m, re) ? m[1].str() : "";
+    };
+    auto getInt = [&](const std::string& key, int defVal) -> int {
+        std::regex re("\"" + key + "\"\\s*:\\s*(-?\\d+)");
+        std::smatch m;
+        return std::regex_search(json, m, re) ? std::stoi(m[1].str()) : defVal;
+    };
+    auto getBool = [&](const std::string& key, bool defVal) -> bool {
+        std::regex re("\"" + key + "\"\\s*:\\s*(true|false)");
+        std::smatch m;
+        return std::regex_search(json, m, re) ? (m[1].str() == "true") : defVal;
+    };
+
+    std::string cmd = getStr("cmd");
+    if (cmd == "update_config") {
+        AppConfig cfg = engine_.GetConfig();
+        cfg.width = static_cast<uint16_t>(getInt("width", cfg.width));
+        cfg.height = static_cast<uint16_t>(getInt("height", cfg.height));
+        cfg.refresh_hz = static_cast<uint16_t>(getInt("refresh_hz", cfg.refresh_hz));
+        cfg.chroma_mode = static_cast<ChromaMode>(getInt("chroma_mode", static_cast<int>(cfg.chroma_mode)));
+        cfg.color_space = static_cast<ColorSpace>(getInt("color_space", static_cast<int>(cfg.color_space)));
+        cfg.bitrate_mbps = static_cast<uint32_t>(getInt("bitrate_mbps", static_cast<int>(cfg.bitrate_mbps)));
+        cfg.mirror_mode = getBool("mirror_mode", cfg.mirror_mode);
+        cfg.transport_mode = static_cast<TransportMode>(getInt("transport_mode", static_cast<int>(cfg.transport_mode)));
+        cfg.wired_nic_ip = getStr("wired_nic_ip");
+        cfg.audio_enabled = getBool("audio_enabled", cfg.audio_enabled);
+        cfg.pen_input_enabled = getBool("pen_input_enabled", cfg.pen_input_enabled);
+        cfg.oled_protect = getBool("oled_protect", cfg.oled_protect);
+        std::string lang = getStr("language");
+        if (!lang.empty()) cfg.language = lang;
+        engine_.UpdateConfig(cfg);
+    } else if (cmd == "reconnect") {
+        engine_.ForceReconnect();
+    } else if (cmd == "install_vdd") {
+        wchar_t directory[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, directory, MAX_PATH);
+        PathRemoveFileSpecW(directory);
+        std::wstring script = std::wstring(directory) + L"\\vdd\\install_vdd.ps1";
+        std::wstring args = L"-NoProfile -ExecutionPolicy RemoteSigned -File \"" + script + L"\"";
+        ShellExecuteW(hwnd_, L"runas", L"powershell.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+    } else if (cmd == "open_docs") {
+        wchar_t directory[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, directory, MAX_PATH);
+        PathRemoveFileSpecW(directory);
+        std::wstring docs = std::wstring(directory) + L"\\docs";
+        ShellExecuteW(hwnd_, L"open", docs.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
+void WebViewWindow::PushTelemetryToUi() {
+    if (!webview_) return;
+    auto t = engine_.GetTelemetry();
+    auto logs = Logger::Instance().GetRecentLines(35);
+
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2);
+    oss << "window.updateTelemetry({"
+        << "\"connected\":" << (t.connected ? "true" : "false") << ","
+        << "\"vdd_installed\":" << (t.vdd_installed ? "true" : "false") << ","
+        << "\"vdd_active\":" << (t.vdd_active ? "true" : "false") << ","
+        << "\"usbmux_available\":" << (t.usbmux_available ? "true" : "false") << ","
+        << "\"status_text\":\"" << EscapeJson(t.status_text) << "\","
+        << "\"device_name\":\"" << EscapeJson(t.device_name) << "\","
+        << "\"active_transport\":\"" << EscapeJson(t.active_transport) << "\","
+        << "\"active_width\":" << t.active_width << ","
+        << "\"active_height\":" << t.active_height << ","
+        << "\"active_hz\":" << t.active_hz << ","
+        << "\"fps\":" << t.fps << ","
+        << "\"bitrate_mbps\":" << t.bitrate_mbps << ","
+        << "\"capture_ms\":" << t.capture_ms << ","
+        << "\"convert_ms\":" << t.convert_ms << ","
+        << "\"encode_ms\":" << t.encode_ms << ","
+        << "\"transfer_ms\":" << t.transfer_ms << ","
+        << "\"decode_ms\":" << t.decode_ms << ","
+        << "\"render_ms\":" << t.render_ms << ","
+        << "\"has_client_stats\":" << (t.has_client_stats ? "true" : "false") << ","
+        << "\"client_hw_decode\":" << (t.client_hw_decode ? "true" : "false") << ","
+        << "\"logs\":[";
+    for (size_t i = 0; i < logs.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "\"" << EscapeJson(logs[i]) << "\"";
+    }
+    oss << "]});";
+
+    std::wstring script = Utf8ToWide(oss.str());
+    webview_->ExecuteScript(script.c_str(), nullptr);
+}
+
+} // namespace tetherxdr

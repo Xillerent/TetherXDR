@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TetherXDR Studio</title>
+<style>
+  :root {
+    --bg: #0b0d12;
+    --card: #131722;
+    --card-border: #232a3b;
+    --text: #e8edf7;
+    --muted: #8b96ad;
+    --accent: #38bdf8;
+    --accent-glow: rgba(56, 189, 248, 0.22);
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; }
+  body { background: var(--bg); color: var(--text); padding: 18px; user-select: none; overflow-x: hidden; }
+  .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo { width: 36px; height: 36px; border-radius: 10px; background: linear-gradient(135deg, #0ea5e9, #6366f1); display: grid; place-items: center; font-weight: 800; font-size: 15px; box-shadow: 0 0 20px var(--accent-glow); }
+  .title h1 { font-size: 18px; font-weight: 700; letter-spacing: 0.3px; }
+  .title p { font-size: 12px; color: var(--muted); }
+  .header-actions { display: flex; gap: 8px; align-items: center; }
+  .pill { padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--card-border); background: var(--card); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .btn { background: #1c2233; color: var(--text); border: 1px solid #2b344a; padding: 7px 13px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; transition: 0.15s; }
+  .btn:hover { background: #263047; border-color: var(--accent); }
+  .btn.primary { background: linear-gradient(135deg, #0284c7, #2563eb); border-color: transparent; }
+  .btn.primary:hover { filter: brightness(1.12); }
+
+  .telemetry-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; margin-bottom: 16px; }
+  .metric { background: var(--card); border: 1px solid var(--card-border); border-radius: 12px; padding: 12px; }
+  .metric .label { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+  .metric .val { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; color: #f8fafc; }
+  .metric .sub { font-size: 11px; color: var(--accent); margin-top: 2px; }
+
+  .main-grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--card-border); border-radius: 14px; padding: 16px; }
+  .card h2 { font-size: 13px; font-weight: 700; color: #cbd5e1; margin-bottom: 12px; text-transform: uppercase; letter-spacing: 0.6px; }
+  .row { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,0.05); gap: 12px; }
+  .row:last-child { border-bottom: none; }
+  .row label { font-size: 13px; color: #d8e0ef; }
+  .row small { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
+  @media (max-width: 950px) {
+    .row:has(select), .row:has(input[type="text"]) { align-items: stretch; flex-direction: column; gap: 6px; }
+    .row select, .row input[type="text"] { width: 100% !important; min-width: 0; }
+  }
+  @media (max-width: 670px) {
+    .main-grid { grid-template-columns: 1fr; }
+    .telemetry-grid { grid-template-columns: repeat(3, 1fr); }
+    .header { flex-wrap: wrap; gap: 10px; }
+  }
+
+  select, input[type="text"], input[type="range"] {
+    background: #0d111a; color: var(--text); border: 1px solid #2b344a; border-radius: 8px; padding: 6px 10px; font-size: 12.5px; outline: none;
+  }
+  select:focus, input[type="text"]:focus { border-color: var(--accent); }
+  input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
+
+  .latency-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .lat-chip { background: #0e1320; border: 1px solid #222a3d; border-radius: 8px; padding: 6px 10px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .lat-chip b { color: var(--accent); }
+
+  .log-box { margin-top: 14px; background: #080a0f; border: 1px solid var(--card-border); border-radius: 10px; padding: 10px; height: 128px; overflow-y: auto; font-family: Consolas, monospace; font-size: 11.5px; color: #9fb0cc; line-height: 1.45; }
+  .footer-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand">
+      <div class="logo">XDR</div>
+      <div class="title">
+        <h1>TetherXDR <span style="font-size:11px;color:var(--accent);font-weight:600;">v0.1.0-alpha</span></h1>
+        <p id="subtitle">11 寸 iPad Pro (2025 / M5) · 2420×1668 @ 120Hz 专属有线扩展</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <div class="pill"><span class="dot" id="connDot"></span><span id="connText">等待有线连接</span></div>
+      <button class="btn" id="btnLang" onclick="toggleLang()">EN / 中文</button>
+    </div>
+  </div>
+
+  <div class="telemetry-grid">
+    <div class="metric"><div class="label" data-i18n="m_fps">实时帧率</div><div class="val" id="mFps">0</div><div class="sub" id="mMode">2420×1668 @ 120Hz</div></div>
+    <div class="metric"><div class="label" data-i18n="m_lat">端到端延迟</div><div class="val" id="mTot">-- ms</div><div class="sub" id="mDec">—</div></div>
+    <div class="metric"><div class="label" data-i18n="m_bw">实时码率</div><div class="val" id="mBw">0 Mbps</div><div class="sub" id="mTx">USB / Wired</div></div>
+    <div class="metric"><div class="label" data-i18n="m_vdd">虚拟显示器</div><div class="val" id="mVdd">未激活</div><div class="sub">RTX 4080 IddCx 1.10</div></div>
+    <div class="metric"><div class="label" data-i18n="m_mux">Apple USB 服务</div><div class="val" id="mMux">检测中</div><div class="sub">127.0.0.1:27015</div></div>
+    <div class="metric"><div class="label" data-i18n="m_dev">已连接设备</div><div class="val" id="mDev" style="font-size:14px;">--</div><div class="sub" id="mDevSub">插线自动连接</div></div>
+  </div>
+
+  <div class="main-grid">
+    <div class="card">
+      <h2 data-i18n="sec_display">画面与编码引擎（RTX 4080 双 NVENC）</h2>
+
+      <div class="row">
+        <div><label data-i18n="l_res">分辨率与刷新率</label><small data-i18n="s_res">原生 2420×1668@120Hz 点对点匹配</small></div>
+        <select id="selRes" onchange="pushConfig()">
+          <option value="2420x1668x120" selected>2420 × 1668 @ 120Hz (原生横屏)</option>
+          <option value="2420x1668x60">2420 × 1668 @ 60Hz (省电)</option>
+          <option value="1668x2420x120">1668 × 2420 @ 120Hz (原生竖屏)</option>
+          <option value="2560x1600x120">2560 × 1600 @ 120Hz (16:10)</option>
+          <option value="2560x1440x120">2560 × 1440 @ 120Hz (16:9)</option>
+        </select>
+      </div>
+
+      <div class="row">
+        <div><label data-i18n="l_chroma">色度模式（4:4:4 锐度）</label><small data-i18n="s_chroma">双流纯硬解 4:4:4 让代码红蓝细字零发虚</small></div>
+        <select id="selChroma" onchange="pushConfig()">
+          <option value="1" selected>双流纯硬解 4:4:4 10-bit (推荐全场景)</option>
+          <option value="0">单流极速 4:2:0 10-bit (游戏最低延迟)</option>
+        </select>
+      </div>
+
+      <div class="row">
+        <div><label data-i18n="l_color">色彩空间与 HDR</label><small data-i18n="s_color">10-bit Display P3 或 1600 尼特 HDR10</small></div>
+        <select id="selColor" onchange="pushConfig()">
+          <option value="1" selected>10-bit Display P3 (广色域 SDR)</option>
+          <option value="2">HDR10 / XDR (BT.2020 PQ 10-bit)</option>
+          <option value="0">sRGB / Rec.709 (标准色彩)</option>
+        </select>
+      </div>
+
+      <div class="row">
+        <div><label data-i18n="l_bitrate">目标码率：<span id="lblBitrate">180</span> Mbps</label><small data-i18n="s_bitrate">雷电 5 线材建议 140–240 Mbps 近无损</small></div>
+        <input type="range" id="rngBitrate" min="40" max="300" step="10" value="180" oninput="document.getElementById('lblBitrate').textContent=this.value" onchange="pushConfig()">
+      </div>
+
+      <div class="row">
+        <div><label data-i18n="l_mirror">镜像模式（默认扩展屏）</label><small data-i18n="s_mirror">关闭为独立扩展副屏，开启为同步镜像</small></div>
+        <input type="checkbox" id="chkMirror" onchange="pushConfig()">
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 data-i18n="sec_link">有线通道、外设与护屏</h2>
+
+      <div class="row">
+        <div><label data-i18n="l_tx">有线传输通道</label><small data-i18n="s_tx">默认优先直连网卡，无则毫秒回退 USB 隧道</small></div>
+        <select id="selTx" onchange="pushConfig()">
+          <option value="0" selected>自动（高速网卡优先 -> USB 隧道）</option>
+          <option value="1">仅 USB 隧道 (usbmuxd)</option>
+          <option value="2">仅高速有线直连网卡 (IP)</option>
+        </select>
+      </div>
+
+      <div class="row">
+        <div><label data-i18n="l_ip">直连网卡目标 IP（可选）</label><small data-i18n="s_ip">留空自动探测；接入有线网卡直连时可指定</small></div>
+        <input type="text" id="txtIp" placeholder="自动探测 / 192.168.137.x" style="width:180px;" onchange="pushConfig()">
+      </div>
+
+      <div class="row">
+        <div><label data-i18n="l_audio">低延迟有线音频（48kHz PCM）</label><small data-i18n="s_audio">可选：将 Windows 声音 0 编解码延迟传至 iPad 四扬声器</small></div>
+        <input type="checkbox" id="chkAudio" onchange="pushConfig()">
+      </div>
+
+      <div class="row">
+        <div><label data-i18n="l_pen">Apple Pencil Pro + 10 指触控注入</label><small data-i18n="s_pen">240Hz 压感 / 倾斜 / 笔身旋转 / 悬停 -> Windows Ink</small></div>
+        <input type="checkbox" id="chkPen" checked onchange="pushConfig()">
+      </div>
+
+      <div class="row">
+        <div><label data-i18n="l_oled">串联 OLED 防烧屏保护</label><small data-i18n="s_oled">锁屏/休眠/静止超时自动切纯黑像素熄灭</small></div>
+        <input type="checkbox" id="chkOled" checked onchange="pushConfig()">
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:14px;">
+    <h2 data-i18n="sec_lat">全链路毫秒级分项延迟与诊断日志</h2>
+    <div class="latency-bar">
+      <div class="lat-chip"><span data-i18n="lat_cap">采集</span>: <b id="lCap">0.0</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_conv">GPU转换</span>: <b id="lConv">0.0</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_enc">NVENC编码</span>: <b id="lEnc">0.0</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_net">有线传输</span>: <b id="lNet">0.0</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_dec">iPad解码</span>: <b id="lDec">0.0</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_ren">Metal渲染</span>: <b id="lRen">0.0</b> ms</div>
+    </div>
+    <div class="footer-actions">
+      <button class="btn primary" onclick="sendAction('reconnect')" data-i18n="b_reconn">立即重新探测连接</button>
+      <button class="btn" onclick="sendAction('install_vdd')" data-i18n="b_vdd">安装/配置虚拟显示驱动</button>
+      <button class="btn" onclick="sendAction('open_docs')" data-i18n="b_docs">打开文档与排错目录</button>
+    </div>
+    <div class="log-box" id="logBox">TetherXDR UI initialized...</div>
+  </div>
+
+<script>
+let lang = 'zh';
+const dict = {
+  zh: {
+    subtitle: '11 寸 iPad Pro (2025 / M5) · 2420×1668 @ 120Hz 专属有线扩展',
+    m_fps:'实时帧率', m_lat:'端到端延迟', m_bw:'实时码率', m_vdd:'虚拟显示器', m_mux:'Apple USB 服务', m_dev:'已连接设备',
+    sec_display:'画面与编码引擎（RTX 4080 双 NVENC）', sec_link:'有线通道、外设与护屏', sec_lat:'全链路毫秒级分项延迟与诊断日志',
+    l_res:'分辨率与刷新率', s_res:'原生 2420×1668@120Hz 点对点匹配',
+    l_chroma:'色度模式（4:4:4 锐度）', s_chroma:'双流纯硬解 4:4:4 让代码红蓝细字零发虚',
+    l_color:'色彩空间与 HDR', s_color:'10-bit Display P3 或 1600 尼特 HDR10',
+    l_bitrate:'目标码率：', s_bitrate:'雷电 5 线材建议 140–240 Mbps 近无损',
+    l_mirror:'镜像模式（默认扩展屏）', s_mirror:'关闭为独立扩展副屏，开启为同步镜像',
+    l_tx:'有线传输通道', s_tx:'默认优先直连网卡，无则毫秒回退 USB 隧道',
+    l_ip:'直连网卡目标 IP（可选）', s_ip:'留空自动探测；接入有线网卡直连时可指定',
+    l_audio:'低延迟有线音频（48kHz PCM）', s_audio:'可选：将 Windows 声音 0 编解码延迟传至 iPad 四扬声器',
+    l_pen:'Apple Pencil Pro + 10 指触控注入', s_pen:'240Hz 压感 / 倾斜 / 笔身旋转 / 悬停 -> Windows Ink',
+    l_oled:'串联 OLED 防烧屏保护', s_oled:'锁屏/休眠/静止超时自动切纯黑像素熄灭',
+    lat_cap:'采集', lat_conv:'GPU转换', lat_enc:'NVENC编码', lat_net:'有线传输', lat_dec:'iPad解码', lat_ren:'Metal渲染',
+    b_reconn:'立即重新探测连接', b_vdd:'安装/配置虚拟显示驱动', b_docs:'打开文档与排错目录'
+  },
+  en: {
+    subtitle: '11-inch iPad Pro (2025 / M5) · Native 2420×1668 @ 120Hz Wired Extension',
+    m_fps:'Live FPS', m_lat:'End-to-End', m_bw:'Bitrate', m_vdd:'Virtual Display', m_mux:'Apple USB Mux', m_dev:'Connected iPad',
+    sec_display:'Display & Encoder (RTX 4080 Dual NVENC)', sec_link:'Wired Transport, Input & OLED Care', sec_lat:'Per-Stage Latency Telemetry & Logs',
+    l_res:'Resolution & Refresh', s_res:'Native 2420×1668@120Hz pixel-perfect fit',
+    l_chroma:'Chroma Pipeline (4:4:4)', s_chroma:'Dual-Stream HW 4:4:4 for razor-sharp code & UI',
+    l_color:'Color Space & HDR', s_color:'10-bit Display P3 SDR or 1600-nit HDR10 XDR',
+    l_bitrate:'Target Bitrate: ', s_bitrate:'140–240 Mbps recommended over Thunderbolt 5 cable',
+    l_mirror:'Mirror Display Mode', s_mirror:'Off = Extended Desktop, On = Cloned Display',
+    l_tx:'Wired Transport Mode', s_tx:'Auto prefers Wired NIC with instant USB tunnel fallback',
+    l_ip:'Direct Wired NIC IP (Optional)', s_ip:'Leave blank for auto-probe',
+    l_audio:'Low-Latency Wired Audio (48kHz PCM)', s_audio:'Optional 0ms codec delay audio to iPad quad speakers',
+    l_pen:'Apple Pencil Pro + 10-Finger Touch', s_pen:'240Hz Pressure / Tilt / Barrel Roll / Hover -> Windows Ink',
+    l_oled:'Tandem OLED Burn-In Care', s_oled:'Pure black pixel-off on PC sleep/lock/idle',
+    lat_cap:'Capture', lat_conv:'GPU Conv', lat_enc:'NVENC', lat_net:'Wired', lat_dec:'Decode', lat_ren:'Metal',
+    b_reconn:'Reconnect Now', b_vdd:'Install / Configure VDD', b_docs:'Open Docs & Troubleshooting'
+  }
+};
+
+function toggleLang() {
+  lang = (lang === 'zh') ? 'en' : 'zh';
+  document.getElementById('subtitle').textContent = dict[lang].subtitle;
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    const k = el.getAttribute('data-i18n');
+    if (k === 'l_bitrate') {
+      el.innerHTML = dict[lang][k] + '<span id="lblBitrate">' + document.getElementById('rngBitrate').value + '</span> Mbps';
+    } else if (dict[lang][k]) {
+      el.textContent = dict[lang][k];
+    }
+  });
+  pushConfig();
+}
+
+function pushConfig() {
+  const parts = document.getElementById('selRes').value.split('x').map(Number);
+  const msg = {
+    cmd: 'update_config',
+    width: parts[0], height: parts[1], refresh_hz: parts[2],
+    chroma_mode: Number(document.getElementById('selChroma').value),
+    color_space: Number(document.getElementById('selColor').value),
+    bitrate_mbps: Number(document.getElementById('rngBitrate').value),
+    mirror_mode: document.getElementById('chkMirror').checked,
+    transport_mode: Number(document.getElementById('selTx').value),
+    wired_nic_ip: document.getElementById('txtIp').value.trim(),
+    audio_enabled: document.getElementById('chkAudio').checked,
+    pen_input_enabled: document.getElementById('chkPen').checked,
+    oled_protect: document.getElementById('chkOled').checked,
+    language: lang
+  };
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.postMessage(JSON.stringify(msg));
+  }
+}
+
+function sendAction(act) {
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.postMessage(JSON.stringify({ cmd: act }));
+  }
+}
+
+window.updateTelemetry = function(t) {
+  const dot = document.getElementById('connDot');
+  dot.className = t.connected ? 'dot ok' : 'dot';
+  const waiting = lang === 'zh' ? '等待 iPad 客户端' : 'Waiting for iPad app';
+  document.getElementById('connText').textContent = t.connected ? (lang === 'zh' ? '已连接' : 'Connected') :
+    (t.status_text === 'Waiting for iPad handshake' ? (lang === 'zh' ? '等待握手' : 'Waiting for handshake') : waiting);
+  document.getElementById('mFps').textContent = t.fps.toFixed(0);
+  document.getElementById('mMode').textContent = `${t.active_width}×${t.active_height} @ ${t.active_hz}Hz`;
+  const tot = t.capture_ms + t.convert_ms + t.encode_ms + t.transfer_ms + t.decode_ms + t.render_ms;
+  document.getElementById('mTot').textContent = t.has_client_stats ? `${tot.toFixed(1)} ms` : '-- ms';
+  document.getElementById('mDec').textContent = t.has_client_stats ? (t.client_hw_decode ? 'HW VideoToolbox' : 'SW Fallback') : '—';
+  document.getElementById('mBw').textContent = `${t.bitrate_mbps.toFixed(0)} Mbps`;
+  document.getElementById('mTx').textContent = t.active_transport && t.active_transport !== 'None' ? t.active_transport : '—';
+  document.getElementById('mVdd').textContent = t.vdd_active ? (lang==='zh'?'已激活':'Active') : (t.vdd_installed ? (lang==='zh'?'已就绪':'Ready') : (lang==='zh'?'未安装':'Missing'));
+  document.getElementById('mMux').textContent = t.usbmux_available ? (lang==='zh'?'在线':'Online') : (lang==='zh'?'离线':'Offline');
+  document.getElementById('mDev').textContent = t.device_name || '--';
+  document.getElementById('lCap').textContent = t.capture_ms.toFixed(1);
+  document.getElementById('lConv').textContent = t.convert_ms.toFixed(1);
+  document.getElementById('lEnc').textContent = t.encode_ms.toFixed(1);
+  document.getElementById('lNet').textContent = t.transfer_ms.toFixed(1);
+  document.getElementById('lDec').textContent = t.decode_ms.toFixed(1);
+  document.getElementById('lRen').textContent = t.render_ms.toFixed(1);
+  if (t.logs && t.logs.length) {
+    const lb = document.getElementById('logBox');
+    lb.textContent = t.logs.join('\n');
+    lb.scrollTop = lb.scrollHeight;
+  }
+};
+</script>
+</body>
+</html>

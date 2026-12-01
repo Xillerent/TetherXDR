@@ -2,7 +2,8 @@
 windows/build/
 windows/out/
 windows/third_party/downloads/
-windows/vdd/downloaded/
+windows/vdd/downloaded/*
+!windows/vdd/downloaded/25.7.23/
 *.exe
 *.dll
 *.pdb
@@ -12,6 +13,7 @@ windows/vdd/downloaded/
 *.exp
 *.ilk
 *.log
+!windows/vdd/downloaded/25.7.23/VirtualDisplayDriver/MttVDD.dll
 *.pfx
 *.cer
 *.pvk

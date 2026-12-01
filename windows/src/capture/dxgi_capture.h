@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include "core/config.h"
+#include "capture/cursor_compositor.h"
 
 namespace tetherxdr {
 
@@ -62,6 +63,8 @@ private:
     DXGI_FORMAT acquired_format_ = DXGI_FORMAT_UNKNOWN;
     uint32_t acquired_w_ = 0;
     uint32_t acquired_h_ = 0;
+
+    CursorCompositor cursor_;
 
     // Output NVENC-ready P010 textures + UAVs (R16_UNORM for Y plane, R16G16_UNORM for UV plane)
     Microsoft::WRL::ComPtr<ID3D11Texture2D> base_p010_;

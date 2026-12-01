@@ -29,6 +29,7 @@ final class MetalVideoRenderer {
     private var latestChromaMode: TxdrChromaMode = .yuv420
     private var latestFullRange: Bool = false
     private var renderSubmissionGate = RenderSubmissionGate()
+    private var lastLoggedTextureFailure: String?
     private var oledBlackMode: Bool = false
     private var oledPixelShiftEnabled: Bool = false
     private var shiftCounter: UInt64 = 0
@@ -234,7 +235,10 @@ final class MetalVideoRenderer {
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
         guard CVPixelBufferIsPlanar(pixelBuffer),
               CVPixelBufferGetPlaneCount(pixelBuffer) == 2,
-              planeIndex == 0 || planeIndex == 1 else { return nil }
+              planeIndex == 0 || planeIndex == 1 else {
+            logTextureFailure(pixelFormat: pixelFormat, reason: "expected two-plane YCbCr 4:2:0")
+            return nil
+        }
         let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, planeIndex)
         let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, planeIndex)
         guard width > 0, height > 0 else { return nil }
@@ -244,7 +248,10 @@ final class MetalVideoRenderer {
                        pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
         let is8Bit = (pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
                       pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
-        guard is10Bit || is8Bit else { return nil }
+        guard is10Bit || is8Bit else {
+            logTextureFailure(pixelFormat: pixelFormat, reason: "unsupported pixel format for bi-planar Metal sampling")
+            return nil
+        }
         if planeIndex == 0 {
             mtlFormat = is10Bit ? .r16Unorm : .r8Unorm
         } else {
@@ -263,8 +270,21 @@ final class MetalVideoRenderer {
             planeIndex,
             &cvTex
         )
-        guard status == kCVReturnSuccess, let cvTex else { return nil }
-        guard let texture = CVMetalTextureGetTexture(cvTex) else { return nil }
+        guard status == kCVReturnSuccess, let cvTex else {
+            logTextureFailure(pixelFormat: pixelFormat, reason: "CVMetalTexture creation failed status=\(status)")
+            return nil
+        }
+        guard let texture = CVMetalTextureGetTexture(cvTex) else {
+            logTextureFailure(pixelFormat: pixelFormat, reason: "CVMetalTexture has no MTLTexture")
+            return nil
+        }
         return (texture, cvTex)
+    }
+
+    private func logTextureFailure(pixelFormat: OSType, reason: String) {
+        let key = "\(pixelFormat):\(reason)"
+        guard lastLoggedTextureFailure != key else { return }
+        lastLoggedTextureFailure = key
+        NSLog("[TetherXDR] Metal video texture rejected format=0x%08X: %@", pixelFormat, reason)
     }
 }

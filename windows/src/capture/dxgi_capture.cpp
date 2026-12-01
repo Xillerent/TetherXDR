@@ -101,7 +101,7 @@ float3 RgbToYCbCr(float3 rgb) {
 void CS_LumaAndDual444(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= outW || tid.y >= outH) return;
     float2 uv = (float2(tid.xy) + 0.5) / float2(outW, outH);
-    float3 ycc = RgbToYCbCr(SampleEncodedRgb(uv));
+    float3 ycc = RgbToYCbCr(CompositeCursor(SampleEncodedRgb(uv), tid.xy));
 
     baseYOut[tid.xy] = ycc.x;
     if (dual444 != 0) {
@@ -117,7 +117,7 @@ void CS_ChromaUV(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= uvW || tid.y >= uvH) return;
 
     float2 uv = (float2(tid.xy * 2) + 1.0) / float2(outW, outH);
-    float3 ycc = RgbToYCbCr(SampleEncodedRgb(uv));
+    float3 ycc = RgbToYCbCr(CompositeCursor(SampleEncodedRgb(uv), tid.xy * 2 + 1));
     baseUVOut[tid.xy] = float2(ycc.y, ycc.z);
 
     if (dual444 != 0) {
@@ -134,6 +134,7 @@ DxgiCapture::~DxgiCapture() {
 
 void DxgiCapture::Shutdown() {
     duplication_.Reset();
+    cursor_.Reset();
     acquired_srv_.Reset();
     acquired_copy_.Reset();
     base_y_uav_.Reset();
@@ -247,6 +248,11 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
         return false;
     }
 
+    if (!cursor_.Initialize(device_.Get())) {
+        TXDR_LOG_ERR("D3D11 cursor overlay constant buffer initialization failed.");
+        return false;
+    }
+
     ComPtr<ID3D11Multithread> mt;
     if (SUCCEEDED(context_.As(&mt))) {
         mt->SetMultithreadProtected(TRUE);
@@ -285,8 +291,9 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
 bool DxgiCapture::CreateComputeShaders() {
     auto compileCs = [&](const char* entry, ComPtr<ID3D11ComputeShader>& outCs) -> bool {
         ComPtr<ID3DBlob> blob, err;
+        const std::string shaderSource = std::string(CursorCompositor::ShaderSource()) + kConvertHlsl;
         HRESULT hr = D3DCompile(
-            kConvertHlsl, strlen(kConvertHlsl), "tetherxdr_convert.hlsl",
+            shaderSource.data(), shaderSource.size(), "tetherxdr_convert.hlsl",
             nullptr, nullptr, entry, "cs_5_0",
             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
         if (FAILED(hr)) {
@@ -388,6 +395,39 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
         return -1;
     }
 
+    // DXGI reports pointer-only updates through AcquireNextFrame too. Position is
+    // meaningful only when LastMouseUpdateTime is nonzero; shape bytes are sent
+    // only when the system cursor shape changes.
+    if (frameInfo.LastMouseUpdateTime.QuadPart != 0) {
+        cursor_.UpdatePosition(frameInfo.PointerPosition);
+    }
+    if (frameInfo.PointerShapeBufferSize != 0) {
+        constexpr UINT kMaxPointerShapeBytes = 64u * 1024u * 1024u;
+        UINT bufferSize = frameInfo.PointerShapeBufferSize;
+        if (bufferSize <= kMaxPointerShapeBytes) {
+            std::vector<uint8_t> shapeBytes(bufferSize);
+            UINT required = 0;
+            DXGI_OUTDUPL_POINTER_SHAPE_INFO shapeInfo{};
+            hr = duplication_->GetFramePointerShape(bufferSize, shapeBytes.data(), &required, &shapeInfo);
+            if (hr == DXGI_ERROR_MORE_DATA && required > bufferSize && required <= kMaxPointerShapeBytes) {
+                shapeBytes.resize(required);
+                hr = duplication_->GetFramePointerShape(required, shapeBytes.data(), &required, &shapeInfo);
+            }
+            if (SUCCEEDED(hr) && required <= shapeBytes.size() &&
+                cursor_.UpdateShape(device_.Get(), shapeInfo, shapeBytes.data(), required)) {
+                // Shape cache updated; it is retained across position-only frames.
+            } else {
+                DXGI_OUTDUPL_POINTER_SHAPE_INFO invalid{};
+                cursor_.UpdateShape(device_.Get(), invalid, nullptr, 0);
+                TXDR_LOG_WARN("DXGI returned an unsupported or invalid cursor shape; cursor overlay disabled until the next shape update.");
+            }
+        } else {
+            DXGI_OUTDUPL_POINTER_SHAPE_INFO invalid{};
+            cursor_.UpdateShape(device_.Get(), invalid, nullptr, 0);
+            TXDR_LOG_WARN("DXGI cursor shape exceeded the 64 MiB safety limit; cursor overlay disabled until the next shape update.");
+        }
+    }
+
     ComPtr<ID3D11Texture2D> srcTex;
     hr = desktopRes.As(&srcTex);
     if (FAILED(hr) || !srcTex) {
@@ -435,12 +475,17 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
     cb->dual444 = dual_444_ ? 1u : 0u;
     context_->Unmap(cb_params_.Get(), 0);
 
-    ID3D11ShaderResourceView* srvs[] = { acquired_srv_.Get() };
+    if (!cursor_.UpdateConstantBuffer(context_.Get(), out_width_, out_height_, srcDesc.Width, srcDesc.Height)) {
+        TXDR_LOG_ERR("Updating DXGI cursor overlay parameters failed.");
+        return -1;
+    }
+
+    ID3D11ShaderResourceView* srvs[] = { acquired_srv_.Get(), cursor_.GetShapeView() };
     ID3D11SamplerState* samplers[] = { linear_sampler_.Get() };
-    ID3D11Buffer* cbs[] = { cb_params_.Get() };
-    context_->CSSetShaderResources(0, 1, srvs);
+    ID3D11Buffer* cbs[] = { cb_params_.Get(), cursor_.GetConstantBuffer() };
+    context_->CSSetShaderResources(0, ARRAYSIZE(srvs), srvs);
     context_->CSSetSamplers(0, 1, samplers);
-    context_->CSSetConstantBuffers(0, 1, cbs);
+    context_->CSSetConstantBuffers(0, ARRAYSIZE(cbs), cbs);
 
     // Pass 1: Luma Y (+ Full-Res Cb/Cr if Dual-Stream 4:4:4)
     ID3D11UnorderedAccessView* yUavs[] = { base_y_uav_.Get(), dual_444_ ? chroma_y_uav_.Get() : nullptr };
@@ -456,9 +501,9 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
 
     // Unbind UAVs so NVENC can read P010 textures cleanly
     ID3D11UnorderedAccessView* nullUavs[2] = { nullptr, nullptr };
-    ID3D11ShaderResourceView* nullSrvs[1] = { nullptr };
+    ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
     context_->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
-    context_->CSSetShaderResources(0, 1, nullSrvs);
+    context_->CSSetShaderResources(0, ARRAYSIZE(nullSrvs), nullSrvs);
     context_->Flush();
 
     uint64_t t2 = MonotonicClock::NowMicros();

@@ -3,6 +3,7 @@
 #include "core/logger.h"
 #include "transport/usbmux_client.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 
@@ -249,6 +250,8 @@ void TetherEngine::MainLoop() {
     uint64_t lastPingUs = 0;
     uint64_t bytesWindow = 0;
     uint64_t bwWindowStartUs = MonotonicClock::NowMicros();
+    const bool tracePerformance = GetEnvironmentVariableW(L"TETHERXDR_PERF_TRACE", nullptr, 0) != 0;
+    uint64_t framesWindow = 0, encodeUsWindow = 0, sendUsWindow = 0;
     CapturedGpuFrame lastFrame{}; // Textures belong to the current capture pipeline.
     AppConfig streamConfig;
     bool firstFrameSent = false;
@@ -305,6 +308,8 @@ void TetherEngine::MainLoop() {
         if (reconfig_requested_.exchange(false) || !streaming_active_.load()) {
             lastFrame = {};
             firstFrameSent = false;
+            bytesWindow = framesWindow = encodeUsWindow = sendUsWindow = 0;
+            bwWindowStartUs = MonotonicClock::NowMicros();
             streamConfig = GetConfig();
             const auto& cfg = streamConfig;
             if (!StartStreamingPipeline(cfg)) {
@@ -338,6 +343,23 @@ void TetherEngine::MainLoop() {
         }
 
         uint64_t nowUs = MonotonicClock::NowMicros();
+        if (nowUs - bwWindowStartUs >= 1000000ULL) {
+            const double seconds = (nowUs - bwWindowStartUs) / 1000000.0;
+            std::lock_guard<std::mutex> lk(tel_mu_);
+            telemetry_.bitrate_mbps = static_cast<float>(bytesWindow * 8.0 / (seconds * 1000000.0));
+            if (tracePerformance) {
+                const double divisor = 1000.0 * std::max<uint64_t>(1, framesWindow);
+                TXDR_LOG_INFO("[perf] host_fps=" + std::to_string(framesWindow / seconds) +
+                    " ipad_fps=" + std::to_string(telemetry_.fps) +
+                    " encode_ms=" + std::to_string(encodeUsWindow / divisor) +
+                    " send_ms=" + std::to_string(sendUsWindow / divisor) +
+                    " decode_ms=" + std::to_string(telemetry_.decode_ms) +
+                    " render_ms=" + std::to_string(telemetry_.render_ms) +
+                    " mbps=" + std::to_string(telemetry_.bitrate_mbps));
+            }
+            bytesWindow = framesWindow = encodeUsWindow = sendUsWindow = 0;
+            bwWindowStartUs = nowUs;
+        }
         if (nowUs - lastPingUs >= 500000ULL) {
             lastPingUs = nowUs;
             transport_.SendPing();
@@ -402,6 +424,7 @@ void TetherEngine::MainLoop() {
         baseMeta.capture_qpc_us = gpuFrame.capture_qpc_us;
         baseMeta.bitrate_kbps = instKbps;
 
+        const uint64_t sendStartUs = MonotonicClock::NowMicros();
         if (!transport_.SendVideoFrame(baseMeta, enc.base_bitstream.data(), static_cast<uint32_t>(enc.base_bitstream.size()))) {
             transport_.Disconnect();
             continue;
@@ -425,18 +448,14 @@ void TetherEngine::MainLoop() {
             firstFrameSent = true;
         }
 
-        uint64_t endUs = MonotonicClock::NowMicros();
+        ++framesWindow;
+        encodeUsWindow += enc.encode_us;
+        sendUsWindow += MonotonicClock::NowMicros() - sendStartUs;
         {
             std::lock_guard<std::mutex> lk(tel_mu_);
             telemetry_.capture_ms = static_cast<float>(gpuFrame.capture_us) / 1000.0f;
             telemetry_.convert_ms = static_cast<float>(gpuFrame.convert_us) / 1000.0f;
             telemetry_.encode_ms  = static_cast<float>(enc.encode_us) / 1000.0f;
-            if (endUs - bwWindowStartUs >= 500000ULL) {
-                double secs = static_cast<double>(endUs - bwWindowStartUs) / 1000000.0;
-                telemetry_.bitrate_mbps = static_cast<float>((static_cast<double>(bytesWindow) * 8.0) / (secs * 1000000.0));
-                bytesWindow = 0;
-                bwWindowStartUs = endUs;
-            }
         }
     }
 }

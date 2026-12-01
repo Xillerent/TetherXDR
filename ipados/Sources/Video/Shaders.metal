@@ -77,6 +77,9 @@ static inline float3 bt2020ToDisplayP3(float3 rgb) {
 }
 
 static inline float3 ycbcrToRgb(float y, float cb, float cr, uint colorSpace, uint fullRange) {
+    // x420/xf20 store their 10-bit values MSB-aligned in 16-bit words. Sampling
+    // them as r16/rg16Unorm yields the same normalized code-value domain used
+    // below, so the video/full-range offsets remain valid for both bit depths.
     float yNorm = fullRange ? y : (y - (16.0 / 255.0)) * (255.0 / 219.0);
     float cbNorm = fullRange ? (cb - 0.5) : (cb - (128.0 / 255.0)) * (255.0 / 224.0);
     float crNorm = fullRange ? (cr - 0.5) : (cr - (128.0 / 255.0)) * (255.0 / 224.0);

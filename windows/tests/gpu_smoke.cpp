@@ -6,6 +6,8 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -153,7 +155,8 @@ bool WriteBytes(const std::filesystem::path& path, const std::vector<uint8_t>& d
     return true;
 }
 
-bool RunMode(ID3D11Device* device, bool dual, const std::filesystem::path& outputDir) {
+bool RunMode(ID3D11Device* device, bool dual, const std::filesystem::path& outputDir,
+             int frameCount = 3, bool benchmark = false) {
     const char* name = dual ? "dual" : "single";
     std::cout << "\n=== " << name << " NVENC smoke test ===\n";
 
@@ -168,7 +171,10 @@ bool RunMode(ID3D11Device* device, bool dual, const std::filesystem::path& outpu
     }
 
     bool ok = true;
-    for (int frame = 0; frame < 3; ++frame) {
+    std::vector<uint32_t> encodeTimes;
+    encodeTimes.reserve(frameCount);
+    const auto benchmarkStart = std::chrono::steady_clock::now();
+    for (int frame = 0; frame < frameCount; ++frame) {
         // Explicitly force the initial and third pictures to IDR; leave frame 2 inter.
         const bool forceIdr = frame == 0 || frame == 2;
         DualEncodedResult result{};
@@ -178,20 +184,24 @@ bool RunMode(ID3D11Device* device, bool dual, const std::filesystem::path& outpu
             break;
         }
 
+        if (benchmark) encodeTimes.push_back(result.encode_us);
         const bool expectedIdr = forceIdr;
-        const NalSummary baseNals = ScanHevcAnnexB(result.base_bitstream);
-        const bool baseValid = !result.base_bitstream.empty() && result.is_keyframe == expectedIdr &&
-            baseNals.idr == expectedIdr && (!expectedIdr || (baseNals.vps && baseNals.sps && baseNals.pps));
-        std::cout << "frame " << (frame + 1) << (forceIdr ? " forced-IDR" : " inter")
-                  << ": base bytes=" << result.base_bitstream.size()
-                  << " IDR=" << baseNals.idr << " VPS/SPS/PPS=" << baseNals.vps << '/' << baseNals.sps << '/' << baseNals.pps
-                  << " encoder-keyframe=" << result.is_keyframe << '\n';
+        const bool validate = !benchmark || frame < 3;
+        const NalSummary baseNals = validate ? ScanHevcAnnexB(result.base_bitstream) : NalSummary{};
+        const bool baseValid = !validate || (!result.base_bitstream.empty() && result.is_keyframe == expectedIdr &&
+            baseNals.idr == expectedIdr && (!expectedIdr || (baseNals.vps && baseNals.sps && baseNals.pps)));
+        if (!benchmark || frame < 3) {
+            std::cout << "frame " << (frame + 1) << (forceIdr ? " forced-IDR" : " inter")
+                      << ": base bytes=" << result.base_bitstream.size()
+                      << " IDR=" << baseNals.idr << " VPS/SPS/PPS=" << baseNals.vps << '/' << baseNals.sps << '/' << baseNals.pps
+                      << " encoder-keyframe=" << result.is_keyframe << " encode_us=" << result.encode_us << '\n';
+        }
         if (!baseValid) {
             std::cerr << "Base stream failed expected HEVC NAL/keyframe checks.\n";
             ok = false;
         }
 
-        if (dual) {
+        if (dual && validate) {
             const NalSummary chromaNals = ScanHevcAnnexB(result.chroma_bitstream);
             const bool chromaValid = !result.chroma_bitstream.empty() && chromaNals.idr == expectedIdr &&
                 (!expectedIdr || (chromaNals.vps && chromaNals.sps && chromaNals.pps));
@@ -202,7 +212,7 @@ bool RunMode(ID3D11Device* device, bool dual, const std::filesystem::path& outpu
                 std::cerr << "Chroma stream failed expected HEVC NAL/pair checks.\n";
                 ok = false;
             }
-        } else if (!result.chroma_bitstream.empty()) {
+        } else if (!dual && !result.chroma_bitstream.empty()) {
             std::cerr << "Single-stream mode unexpectedly produced a chroma bitstream.\n";
             ok = false;
         }
@@ -213,6 +223,19 @@ bool RunMode(ID3D11Device* device, bool dual, const std::filesystem::path& outpu
                 (!dual || WriteBytes(outputDir / ("chroma" + suffix + ".hevc"), result.chroma_bitstream, frame != 0));
             if (!writeOk) ok = false;
         }
+    }
+
+    if (ok && benchmark && !encodeTimes.empty()) {
+        std::sort(encodeTimes.begin(), encodeTimes.end());
+        const auto percentile = [&](double p) {
+            const size_t index = static_cast<size_t>(std::ceil(p * encodeTimes.size())) - 1;
+            return encodeTimes[std::min(index, encodeTimes.size() - 1)];
+        };
+        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - benchmarkStart).count();
+        std::cout << "BENCH " << name << " frames=" << encodeTimes.size()
+                  << " encode_p50_us=" << percentile(0.50)
+                  << " encode_p95_us=" << percentile(0.95)
+                  << " encode_fps=" << (elapsed > 0 ? encodeTimes.size() / elapsed : 0.0) << '\n';
     }
 
     encoder.Shutdown();
@@ -257,17 +280,29 @@ void CheckP010UavViews(ID3D11Device* device) {
 
 int main(int argc, char** argv) {
     std::filesystem::path outputDir;
-    if (argc == 3 && std::string(argv[1]) == "--out") {
-        outputDir = std::filesystem::path(argv[2]);
+    int benchmarkFrames = 0;
+    for (int arg = 1; arg < argc; ++arg) {
+        const std::string option = argv[arg];
+        if (option == "--out" && arg + 1 < argc) {
+            outputDir = std::filesystem::path(argv[++arg]);
+        } else if (option == "--benchmark" && arg + 1 < argc) {
+            try { benchmarkFrames = std::stoi(argv[++arg]); } catch (...) { benchmarkFrames = 0; }
+            if (benchmarkFrames < 10 || benchmarkFrames > 10000) {
+                std::cerr << "Benchmark frame count must be between 10 and 10000.\n";
+                return 2;
+            }
+        } else {
+            std::cerr << "Usage: tetherxdr_gpu_smoke [--out <directory>] [--benchmark <frames>]\n";
+            return 2;
+        }
+    }
+    if (!outputDir.empty()) {
         std::error_code ec;
         std::filesystem::create_directories(outputDir, ec);
         if (ec) {
             std::cerr << "Cannot create output directory: " << ec.message() << '\n';
             return 2;
         }
-    } else if (argc != 1) {
-        std::cerr << "Usage: tetherxdr_gpu_smoke [--out <directory>]\n";
-        return 2;
     }
 
     ComPtr<ID3D11Device> device;
@@ -275,8 +310,9 @@ int main(int argc, char** argv) {
     if (!CreateNvidiaDevice(device, context)) return 3;
     CheckP010UavViews(device.Get());
 
-    const bool singleOk = RunMode(device.Get(), false, outputDir);
-    const bool dualOk = RunMode(device.Get(), true, outputDir);
+    const int frames = benchmarkFrames ? benchmarkFrames : 3;
+    const bool singleOk = RunMode(device.Get(), false, outputDir, frames, benchmarkFrames != 0);
+    const bool dualOk = RunMode(device.Get(), true, outputDir, frames, benchmarkFrames != 0);
     if (!singleOk || !dualOk) {
         std::cerr << "GPU smoke test FAILED.\n";
         return 1;

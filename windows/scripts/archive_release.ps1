@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._-]*$')]
     [string]$VersionTag, # e.g. v0.1.0-alpha
-    [string]$IpaPath = ""
+    [string]$IpaPath = "",
+    [string]$WindowsBuildDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,7 +12,11 @@ $relDir = Join-Path $root "releases\$VersionTag"
 $binDir = Join-Path $relDir "binaries"
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
-$winRelease = Join-Path $root "windows\build\Release"
+$winRelease = if ($WindowsBuildDir) {
+    (Resolve-Path -LiteralPath $WindowsBuildDir -ErrorAction Stop).Path
+} else {
+    Join-Path $root "windows\build\Release"
+}
 if (Test-Path (Join-Path $winRelease "TetherXDR.exe")) {
     $winZip = Join-Path $binDir "TetherXDR-Windows-x64-$VersionTag.zip"
     $items = @("TetherXDR.exe", "ui", "docs", "vdd") | ForEach-Object { Join-Path $winRelease $_ }

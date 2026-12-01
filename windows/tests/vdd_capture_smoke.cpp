@@ -12,11 +12,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -352,9 +354,36 @@ bool RunLive(const std::filesystem::path& outputDir) {
     if (!cleanup.CloseAndRestore()) { std::wcerr << L"MttVDD topology restoration failed.\n"; return false; }
     return true;
 }
+bool RunMotionSample() {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    VddManager manager;
+    auto target = manager.FindVirtualMonitor();
+    if (!target.found || !IsIsolatedVirtualRect(target) || target.refresh_hz != kRefreshHz) return false;
+    HWND window = nullptr;
+    if (!CreateBarsWindow(target, window)) {
+        if (window) DestroyWindow(window);
+        return false;
+    }
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    int painted = 0;
+    bool ok = true;
+    while (Clock::now() - start < std::chrono::seconds(16)) {
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+        const auto frame = static_cast<int>(us * kRefreshHz / 1000000);
+        if (!PumpWindowMessages() || !SetPatternFrame(window, frame)) { ok = false; break; }
+        ++painted;
+        std::this_thread::sleep_until(start + std::chrono::microseconds((frame + 1LL) * 1000000 / kRefreshHz + 1));
+    }
+    DestroyWindow(window);
+    const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+    std::cout << "painted=" << painted << " seconds=" << elapsed << " paint_fps=" << painted / elapsed << '\n';
+    return ok;
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring(argv[1]) == L"--motion-only") return RunMotionSample() ? 0 : 1;
     if (argc < 2 || std::wstring(argv[1]) != L"--run-live" || argc > 4) {
         std::wcerr << L"Inert by default. Usage: vdd_capture_smoke.exe --run-live [--out <directory>]\n";
         return 2;

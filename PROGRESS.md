@@ -14,3 +14,7 @@
 
 ## M4 有线首帧联调
 Windows 发布包已更新，见 releases/v0.1.0-alpha.2/。正式引擎、回环客户端的双流首帧、静止桌面补发关键帧和断线重连通过；实物 iPad16,3 的只读 USB 请求通过。虚拟扩展屏上的动画色标分别经过单流与双流采集、硬件编码、FFmpeg 逐帧解码比对（12 帧，含堆叠 Cb/Cr）；前后显示布局一致。完整证据在 windows/out/verification/{vdd-real,host-stream,usb-real}/。iPad 真机画面及笔以 continuation_state.md 的实时记录为准。
+
+## 2026-12-02 实机结论和暂停点
+
+11 英寸 iPad Pro M4 使用第 3 版客户端，用户确认旧版的绿紫色条纹消失、桌面颜色正常。主机和 iPad 通过 USB 完成握手并传输 2420×1668 双流 10-bit 画面。当前线材不是雷电线，具体规格、USB 协商速率和实际带宽仍未知。12 个一秒采样的中位数为主机 67.95 FPS、iPad 报告 60 FPS、编码 10.46 ms、主机提交 socket 写入 0.15 ms；这些读数不能单独判定线材瓶颈。GPU 引擎采样有异常值，未纳入结论。续作入口为 continuation_state.md，当前 Windows/IPA 清单为 releases/v0.1.0-alpha.3/artifacts.json。

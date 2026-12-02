@@ -1,6 +1,6 @@
 # TetherXDR 开发进度
 
-2026-12-02。续作先读 [continuation_state.md](continuation_state.md)。本地工程位于 `E:/Antigravity/TetherXDR`。
+2026-12-02。续作先读 [continuation_state.md](continuation_state.md)。本地工程位于 `D:/BaiduNetdiskDownload/Codex/TetherXDR/TetherXDR`。
 
 | 项目 | 最新可重复验证 |
 | --- | --- |

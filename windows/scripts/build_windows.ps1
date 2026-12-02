@@ -1,12 +1,17 @@
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Config = "Release",
-    [switch]$IncludeTests
+    [switch]$IncludeTests,
+    [string]$BuildDir = ""
 )
 
 $ErrorActionPreference = "Stop"
 $winDir = Split-Path -Parent $PSScriptRoot
-$buildDir = Join-Path $winDir "build"
+if (-not $BuildDir) {
+    # Keep imported build trees (which may contain user binaries and stale absolute paths) intact.
+    $BuildDir = Join-Path $winDir "out\build-release"
+}
+$buildDir = [IO.Path]::GetFullPath($BuildDir)
 
 # Locate Visual Studio Build Tools CMake & vcvarsall automatically
 $vsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -26,6 +31,22 @@ if (-not (Test-Path $cmakeExe)) {
 
 Write-Host "Using VS: $vsPath" -ForegroundColor Cyan
 Write-Host "Using CMake: $cmakeExe" -ForegroundColor Cyan
+Write-Host "Using build tree: $buildDir" -ForegroundColor Cyan
+
+# Never configure into a cache generated from a different checkout.
+$cacheFile = Join-Path $buildDir "CMakeCache.txt"
+if (Test-Path -LiteralPath $cacheFile) {
+    $cacheSource = Select-String -LiteralPath $cacheFile -Pattern '^CMAKE_HOME_DIRECTORY:INTERNAL=' |
+        Select-Object -First 1
+    $expectedSource = [IO.Path]::GetFullPath($winDir).TrimEnd('\')
+    if (-not $cacheSource) {
+        throw "Cannot verify the source path in existing build cache. Choose a fresh -BuildDir."
+    }
+    $cachedSourcePath = [IO.Path]::GetFullPath($cacheSource.Line.Substring($cacheSource.Line.IndexOf('=') + 1)).TrimEnd('\')
+    if ($cachedSourcePath -ine $expectedSource) {
+        throw "Build cache points at another source tree ($($cacheSource.Line)). Choose a fresh -BuildDir."
+    }
+}
 
 $testOption = if ($IncludeTests) { "ON" } else { "OFF" }
 & $cmakeExe -S $winDir -B $buildDir -G "Visual Studio 17 2022" -A x64 "-DTETHERXDR_BUILD_TESTS=$testOption"

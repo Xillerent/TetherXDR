@@ -21,13 +21,16 @@ def files_for_checkpoint(root):
     for path in root.iterdir():
         if path.is_file() and (path.suffix == ".md" or path.name == ".gitignore"):
             yield path
-    for config in ("Release", "Debug"):
-        path = root / "windows" / "build" / config
-        if path.is_dir():
-            for file in path.iterdir():
-                if file.is_file() and file.suffix in {".exe", ".dll", ".pdb", ".log"}:
-                    yield file
-            yield from (p for p in (path / "ui").rglob("*") if p.is_file())
+    # Keep the original trial executable alongside artifacts from the current developer build.
+    for build_dir in (root / "windows/build", root / "windows/out/build-release"):
+        for config in ("Release", "Debug"):
+            path = build_dir / config
+            if path.is_dir():
+                for file in path.iterdir():
+                    if file.is_file() and file.suffix in {".exe", ".dll", ".pdb", ".log"}:
+                        yield file
+                for folder in ("ui", "docs", "vdd"):
+                    yield from (p for p in (path / folder).rglob("*") if p.is_file())
     evidence = root / "windows" / "out" / "verification"
     yield from (p for p in evidence.rglob("*") if p.is_file())
 

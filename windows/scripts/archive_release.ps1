@@ -15,7 +15,7 @@ New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 $winRelease = if ($WindowsBuildDir) {
     (Resolve-Path -LiteralPath $WindowsBuildDir -ErrorAction Stop).Path
 } else {
-    Join-Path $root "windows\build\Release"
+    Join-Path $root "windows\out\build-release\Release"
 }
 if (Test-Path (Join-Path $winRelease "TetherXDR.exe")) {
     $winZip = Join-Path $binDir "TetherXDR-Windows-x64-$VersionTag.zip"

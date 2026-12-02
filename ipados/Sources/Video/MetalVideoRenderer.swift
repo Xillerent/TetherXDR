@@ -23,6 +23,18 @@ final class MetalVideoRenderer {
 
     private let frameLock = NSLock()
     private var inFlightGenerations = Set<UInt64>()
+    private var inFlightRevisions: [UInt64: UInt64] = [:]
+    private struct FrameSnapshot {
+        let generation: UInt64
+        let base: CVPixelBuffer?
+        let chroma: CVPixelBuffer?
+        let colorSpace: TxdrColorSpace
+        let chromaMode: TxdrChromaMode
+        let fullRange: Bool
+        let decodeReadyTime: CFTimeInterval
+    }
+    private var pendingSnapshots: [UInt64: FrameSnapshot] = [:]
+    private var inFlightSnapshots: [UInt64: FrameSnapshot] = [:]
     private var latestBaseBuffer: CVPixelBuffer?
     private var latestChromaBuffer: CVPixelBuffer?
     private var latestColorSpace: TxdrColorSpace = .displayP3Sdr
@@ -36,7 +48,9 @@ final class MetalVideoRenderer {
 
     // Telemetry callback (render duration us)
     var onFramePresented: ((UInt32, UInt16, UInt16, UInt16) -> Void)?
-    var onFrameSubmitted: (() -> Void)?
+    /// Elapsed microseconds from decode-ready capture in `submitFrame` to the
+    /// beginning of the vsync render attempt, delivered only after commit.
+    var onFrameSubmitted: ((UInt32) -> Void)?
 
     init?() {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -97,7 +111,12 @@ final class MetalVideoRenderer {
             return
         }
         oledBlackMode = enabled
-        _ = renderSubmissionGate.markPending(invalidatesInFlight: true)
+        let queued = renderSubmissionGate.markPending(invalidatesInFlight: true)
+        pendingSnapshots.removeAll()
+        pendingSnapshots[queued.generation] = FrameSnapshot(
+            generation: queued.generation, base: latestBaseBuffer, chroma: latestChromaBuffer,
+            colorSpace: latestColorSpace, chromaMode: latestChromaMode,
+            fullRange: latestFullRange, decodeReadyTime: CACurrentMediaTime())
         frameLock.unlock()
     }
 
@@ -105,6 +124,7 @@ final class MetalVideoRenderer {
         frameLock.lock()
         latestBaseBuffer = nil
         latestChromaBuffer = nil
+        pendingSnapshots.removeAll()
         renderSubmissionGate.reset()
         frameLock.unlock()
     }
@@ -128,7 +148,12 @@ final class MetalVideoRenderer {
         latestColorSpace = colorSpace
         latestChromaMode = chromaMode
         latestFullRange = fullRange
-        _ = renderSubmissionGate.markPending()
+        let queued = renderSubmissionGate.markPending()
+        if let dropped = queued.dropped { pendingSnapshots.removeValue(forKey: dropped) }
+        pendingSnapshots[queued.generation] = FrameSnapshot(
+            generation: queued.generation, base: baseBuffer, chroma: chromaBuffer,
+            colorSpace: colorSpace, chromaMode: chromaMode, fullRange: fullRange,
+            decodeReadyTime: CACurrentMediaTime())
         frameLock.unlock()
     }
 
@@ -137,13 +162,16 @@ final class MetalVideoRenderer {
 
         frameLock.lock()
         let generation = renderSubmissionGate.pendingGeneration
+        let snapshot = generation.flatMap { pendingSnapshots[$0] }
+        // Keep at most one command buffer owning a decoded buffer at a time;
+        // together with the two queued snapshots this bounds retained frames.
         let shouldRender = generation.map { !inFlightGenerations.contains($0) } ?? false
         let presentationRevision = renderSubmissionGate.presentationRevision
-        let baseBuf = latestBaseBuffer
-        let chromaBuf = latestChromaBuffer
-        let cs = latestColorSpace
-        let cm = latestChromaMode
-        let fr = latestFullRange
+        let baseBuf = snapshot?.base
+        let chromaBuf = snapshot?.chroma
+        let cs = snapshot?.colorSpace ?? .displayP3Sdr
+        let cm = snapshot?.chromaMode ?? .yuv420
+        let fr = snapshot?.fullRange ?? false
         let isBlack = oledBlackMode
         let shiftOn = oledPixelShiftEnabled
         frameLock.unlock()
@@ -249,31 +277,55 @@ final class MetalVideoRenderer {
                 self.frameLock.lock()
                 if let generation {
                     self.inFlightGenerations.remove(generation)
-                }
-                if completedBuffer.status == .completed, let generation {
-                    self.renderSubmissionGate.didCompleteSuccessfully(generation: generation)
+                    let retainedSnapshot = self.inFlightSnapshots.removeValue(forKey: generation)
+                    let submittedRevision = self.inFlightRevisions.removeValue(forKey: generation)
+                    let isCurrentEpoch = submittedRevision == self.renderSubmissionGate.presentationRevision
+                    if completedBuffer.status == .completed, isCurrentEpoch {
+                        self.renderSubmissionGate.didCompleteSuccessfully(generation: generation)
+                        self.pendingSnapshots.removeValue(forKey: generation)
+                    } else if completedBuffer.status != .completed, isCurrentEpoch,
+                              let retainedSnapshot {
+                        let retry = self.renderSubmissionGate.retry(generation: generation)
+                        if let dropped = retry.droppedGeneration {
+                            self.pendingSnapshots.removeValue(forKey: dropped)
+                        }
+                        if retry.accepted {
+                            self.pendingSnapshots[generation] = retainedSnapshot
+                        } else {
+                            self.pendingSnapshots.removeValue(forKey: generation)
+                        }
+                    }
                 }
                 self.frameLock.unlock()
 
             }
             if let generation {
                 frameLock.lock()
-                // Decoded content may advance while nextDrawable()/encoding runs.
-                // Submit this valid snapshot; completion only clears it if it is
-                // still the pending generation, leaving newer content queued.
-                // OLED mode changes and reset invalidate stale snapshots explicitly.
-                guard renderSubmissionGate.canCommit(snapshotRevision: presentationRevision) else {
+                // Decoded content may advance while drawable acquisition/encoding
+                // runs. This immutable snapshot remains valid unless a reset/OLED
+                // epoch changed or a newer generation was already submitted.
+                guard renderSubmissionGate.canSubmit(generation: generation, snapshotRevision: presentationRevision) else {
+                    renderSubmissionGate.discard(generation: generation)
+                    pendingSnapshots.removeValue(forKey: generation)
+                    frameLock.unlock()
+                    return
+                }
+                guard !inFlightGenerations.contains(generation) else {
                     frameLock.unlock()
                     return
                 }
                 inFlightGenerations.insert(generation)
+                inFlightRevisions[generation] = presentationRevision
+                if let snapshot { inFlightSnapshots[generation] = snapshot }
+                renderSubmissionGate.didSubmit(generation: generation)
                 cmdBuf.commit()
                 frameLock.unlock()
             } else {
                 cmdBuf.commit()
             }
             if !isBlack, generation != nil {
-                onFrameSubmitted?()
+                let elapsed = snapshot.map { max(0, (renderStart - $0.decodeReadyTime) * 1_000_000) } ?? 0
+                onFrameSubmitted?(UInt32(clamping: Int(elapsed)))
             }
         }
     }

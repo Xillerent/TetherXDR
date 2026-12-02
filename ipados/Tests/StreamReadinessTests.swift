@@ -24,6 +24,7 @@ private enum StreamReadinessTests {
                 "A renderer with no submitted frame must remain idle")
 
         let first = gate.markPending()
+        let firstRevision = gate.presentationRevision
         require(gate.pendingGeneration == first,
                 "A submitted frame must remain pending until GPU submission succeeds")
         // A missing drawable, failed texture creation, or failed command buffer
@@ -32,6 +33,8 @@ private enum StreamReadinessTests {
                 "A failed render attempt must preserve the pending frame")
 
         let newer = gate.markPending()
+        require(gate.canCommit(snapshotRevision: firstRevision),
+                "A newer decoded frame must not invalidate a renderable snapshot")
         gate.didCompleteSuccessfully(generation: first)
         require(gate.pendingGeneration == newer,
                 "Completion of an older frame must not consume a newer submission")
@@ -39,6 +42,14 @@ private enum StreamReadinessTests {
         gate.didCompleteSuccessfully(generation: newer)
         require(gate.pendingGeneration == nil,
                 "A committed current frame must clear the pending render")
+
+        let staleRevision = gate.presentationRevision
+        _ = gate.markPending(invalidatesInFlight: true)
+        require(!gate.canCommit(snapshotRevision: staleRevision),
+                "OLED mode changes must invalidate an in-flight visual snapshot")
+        gate.reset()
+        require(gate.pendingGeneration == nil && !gate.canCommit(snapshotRevision: staleRevision),
+                "Renderer reset must discard pending content and invalidate stale snapshots")
     }
 
     private static func testVideoReceiveBudget() {
@@ -70,11 +81,15 @@ private enum StreamReadinessTests {
     }
 
     private static func testMeasuredDisplayRates() {
-        let rates = MeasuredDisplayRates(vsyncCallbacks: 60, presentedFrames: 30, elapsed: 0.5)
-        require(rates.vsyncHz == 120 && rates.contentFps == 60,
+        let rates = MeasuredDisplayRates(vsyncCallbacks: 60, decodedFrames: 55,
+                                         submittedFrames: 40, presentedFrames: 30, elapsed: 0.5)
+        require(rates.vsyncHz == 120 && rates.decodedFps == 110 &&
+                rates.submittedFps == 80 && rates.contentFps == 60,
                 "Display rates must use callback counts over measured elapsed time")
-        let invalid = MeasuredDisplayRates(vsyncCallbacks: 10, presentedFrames: 5, elapsed: 0)
-        require(invalid.vsyncHz == 0 && invalid.contentFps == 0,
+        let invalid = MeasuredDisplayRates(vsyncCallbacks: 10, decodedFrames: 8,
+                                           submittedFrames: 6, presentedFrames: 5, elapsed: 0)
+        require(invalid.vsyncHz == 0 && invalid.decodedFps == 0 &&
+                invalid.submittedFps == 0 && invalid.contentFps == 0,
                 "A zero-length sample must not report an invented rate")
     }
 

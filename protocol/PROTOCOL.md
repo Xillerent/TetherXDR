@@ -18,7 +18,7 @@ Windows 主机每秒发送一次至少 32 字节诊断载荷。前 32 字节维�
 
 `target_bitrate_kbps` 是编码器目标，`measured_payload_kbps` 是发送窗口内压缩视频载荷字节数折算，不是 USB/NIC 物理链路速度。USB 协商值仅在 Windows 对端设备和 Hub 端口能唯一匹配时报告；SuperSpeedPlus-or-higher 使用 10,000 Mbps 下限标记，Windows EX_V2 标志无法在 10/20 Gb/s 档之间区分。Wired NIC 速率取已连接 TCP 路径对应接口的 `GetIfEntry2.TransmitLinkSpeed`，代表本机网络接口驱动报告值。线材额定能力不从 USB 或 NIC 读数推断。`refresh_hz` 是配置 cadence；`host_output_fps` 与客户端呈现 FPS 分别实测，两者不应相互替代。
 
-`ClientStats` 为 28 字节；新主机仍接受旧端 24 字节前缀，旧载荷没有实际解码缓冲尺寸。主机为唯一 verdict 判定源：已知的低分辨率/刷新/帧率/格式或明确不足的精确链路速率优先显示“限制输出”，即使旧端缺少新 metadata；无已知限制但测量证据不全时显示“证据不足”。“完全输出”要求流与已呈现解码缓冲区尺寸匹配 iPad 原生分辨率、配置 120Hz、主机实际输出 FPS 和 iPad 已呈现内容帧率均至少 114 FPS、10-bit 解码、实际解码缓冲区 P3/HDR 宽色域 metadata 及在 Metal drawable 呈现回调确认的完整双流 4:4:4。物理线材能力未知不影响 verdict。这个结果止于 drawable 呈现，不能证明面板物理扫描/色准。
+`ClientStats` 在构建 7 中为 41 字节。前 28 字节与构建 6 一致，末尾依次追加显示回调 Hz、完整解码帧率和 Metal 提交帧率（均为小端 Float32），以及低电量模式标志（UInt8）。缺少追加字段时主机省略对应诊断值；新主机仍接受旧端 24 字节前缀，旧载荷没有实际解码缓冲尺寸。主机为唯一 verdict 判定源：已知的低分辨率/刷新/帧率/格式或明确不足的精确链路速率优先显示“限制输出”，即使旧端缺少新 metadata；无已知限制但测量证据不全时显示“证据不足”。“完全输出”要求流与已呈现解码缓冲区尺寸匹配 iPad 原生分辨率、配置 120Hz、主机实际输出 FPS 和 iPad 已呈现内容帧率均至少 114 FPS、10-bit 解码、实际解码缓冲区 P3/HDR 宽色域 metadata 及在 Metal drawable 呈现回调确认的完整双流 4:4:4。物理线材能力未知不影响 verdict。这个结果止于 drawable 呈现，不能证明面板物理扫描/色准。
 
 ## 2. 毫秒级分项延迟计算原理
 每 500ms 主机向 iPad 发送 `Ping(host_send_us)`，iPad 回复 `Pong(host_send_us, client_recv_us, client_send_us)`：

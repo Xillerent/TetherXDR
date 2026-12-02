@@ -59,6 +59,9 @@ struct LiveTelemetry {
     float decode_ms = 0.0f;
     float render_ms = 0.0f;
     bool has_client_stats = false;
+    bool has_client_cadence = false;
+    ClientCadenceStats client_cadence{};
+    uint8_t client_thermal_state = 0;
     bool client_hw_decode = false;
     uint16_t client_output_flags = 0;
     uint16_t client_output_width = 0;

@@ -250,6 +250,15 @@ struct ClientStatsPayload {
 };
 static_assert(sizeof(ClientStatsPayload) == 28, "ClientStatsPayload must be 28 bytes");
 
+// Optional build 7 tail following the 28-byte ClientStatsPayload.
+struct ClientCadenceStats {
+    float vsync_hz;
+    float decoded_fps;       // Complete single frames or matched dual pairs
+    float submitted_fps;     // Video drawables committed for presentation
+    uint8_t low_power_mode;
+};
+static_assert(sizeof(ClientCadenceStats) == 13);
+
 struct SetupStatusPayload { uint32_t stage; uint32_t windows_problem_code; };
 static_assert(sizeof(SetupStatusPayload) == 8);
 

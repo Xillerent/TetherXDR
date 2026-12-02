@@ -56,7 +56,7 @@ public:
     ~NvencSession() { Close(); }
 
     bool Open(ApiHolder* sharedApi, ID3D11Device* device, uint32_t width, uint32_t height,
-              uint32_t fps, uint32_t bitrate, std::string& error) {
+              uint32_t fps, uint32_t bitrate, GUID presetGuid, std::string& error) {
         api_ = sharedApi;
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open{};
         open.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
@@ -69,7 +69,7 @@ public:
         preset.version = NV_ENC_PRESET_CONFIG_VER;
         preset.presetCfg.version = NV_ENC_CONFIG_VER;
         if (!Check(api_->api.nvEncGetEncodePresetConfigEx(encoder_, NV_ENC_CODEC_HEVC_GUID,
-                    NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset), error,
+                    presetGuid, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset), error,
                     "nvEncGetEncodePresetConfigEx")) return false;
         NV_ENC_CONFIG config = preset.presetCfg;
         config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN10_GUID;
@@ -89,7 +89,7 @@ public:
         NV_ENC_INITIALIZE_PARAMS init{};
         init.version = NV_ENC_INITIALIZE_PARAMS_VER;
         init.encodeGUID = NV_ENC_CODEC_HEVC_GUID;
-        init.presetGUID = NV_ENC_PRESET_P4_GUID;
+        init.presetGUID = presetGuid;
         init.encodeWidth = width; init.encodeHeight = height;
         init.darWidth = width; init.darHeight = height;
         init.frameRateNum = fps; init.frameRateDen = 1;
@@ -242,12 +242,25 @@ bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t 
     const uint64_t total = static_cast<uint64_t>(bitrateMbps) * 1000000ULL;
     const uint64_t divisor = dual444 ? 3ULL : 1ULL;
     const uint32_t baseRate = static_cast<uint32_t>(std::min<uint64_t>(total / divisor, UINT32_MAX));
-    if (!base_->Open(&api, device, width, height, refreshHz, baseRate, last_error_)) { Shutdown(); return false; }
+    // P1 favors throughput for the two-session 4:4:4 path at high refresh.
+    // Keep P4 as the quality-oriented default for single-stream and lower rates.
+    GUID presetGuid = NV_ENC_PRESET_P4_GUID;
+    if (dual444 && refreshHz >= 100) {
+        presetGuid = NV_ENC_PRESET_P1_GUID;
+        // Allows an apples-to-apples P4/P1 live comparison without changing
+        // resolution, color, bitrate, or the selected 4:4:4 mode.
+        wchar_t presetOverride[16]{};
+        const DWORD chars = GetEnvironmentVariableW(L"TETHERXDR_NVENC_DUAL120_PRESET",
+                                                     presetOverride, ARRAYSIZE(presetOverride));
+        if (chars > 0 && chars < ARRAYSIZE(presetOverride) && _wcsicmp(presetOverride, L"P4") == 0)
+            presetGuid = NV_ENC_PRESET_P4_GUID;
+    }
+    if (!base_->Open(&api, device, width, height, refreshHz, baseRate, presetGuid, last_error_)) { Shutdown(); return false; }
     if (dual444) {
         chroma_ = std::make_unique<NvencSession>();
         const uint32_t chromaRate = static_cast<uint32_t>(std::min<uint64_t>(total * 2ULL / 3ULL, UINT32_MAX));
         if (!chroma_->Open(&api, device, width, static_cast<uint32_t>(height) * 2u,
-                           refreshHz, chromaRate, last_error_)) { Shutdown(); return false; }
+                           refreshHz, chromaRate, presetGuid, last_error_)) { Shutdown(); return false; }
     }
     width_ = width; height_ = height; refresh_hz_ = refreshHz; dual_ = dual444;
     return true;

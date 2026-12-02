@@ -36,8 +36,7 @@ SamplerState linSampler : register(s0);
 
 RWTexture2D<unorm float>  baseYOut    : register(u0);
 RWTexture2D<unorm float>  chromaYOut  : register(u1); // W x (2*H): top=Cb, bottom=Cr
-
-RWTexture2D<unorm float2> baseUVOut   : register(u0);
+RWTexture2D<unorm float2> baseUVOut   : register(u2);
 
 float3 LinearToSrgb(float3 c) {
     c = saturate(c);
@@ -103,22 +102,18 @@ void CS_LumaAndDual444(uint3 tid : SV_DispatchThreadID) {
     float3 ycc = RgbToYCbCr(CompositeCursor(SampleEncodedRgb(uv), tid.xy));
 
     baseYOut[tid.xy] = ycc.x;
+    // Match CS_ChromaUV's sample point exactly: its UV is the odd pixel
+    // coordinate divided by the full dimensions (without the luma +0.5).
+    // Folding this write into the luma dispatch avoids a second dispatch.
+    if ((tid.x & 1) != 0 && (tid.y & 1) != 0) {
+        float2 chromaUv = float2(tid.xy) / float2(outW, outH);
+        float3 chromaYcc = RgbToYCbCr(CompositeCursor(SampleEncodedRgb(chromaUv), tid.xy));
+        baseUVOut[uint2(tid.x / 2, tid.y / 2)] = chromaYcc.yz;
+    }
     if (dual444 != 0) {
         chromaYOut[uint2(tid.x, tid.y)] = ycc.y;
         chromaYOut[uint2(tid.x, tid.y + outH)] = ycc.z;
     }
-}
-
-[numthreads(16, 16, 1)]
-void CS_ChromaUV(uint3 tid : SV_DispatchThreadID) {
-    uint uvW = outW / 2;
-    uint uvH = outH / 2;
-    if (tid.x >= uvW || tid.y >= uvH) return;
-
-    float2 uv = (float2(tid.xy * 2) + 1.0) / float2(outW, outH);
-    float3 ycc = RgbToYCbCr(CompositeCursor(SampleEncodedRgb(uv), tid.xy * 2 + 1));
-    baseUVOut[tid.xy] = float2(ycc.y, ycc.z);
-
 }
 )";
 
@@ -138,7 +133,6 @@ void DxgiCapture::Shutdown() {
     chroma_uv_uav_.Reset();
     chroma_p010_.Reset();
     cs_p010_luma_dual_.Reset();
-    cs_p010_uv_.Reset();
     cb_params_.Reset();
     linear_sampler_.Reset();
     context_.Reset();
@@ -300,7 +294,6 @@ bool DxgiCapture::CreateComputeShaders() {
     };
 
     if (!compileCs("CS_LumaAndDual444", cs_p010_luma_dual_)) return false;
-    if (!compileCs("CS_ChromaUV", cs_p010_uv_)) return false;
 
     D3D11_BUFFER_DESC cbd{};
     cbd.ByteWidth = sizeof(ConvertParamsCB);
@@ -504,22 +497,18 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
     context_->CSSetSamplers(0, 1, samplers);
     context_->CSSetConstantBuffers(0, ARRAYSIZE(cbs), cbs);
 
-    // Pass 1: Luma Y (+ Full-Res Cb/Cr if Dual-Stream 4:4:4)
-    ID3D11UnorderedAccessView* yUavs[] = { base_y_uav_.Get(), dual_444_ ? chroma_y_uav_.Get() : nullptr };
-    context_->CSSetUnorderedAccessViews(0, 2, yUavs, nullptr);
+    // Single pass: luma Y, 4:2:0 UV, and optional full-resolution Cb/Cr.
+    ID3D11UnorderedAccessView* yUavs[] = {
+        base_y_uav_.Get(), dual_444_ ? chroma_y_uav_.Get() : nullptr, base_uv_uav_.Get()
+    };
+    context_->CSSetUnorderedAccessViews(0, ARRAYSIZE(yUavs), yUavs, nullptr);
     context_->CSSetShader(cs_p010_luma_dual_.Get(), nullptr, 0);
     context_->Dispatch((out_width_ + 15) / 16, (out_height_ + 15) / 16, 1);
 
-    // Pass 2: base 4:2:0 UV.
-    ID3D11UnorderedAccessView* uvUavs[] = { base_uv_uav_.Get(), nullptr };
-    context_->CSSetUnorderedAccessViews(0, 2, uvUavs, nullptr);
-    context_->CSSetShader(cs_p010_uv_.Get(), nullptr, 0);
-    context_->Dispatch(((out_width_ / 2) + 15) / 16, ((out_height_ / 2) + 15) / 16, 1);
-
     // Unbind UAVs so NVENC can read P010 textures cleanly
-    ID3D11UnorderedAccessView* nullUavs[2] = { nullptr, nullptr };
+    ID3D11UnorderedAccessView* nullUavs[3] = { nullptr, nullptr, nullptr };
     ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
-    context_->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
+    context_->CSSetUnorderedAccessViews(0, ARRAYSIZE(nullUavs), nullUavs, nullptr);
     context_->CSSetShaderResources(0, ARRAYSIZE(nullSrvs), nullSrvs);
     context_->Flush();
 

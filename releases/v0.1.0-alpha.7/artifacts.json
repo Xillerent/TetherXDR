@@ -1,0 +1,17 @@
+{
+  "version": "v0.1.0-alpha.7",
+  "iosBuild": 7,
+  "ci": 46938744252,
+  "artifacts": [
+    {
+      "file": "TetherXDR-iPadOS-v0.1.0-alpha.7-unsigned.ipa",
+      "bytes": 140553,
+      "sha256": "714e09521a7c54c247be499d743a19e76f8f70dc9e7f12b122147a43fcf7597c"
+    },
+    {
+      "file": "TetherXDR-Windows-x64-v0.1.0-alpha.7.zip",
+      "bytes": 324310,
+      "sha256": "43c372267b99c2c585df6419be0a7d884ffe4546808f900f3062d237fdc358c8"
+    }
+  ]
+}

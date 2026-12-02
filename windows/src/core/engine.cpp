@@ -219,6 +219,11 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             telemetry_.render_ms = static_cast<float>(st.render_us) / 1000.0f;
             telemetry_.transfer_ms = static_cast<float>(st.transfer_us) / 1000.0f;
             telemetry_.client_hw_decode = (st.decoder_is_hw != 0);
+            telemetry_.client_thermal_state = st.thermal_state;
+            telemetry_.has_client_cadence = payload.size() >= sizeof(st) + sizeof(ClientCadenceStats);
+            if (telemetry_.has_client_cadence) {
+                std::memcpy(&telemetry_.client_cadence, payload.data() + sizeof(st), sizeof(ClientCadenceStats));
+            }
             telemetry_.dropped_frames = st.dropped_frames;
             telemetry_.client_output_flags = st.output_flags;
             if (payload.size() >= sizeof(ClientStatsPayload)) {
@@ -246,6 +251,7 @@ void TetherEngine::HandleClientDisconnected() {
     telemetry_.status_text = "Waiting for iPad";
     telemetry_.active_transport = "None";
     telemetry_.has_client_stats = false;
+    telemetry_.has_client_cadence = false;
     telemetry_.has_client_output_metadata = false;
     telemetry_.client_output_flags = 0;
     telemetry_.client_output_width = telemetry_.client_output_height = 0;
@@ -518,7 +524,14 @@ void TetherEngine::MainLoop() {
                         " send_ms=" + std::to_string(sendUsWindow / divisor) +
                         " decode_ms=" + std::to_string(telemetry_.decode_ms) +
                         " render_ms=" + std::to_string(telemetry_.render_ms) +
-                        " mbps=" + std::to_string(telemetry_.bitrate_mbps));
+                        " mbps=" + std::to_string(telemetry_.bitrate_mbps) +
+                        (telemetry_.has_client_cadence
+                            ? " vsync_hz=" + std::to_string(telemetry_.client_cadence.vsync_hz) +
+                              " decoded_fps=" + std::to_string(telemetry_.client_cadence.decoded_fps) +
+                              " submitted_fps=" + std::to_string(telemetry_.client_cadence.submitted_fps) +
+                              " low_power=" + std::to_string(telemetry_.client_cadence.low_power_mode)
+                            : "") +
+                        " thermal=" + std::to_string(telemetry_.client_thermal_state));
                 }
             }
             transport_.SendPacket(PacketType::LinkDiagnostics, &diagnostic, sizeof(diagnostic));
@@ -536,9 +549,11 @@ void TetherEngine::MainLoop() {
         }
 
         frameWaiter.WaitUntil(nextCaptureDeadline);
-        // Schedule from the actual wake time. Late work skips missed slots instead
-        // of encoding a burst to catch up with stale capture notifications.
-        nextCaptureDeadline = SteadyClock::now() + framePeriod;
+        // Keep the target cadence through ordinary timer overshoot. After a full
+        // missed period, rebase so we never replay a backlog of capture slots.
+        nextCaptureDeadline += framePeriod;
+        const auto wakeTime = SteadyClock::now();
+        if (nextCaptureDeadline <= wakeTime) nextCaptureDeadline = wakeTime + framePeriod;
 
         CapturedGpuFrame gpuFrame{};
         int capStatus = capture_.AcquireAndConvertFrame(8, gpuFrame); // 8ms cadence for 120Hz

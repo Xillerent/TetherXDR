@@ -53,7 +53,6 @@ private:
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_p010_luma_dual_;
-    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_p010_uv_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> cb_params_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> linear_sampler_;
 

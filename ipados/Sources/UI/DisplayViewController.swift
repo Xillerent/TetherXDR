@@ -24,8 +24,9 @@ final class TelemetryState {
     var encodeMs: Double = 0
     var transferMs: Double = 0
     var decodeMs: Double = 0
+    var queueWaitMs: Double = 0
     var renderMs: Double = 0
-    var totalMs: Double { captureMs + convertMs + encodeMs + transferMs + decodeMs + renderMs }
+    var totalMs: Double { captureMs + convertMs + encodeMs + transferMs + decodeMs + queueWaitMs + renderMs }
     var targetBitrateMbps: Double = 0
     var measuredPayloadMbps: Double = 0
     var hasLinkDiagnostics = false
@@ -62,6 +63,7 @@ final class DisplayViewController: UIViewController {
     private var presentedFramesInWindow: Int = 0
     private var decodedFramesInWindow: Int = 0
     private var submittedFramesInWindow: Int = 0
+    private var queueWaitUsInWindow: UInt64 = 0
     private var vsyncCallbacksInWindow: Int = 0
     private var lastHudSampleTime: CFTimeInterval = CACurrentMediaTime()
     private var lastRenderUs: UInt32 = 0
@@ -352,10 +354,11 @@ final class DisplayViewController: UIViewController {
             self.statsLock.unlock()
         }
 
-        renderer?.onFrameSubmitted = { [weak self] in
+        renderer?.onFrameSubmitted = { [weak self] queueWaitUs in
             guard let self else { return }
             self.statsLock.lock()
             self.submittedFramesInWindow += 1
+            self.queueWaitUsInWindow += UInt64(queueWaitUs)
             self.statsLock.unlock()
         }
 
@@ -541,6 +544,10 @@ final class DisplayViewController: UIViewController {
             let fps = rates.contentFps
             self.presentedFramesInWindow = 0
             self.decodedFramesInWindow = 0
+            let meanQueueWaitUs = self.submittedFramesInWindow > 0
+                ? UInt32(clamping: self.queueWaitUsInWindow / UInt64(self.submittedFramesInWindow))
+                : 0
+            self.queueWaitUsInWindow = 0
             self.submittedFramesInWindow = 0
             self.vsyncCallbacksInWindow = 0
             self.lastHudSampleTime = now
@@ -552,6 +559,7 @@ final class DisplayViewController: UIViewController {
             self.telemetry.vsyncHz = rates.vsyncHz
             self.telemetry.decodedFps = rates.decodedFps
             self.telemetry.submittedFps = rates.submittedFps
+            self.telemetry.queueWaitMs = Double(meanQueueWaitUs) / 1000.0
             self.telemetry.renderMs = Double(renderUs) / 1000.0
             let isHw = self.telemetry.isHardwareDecode
             let outputWidth = self.telemetry.presentedWidth
@@ -579,7 +587,8 @@ final class DisplayViewController: UIViewController {
                     vsyncHz: Float(rates.vsyncHz),
                     decodedFps: Float(rates.decodedFps),
                     submittedFps: Float(rates.submittedFps),
-                    lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
+                    lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                    queueWaitUs: meanQueueWaitUs
                 )
                 self.server.sendClientStats(stats)
 
@@ -679,21 +688,21 @@ final class DisplayViewController: UIViewController {
 
         if isChinese {
             hudLabel.text = String(
-                format: "TXDR v1 · 同步 %.0f Hz · 实测内容 %.0f FPS (主机 %.0f)\n输出 %dx%d %@ %@ | %@ 实测 %.1f Mbps (目标 %.0f)\n%@ · %@ | 解码 %@\n%@\n采集 %.1f | 转换 %.1f | 编码 %.1f | 传输 %.1f | 解码 %.1f | 渲染 %.1f | 总 %.1f ms",
+                format: "TXDR v1 · 同步 %.0f Hz · 实测内容 %.0f FPS (主机 %.0f)\n输出 %dx%d %@ %@ | %@ 实测 %.1f Mbps (目标 %.0f)\n%@ · %@ | 解码 %@\n%@\n采集 %.1f | 转换 %.1f | 编码 %.1f | 传输 %.1f | 解码 %.1f | 排队 %.1f | 渲染 %.1f | 总 %.1f ms",
                 telemetry.vsyncHz, telemetry.fps, telemetry.hostOutputFps, telemetry.width, telemetry.height, colorStr, chromaStr,
                 telemetry.transportLabel, telemetry.hasLinkDiagnostics ? telemetry.measuredPayloadMbps : telemetry.bitrateMbps, telemetry.targetBitrateMbps,
                 linkRate, cableRate, decTag, outputStatus,
                 telemetry.captureMs, telemetry.convertMs, telemetry.encodeMs,
-                telemetry.transferMs, telemetry.decodeMs, telemetry.renderMs, telemetry.totalMs
+                telemetry.transferMs, telemetry.decodeMs, telemetry.queueWaitMs, telemetry.renderMs, telemetry.totalMs
             )
         } else {
             hudLabel.text = String(
-                format: "TXDR v1 · VSync %.0f Hz · Measured content %.0f FPS (host %.0f)\nOutput %dx%d %@ %@ | %@ measured %.1f Mbps (target %.0f)\n%@ · %@ | Decoder %@\n%@\nCap %.1f | Conv %.1f | Enc %.1f | Net %.1f | Dec %.1f | Ren %.1f | Tot %.1f ms",
+                format: "TXDR v1 · VSync %.0f Hz · Measured content %.0f FPS (host %.0f)\nOutput %dx%d %@ %@ | %@ measured %.1f Mbps (target %.0f)\n%@ · %@ | Decoder %@\n%@\nCap %.1f | Conv %.1f | Enc %.1f | Net %.1f | Dec %.1f | Queue %.1f | Ren %.1f | Tot %.1f ms",
                 telemetry.vsyncHz, telemetry.fps, telemetry.hostOutputFps, telemetry.width, telemetry.height, colorStr, chromaStr,
                 telemetry.transportLabel, telemetry.hasLinkDiagnostics ? telemetry.measuredPayloadMbps : telemetry.bitrateMbps, telemetry.targetBitrateMbps,
                 linkRate, cableRate, decTag, outputStatus,
                 telemetry.captureMs, telemetry.convertMs, telemetry.encodeMs,
-                telemetry.transferMs, telemetry.decodeMs, telemetry.renderMs, telemetry.totalMs
+                telemetry.transferMs, telemetry.decodeMs, telemetry.queueWaitMs, telemetry.renderMs, telemetry.totalMs
             )
         }
     }

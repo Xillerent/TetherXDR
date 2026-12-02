@@ -23,7 +23,7 @@ private enum StreamReadinessTests {
         require(gate.pendingGeneration == nil,
                 "A renderer with no submitted frame must remain idle")
 
-        let first = gate.markPending()
+        let first = gate.markPending().generation
         let firstRevision = gate.presentationRevision
         require(gate.pendingGeneration == first,
                 "A submitted frame must remain pending until GPU submission succeeds")
@@ -32,13 +32,15 @@ private enum StreamReadinessTests {
         require(gate.pendingGeneration == first,
                 "A failed render attempt must preserve the pending frame")
 
-        let newer = gate.markPending()
+        let newer = gate.markPending().generation
         require(gate.canCommit(snapshotRevision: firstRevision),
                 "A newer decoded frame must not invalidate a renderable snapshot")
+        gate.didSubmit(generation: first)
         gate.didCompleteSuccessfully(generation: first)
         require(gate.pendingGeneration == newer,
                 "Completion of an older frame must not consume a newer submission")
 
+        gate.didSubmit(generation: newer)
         gate.didCompleteSuccessfully(generation: newer)
         require(gate.pendingGeneration == nil,
                 "A committed current frame must clear the pending render")
@@ -50,6 +52,63 @@ private enum StreamReadinessTests {
         gate.reset()
         require(gate.pendingGeneration == nil && !gate.canCommit(snapshotRevision: staleRevision),
                 "Renderer reset must discard pending content and invalidate stale snapshots")
+
+        // 60 pairs arrive in short bursts, with two vsyncs available per pair.
+        // A latest-slot renderer collapses each pair to 60 submitted frames;
+        // the bounded FIFO drains all 120 without delaying the first frame.
+        var clustered = RenderSubmissionGate()
+        var fifoSubmissions: [UInt64] = []
+        var latestOnlySubmissions = 0
+        for pair in 0..<60 {
+            let a = clustered.markPending().generation
+            _ = clustered.markPending()
+            latestOnlySubmissions += 1
+            for _ in 0..<2 {
+                guard let next = clustered.pendingGeneration else { continue }
+                fifoSubmissions.append(next)
+                clustered.didSubmit(generation: next)
+            }
+            let pairStart = fifoSubmissions.count - 2
+            require(fifoSubmissions[pairStart] == a && fifoSubmissions[pairStart + 1] == a + 1,
+                    "Clustered frames must drain in order, with the first eligible on its arrival tick")
+        }
+        require(fifoSubmissions.count == 120 && latestOnlySubmissions == 60,
+                "FIFO must preserve 120 clustered decoded frames where latest-only submits about half")
+
+        var bounded = RenderSubmissionGate()
+        let old = bounded.markPending().generation
+        let middle = bounded.markPending().generation
+        let newest = bounded.markPending()
+        require(newest.dropped == old && bounded.pendingGenerations == [middle, newest.generation],
+                "Overflow must retain only the newest two pending snapshots")
+        let inFlight = bounded.pendingGeneration!
+        bounded.didSubmit(generation: inFlight)
+        let retryResult = bounded.retry(generation: inFlight)
+        require(retryResult.accepted && retryResult.droppedGeneration == nil &&
+                bounded.pendingGenerations == [inFlight, newest.generation],
+                "Transient retry must restore FIFO order and keep the queue bounded")
+        bounded.didSubmit(generation: inFlight)
+        bounded.didSubmit(generation: newest.generation)
+        bounded.didCompleteSuccessfully(generation: newest.generation)
+        require(!bounded.retry(generation: inFlight).accepted,
+                "A superseded in-flight generation must not be retried after newer completion")
+        let stale = bounded.presentationRevision
+        bounded.reset()
+        require(bounded.pendingGenerations.isEmpty && !bounded.canCommit(snapshotRevision: stale),
+                "Reset must clear queued frames and invalidate in-flight epochs")
+
+        var retryBounded = RenderSubmissionGate()
+        let retryOld = retryBounded.markPending().generation
+        _ = retryBounded.markPending()
+        _ = retryBounded.markPending()
+        let overflowRetry = retryBounded.retry(generation: retryOld)
+        require(!overflowRetry.accepted && overflowRetry.droppedGeneration == retryOld &&
+                retryBounded.pendingGenerations == [retryOld + 1, retryOld + 2],
+                "Retry overflow must discard the failed oldest frame and keep the newest two")
+        let retryCurrent = retryBounded.pendingGeneration!
+        retryBounded.didSubmit(generation: retryCurrent)
+        require(!retryBounded.canSubmit(generation: retryOld, snapshotRevision: retryBounded.presentationRevision),
+                "A prepared older frame must not commit after a newer generation was submitted")
     }
 
     private static func testVideoReceiveBudget() {

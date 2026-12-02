@@ -25,7 +25,9 @@ enum class PacketType : uint16_t {
     InputTouch    = 0x0031, // Client -> Host multi-touch batch
 
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
+    SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
     DisplayState  = 0x0050, // Host -> Client active/sleep/idle-OLED state
+    LinkDiagnostics = 0x0051, // Optional v1 extension; older peers may ignore
 };
 
 enum class VideoCodec : uint8_t {
@@ -81,6 +83,12 @@ enum PenButtonFlags : uint16_t {
     kPenFlagEraser    = 1u << 1,
     kPenFlagSqueeze   = 1u << 2,
     kPenFlagDoubleTap = 1u << 3,
+};
+
+enum ClientOutputFlags : uint16_t {
+    kClientOutputDecoded10Bit = 1u << 0,
+    kClientOutputP3Metadata   = 1u << 1,
+    kClientOutputChroma444    = 1u << 2,
 };
 
 enum class PenActionCode : uint32_t {
@@ -223,9 +231,32 @@ struct ClientStatsPayload {
     uint32_t dropped_frames;
     uint8_t  decoder_is_hw;      // 1=VideoToolbox Hardware, 0=Software fallback
     uint8_t  thermal_state;      // ProcessInfo.ThermalState 0..3
-    uint16_t reserved;
+    uint16_t output_flags;       // ClientOutputFlags: decoded format and received stream metadata
+    uint16_t output_width;       // Decoded pixel buffer width; 0 means not reported (legacy peer)
+    uint16_t output_height;      // Decoded pixel buffer height; 0 means not reported
 };
-static_assert(sizeof(ClientStatsPayload) == 24, "ClientStatsPayload must be 24 bytes");
+static_assert(sizeof(ClientStatsPayload) == 28, "ClientStatsPayload must be 28 bytes");
+
+struct SetupStatusPayload { uint32_t stage; uint32_t windows_problem_code; };
+static_assert(sizeof(SetupStatusPayload) == 8);
+
+struct LinkDiagnosticsPayload {
+    uint8_t  transport_active;          // 1=usbmuxd TCP tunnel, 2=direct wired NIC
+    uint8_t  negotiated_rate_state;     // 0=unavailable; 1=exact; 2=lower bound only
+    uint8_t  physical_capability_known; // 0=not measured/identified; 1=physical_rate_mbps is valid
+    uint8_t  codec;
+    uint16_t stream_width;
+    uint16_t stream_height;
+    uint16_t refresh_hz;                // configured stream cadence, not measured FPS
+    uint8_t  color_space;
+    uint8_t  chroma_mode;
+    uint32_t target_bitrate_kbps;       // encoder target, not link speed
+    uint32_t measured_payload_kbps;     // app payload goodput over the sample window
+    uint32_t link_rate_mbps;            // valid only when negotiated_rate_known
+    uint32_t physical_rate_mbps;        // valid only when physical_capability_known
+    float    host_output_fps;           // encoded frames / sample window
+};
+static_assert(sizeof(LinkDiagnosticsPayload) == 32, "LinkDiagnosticsPayload must be 32 bytes");
 
 struct DisplayStatePayload {
     uint8_t  state;              // DisplayPowerState

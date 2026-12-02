@@ -17,8 +17,9 @@ enum TxdrProtocol {
     static let penEventSize = 40
     static let touchBatchHeaderSize = 4
     static let touchPointSize = 28
-    static let clientStatsSize = 24
+    static let clientStatsSize = 28
     static let displayStateSize = 8
+    static let linkDiagnosticsSize = 32
 }
 
 enum TxdrPacketType: UInt16 {
@@ -33,7 +34,9 @@ enum TxdrPacketType: UInt16 {
     case inputPen     = 0x0030
     case inputTouch   = 0x0031
     case clientStats  = 0x0040
+    case setupStatus = 0x0052
     case displayState = 0x0050
+    case linkDiagnostics = 0x0051
 }
 
 enum TxdrVideoCodec: UInt8 {
@@ -165,6 +168,42 @@ struct TxdrHelloAck {
     }
 }
 
+struct TxdrLinkDiagnostics {
+    var transportActive: UInt8
+    var negotiatedRateState: UInt8
+    var negotiatedRateKnown: Bool { negotiatedRateState != 0 }
+    var physicalCapabilityKnown: Bool
+    var codec: TxdrVideoCodec
+    var streamWidth: UInt16
+    var streamHeight: UInt16
+    var refreshHz: UInt16
+    var colorSpace: TxdrColorSpace
+    var chromaMode: TxdrChromaMode
+    var targetBitrateKbps: UInt32
+    var measuredPayloadKbps: UInt32
+    var linkRateMbps: UInt32
+    var physicalRateMbps: UInt32
+    var hostOutputFps: Float
+
+    init?(data: Data) {
+        guard data.count >= TxdrProtocol.linkDiagnosticsSize else { return nil }
+        transportActive = data[data.startIndex]
+        negotiatedRateState = data[data.startIndex + 1]
+        physicalCapabilityKnown = data[data.startIndex + 2] != 0
+        codec = TxdrVideoCodec(rawValue: data[data.startIndex + 3]) ?? .hevc10Bit
+        streamWidth = data.readLE(UInt16.self, at: 4)
+        streamHeight = data.readLE(UInt16.self, at: 6)
+        refreshHz = data.readLE(UInt16.self, at: 8)
+        colorSpace = TxdrColorSpace(rawValue: data[data.startIndex + 10]) ?? .displayP3Sdr
+        chromaMode = TxdrChromaMode(rawValue: data[data.startIndex + 11]) ?? .yuv420
+        targetBitrateKbps = data.readLE(UInt32.self, at: 12)
+        measuredPayloadKbps = data.readLE(UInt32.self, at: 16)
+        linkRateMbps = data.readLE(UInt32.self, at: 20)
+        physicalRateMbps = data.readLE(UInt32.self, at: 24)
+        hostOutputFps = Float(bitPattern: data.readLE(UInt32.self, at: 28))
+    }
+}
+
 struct TxdrVideoFrameMeta {
     var frameId: UInt32
     var width: UInt16
@@ -277,6 +316,9 @@ struct TxdrClientStats {
     var droppedFrames: UInt32
     var decoderIsHw: UInt8
     var thermalState: UInt8
+    var outputFlags: UInt16
+    var outputWidth: UInt16
+    var outputHeight: UInt16
 
     func encode() -> Data {
         var d = Data(capacity: TxdrProtocol.clientStatsSize)
@@ -287,7 +329,9 @@ struct TxdrClientStats {
         d.appendLE(droppedFrames)
         d.append(decoderIsHw)
         d.append(thermalState)
-        d.appendLE(UInt16(0))
+        d.appendLE(outputFlags)
+        d.appendLE(outputWidth)
+        d.appendLE(outputHeight)
         return d
     }
 }

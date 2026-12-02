@@ -13,6 +13,13 @@
 | `16` | `uint64` | `seq_id` | 单调递增包序号 |
 | `24` | `uint64` | `timestamp_us` | 发送方单调时钟微秒时间戳（用于分项延迟计算） |
 
+## 4. 可选链路与输出诊断扩展 (`LinkDiagnostics`, 0x0051)
+Windows 主机每秒发送一次 32 字节诊断载荷。此包是 TXDR v1 的可选扩展：接收端必须允许未知包类型被忽略；旧端可以继续工作，只是不显示此诊断。字段依次为：传输通道、协商速率状态（0 未知、1 精确档位、2 仅下限）、线材物理能力是否已识别、编码器、流宽高、配置刷新 cadence、色彩空间、色度模式、目标编码码率、该秒应用层压缩码流实测 goodput、协商速率（Mbps）、线材能力速率（Mbps）和主机实际发送帧率。
+
+`target_bitrate_kbps` 是编码器目标，`measured_payload_kbps` 是发送窗口内压缩视频载荷字节数折算，不是 USB/NIC 物理链路速度。USB 协商值仅在 Windows 对端设备和 Hub 端口能唯一匹配时报告；SuperSpeedPlus-or-higher 使用 10,000 Mbps 下限标记，Windows EX_V2 标志无法在 10/20 Gb/s 档之间区分。Wired NIC 速率取已连接 TCP 路径对应接口的 `GetIfEntry2.TransmitLinkSpeed`，代表本机网络接口驱动报告值。线材额定能力不从 USB 或 NIC 读数推断。`refresh_hz` 是配置 cadence；`host_output_fps` 与客户端呈现 FPS 分别实测，两者不应相互替代。
+
+`ClientStats` 扩展为 28 字节，末尾报告实际解码缓冲尺寸和输出证据位（10-bit 解码格式、P3 元数据、完整 4:4:4 配对）；新主机仍接受旧端 24 字节载荷。两端使用相同的“完整送达”判据：有诊断和客户端解码证据、解码尺寸等于已配置流尺寸、主机实际输出 FPS 和客户端呈现 FPS 均达到目标 cadence 的 95%，并且所选 10-bit/P3/4:4:4 特性由客户端解码回报确认。任一可观测条件失败显示“受限输出”，缺少测量则显示“证据不足”。这个结果止于 Metal 渲染链路，不能证明面板物理扫描/色准。
+
 ## 2. 毫秒级分项延迟计算原理
 每 500ms 主机向 iPad 发送 `Ping(host_send_us)`，iPad 回复 `Pong(host_send_us, client_recv_us, client_send_us)`：
 - 往返延迟 `RTT = (host_recv_us - host_send_us) - (client_send_us - client_recv_us)`

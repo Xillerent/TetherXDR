@@ -11,6 +11,7 @@ final class TelemetryState {
     var refreshHz: UInt16 = 120
     var chromaMode: TxdrChromaMode = .yuv420
     var colorSpace: TxdrColorSpace = .displayP3Sdr
+    var codec: TxdrVideoCodec = .hevc10Bit
     var isHardwareDecode: Bool = true
     var decodedFormat: String = ""
     var fps: Double = 0
@@ -23,6 +24,18 @@ final class TelemetryState {
     var decodeMs: Double = 0
     var renderMs: Double = 0
     var totalMs: Double { captureMs + convertMs + encodeMs + transferMs + decodeMs + renderMs }
+    var targetBitrateMbps: Double = 0
+    var measuredPayloadMbps: Double = 0
+    var hasLinkDiagnostics = false
+    var hostOutputFps: Double = 0
+    var negotiatedRateMbps: UInt32 = 0
+    var negotiatedRateKnown = false
+    var negotiatedRateState: UInt8 = 0
+    var physicalRateMbps: UInt32 = 0
+    var physicalCapabilityKnown = false
+    var decodedWidth: UInt16 = 0
+    var decodedHeight: UInt16 = 0
+    var renderedChroma444 = false
 }
 
 final class DisplayViewController: UIViewController {
@@ -47,9 +60,10 @@ final class DisplayViewController: UIViewController {
     private var lastVideoFrameTime: CFTimeInterval = CACurrentMediaTime()
 
     // UI Preferences
-    private var isChinese: Bool = true
-    private var hudVisible: Bool = true
-    private var oledProtectEnabled: Bool = true
+    private var isChinese = UserDefaults.standard.object(forKey: "TetherXDR.isChinese") as? Bool ?? true
+    private var hudVisible = UserDefaults.standard.object(forKey: "TetherXDR.hudVisible") as? Bool ?? true
+    private var oledProtectEnabled = UserDefaults.standard.object(forKey: "TetherXDR.oledProtectEnabled") as? Bool ?? true
+    private var inputCaptureEnabled = UserDefaults.standard.object(forKey: "TetherXDR.inputCaptureEnabled") as? Bool ?? true
     private var oledIdleTimeoutSec: TimeInterval = 300 // 5 minutes idle -> pure black OLED protect
     private var isOledBlackActive: Bool = false
 
@@ -61,6 +75,7 @@ final class DisplayViewController: UIViewController {
     private let hudLabel = UILabel()
     private let pillButton = UIButton(type: .system)
     private let settingsPanel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
+    private var settingButtons: [Int: UIButton] = [:]
     private var settingsVisible = false
 
     override var prefersStatusBarHidden: Bool { true }
@@ -71,6 +86,8 @@ final class DisplayViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .black
         UIApplication.shared.isIdleTimerDisabled = true
+        metalTouchView.inputCaptureEnabled = inputCaptureEnabled
+        metalTouchView.palmRejectionEnabled = UserDefaults.standard.object(forKey: "TetherXDR.palmRejectionEnabled") as? Bool ?? true
 
         setupMetalView()
         setupOverlays()
@@ -78,6 +95,16 @@ final class DisplayViewController: UIViewController {
         startDisplayLink()
         startHudTimer()
         server.startListening()
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(resumeListener), name: UIApplication.willEnterForegroundNotification, object: nil)
+        center.addObserver(self, selector: #selector(suspendListener), name: UIApplication.didEnterBackgroundNotification, object: nil)
+    }
+
+    @objc private func resumeListener() { server.startListening() }
+
+    @objc private func suspendListener() {
+        server.stop()
+        server.onConnectionStateChanged?(false, "Waiting for Windows")
     }
 
     override func viewDidLayoutSubviews() {
@@ -198,6 +225,7 @@ final class DisplayViewController: UIViewController {
         stack.addArrangedSubview(makeActionButton(tag: 3, title: "OLED 烧屏护屏：开 / 关"))
         stack.addArrangedSubview(makeActionButton(tag: 4, title: "请求刷新关键帧 (IDR)"))
         stack.addArrangedSubview(makeActionButton(tag: 5, title: "语言切换：中文 / English"))
+        stack.addArrangedSubview(makeActionButton(tag: 6, title: "Windows 输入转发"))
 
         NSLayoutConstraint.activate([
             settingsPanel.topAnchor.constraint(equalTo: pillButton.bottomAnchor, constant: 8),
@@ -209,6 +237,7 @@ final class DisplayViewController: UIViewController {
             stack.trailingAnchor.constraint(equalTo: settingsPanel.contentView.trailingAnchor, constant: -12)
         ])
 
+        refreshBooleanToggleButtons()
         refreshLocalizedTexts()
     }
 
@@ -222,6 +251,7 @@ final class DisplayViewController: UIViewController {
         btn.layer.cornerRadius = 10
         btn.heightAnchor.constraint(equalToConstant: 36).isActive = true
         btn.addTarget(self, action: #selector(handleSettingButton(_:)), for: .touchUpInside)
+        settingButtons[tag] = btn
         return btn
     }
 
@@ -234,30 +264,61 @@ final class DisplayViewController: UIViewController {
         switch sender.tag {
         case 1:
             hudVisible.toggle()
+            UserDefaults.standard.set(hudVisible, forKey: "TetherXDR.hudVisible")
             hudContainer.isHidden = !hudVisible
+            refreshBooleanToggleButtons()
         case 2:
             metalTouchView.palmRejectionEnabled.toggle()
+            UserDefaults.standard.set(metalTouchView.palmRejectionEnabled, forKey: "TetherXDR.palmRejectionEnabled")
+            refreshBooleanToggleButtons()
         case 3:
             oledProtectEnabled.toggle()
+            UserDefaults.standard.set(oledProtectEnabled, forKey: "TetherXDR.oledProtectEnabled")
             if !oledProtectEnabled {
                 isOledBlackActive = false
                 renderer?.setOledBlack(false)
             }
+            refreshBooleanToggleButtons()
         case 4:
             server.sendKeyframeRequest()
         case 5:
             isChinese.toggle()
+            UserDefaults.standard.set(isChinese, forKey: "TetherXDR.isChinese")
             refreshLocalizedTexts()
+        case 6:
+            inputCaptureEnabled.toggle()
+            UserDefaults.standard.set(inputCaptureEnabled, forKey: "TetherXDR.inputCaptureEnabled")
+            metalTouchView.setInputCaptureEnabled(inputCaptureEnabled)
+            refreshBooleanToggleButtons()
         default:
             break
         }
+    }
+
+    private func refreshBooleanToggleButtons() {
+        func update(_ tag: Int, enabled: Bool, chinese: String, english: String) {
+            guard let button = settingButtons[tag] else { return }
+            let value = isChinese ? (enabled ? "开" : "关") : (enabled ? "ON" : "OFF")
+            button.setTitle("\(isChinese ? chinese : english)：\(value)", for: .normal)
+            button.tintColor = .white
+            button.backgroundColor = enabled
+                ? UIColor(red: 0.12, green: 0.42, blue: 0.24, alpha: 0.92)
+                : UIColor(red: 0.52, green: 0.16, blue: 0.17, alpha: 0.92)
+            button.accessibilityValue = enabled ? "On" : "Off"
+        }
+        update(1, enabled: hudVisible, chinese: "性能浮窗", english: "Performance HUD")
+        update(2, enabled: metalTouchView.palmRejectionEnabled, chinese: "掌拒防误触", english: "Palm rejection")
+        update(3, enabled: oledProtectEnabled, chinese: "OLED 护屏", english: "OLED care")
+        update(6, enabled: inputCaptureEnabled, chinese: "输入转发", english: "Windows Input")
     }
 
     private func setupBindings() {
         metalTouchView.onToggleHudGesture = { [weak self] in
             guard let self else { return }
             self.hudVisible.toggle()
+            UserDefaults.standard.set(self.hudVisible, forKey: "TetherXDR.hudVisible")
             self.hudContainer.isHidden = !self.hudVisible
+            self.refreshBooleanToggleButtons()
         }
 
         metalTouchView.onPenEvent = { [weak self] ev in
@@ -297,15 +358,60 @@ final class DisplayViewController: UIViewController {
             }
         }
 
+        server.onSetupFailure = { [weak self] stage, code in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let names = self.isChinese ? ["Windows", "虚拟显示驱动", "桌面捕获", "视频编码"] :
+                                             ["Windows", "virtual display driver", "desktop capture", "video encoder"]
+                let name = names.indices.contains(Int(stage)) ? names[Int(stage)] : "Windows"
+                let detail = code == 0 ? "" : " · Code \(code)"
+                self.telemetry.connected = false
+                self.telemetry.statusText = self.isChinese ? "已连上 Windows · 等待\(name)\(detail)" : "Windows connected · waiting for \(name)\(detail)"
+                self.idleCard.isHidden = false
+                self.refreshLocalizedTexts()
+            }
+        }
+
         server.onHelloAck = { [weak self] ack in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.telemetry.width = ack.streamWidth
                 self.telemetry.height = ack.streamHeight
                 self.telemetry.refreshHz = ack.refreshHz
+                self.telemetry.fps = 0
+                self.telemetry.hostOutputFps = 0
+                self.telemetry.hasLinkDiagnostics = false
+                self.telemetry.decodedWidth = 0
+                self.telemetry.decodedHeight = 0
+                self.telemetry.decodedFormat = ""
+                self.telemetry.negotiatedRateKnown = false
+                self.telemetry.negotiatedRateState = 0
                 self.telemetry.chromaMode = ack.chromaMode
                 self.telemetry.colorSpace = ack.colorSpace
                 self.telemetry.transportLabel = (ack.transportActive == 2) ? "Wired NIC" : "USB usbmuxd"
+                self.telemetry.targetBitrateMbps = Double(ack.targetBitrateKbps) / 1000.0
+            }
+        }
+
+        server.onLinkDiagnostics = { [weak self] diagnostic in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.telemetry.transportLabel = diagnostic.transportActive == 2 ? "Wired NIC / TXDR TCP" : "USB usbmuxd / TXDR TCP"
+                self.telemetry.width = diagnostic.streamWidth
+                self.telemetry.height = diagnostic.streamHeight
+                self.telemetry.refreshHz = diagnostic.refreshHz
+                self.telemetry.colorSpace = diagnostic.colorSpace
+                self.telemetry.chromaMode = diagnostic.chromaMode
+                self.telemetry.targetBitrateMbps = Double(diagnostic.targetBitrateKbps) / 1000.0
+                self.telemetry.measuredPayloadMbps = Double(diagnostic.measuredPayloadKbps) / 1000.0
+                self.telemetry.hasLinkDiagnostics = true
+                self.telemetry.hostOutputFps = Double(diagnostic.hostOutputFps)
+                self.telemetry.negotiatedRateKnown = diagnostic.negotiatedRateKnown
+                self.telemetry.negotiatedRateState = diagnostic.negotiatedRateState
+                self.telemetry.negotiatedRateMbps = diagnostic.linkRateMbps
+                self.telemetry.physicalCapabilityKnown = diagnostic.physicalCapabilityKnown
+                self.telemetry.physicalRateMbps = diagnostic.physicalRateMbps
+                self.updateHudLabel()
             }
         }
 
@@ -342,6 +448,10 @@ final class DisplayViewController: UIViewController {
                     self.telemetry.isHardwareDecode = self.decoder.isHardwareAccelerated
                     self.telemetry.colorSpace = frameMeta.colorSpace
                     self.telemetry.chromaMode = frameMeta.chromaMode
+                    self.telemetry.codec = frameMeta.codec
+                    self.telemetry.decodedWidth = UInt16(clamping: CVPixelBufferGetWidth(baseBuf))
+                    self.telemetry.decodedHeight = UInt16(clamping: CVPixelBufferGetHeight(baseBuf))
+                    self.telemetry.renderedChroma444 = chromaBuf != nil || frameMeta.chromaMode == .singleStream444
                     self.statsLock.unlock()
                 }
             }
@@ -411,6 +521,12 @@ final class DisplayViewController: UIViewController {
             self.telemetry.vsyncHz = rates.vsyncHz
             self.telemetry.renderMs = Double(renderUs) / 1000.0
             let isHw = self.telemetry.isHardwareDecode
+            let outputWidth = self.telemetry.decodedWidth
+            let outputHeight = self.telemetry.decodedHeight
+            var outputFlags: UInt16 = 0
+            if self.telemetry.decodedFormat == "x420" || self.telemetry.decodedFormat == "xf20" { outputFlags |= 1 << 0 }
+            if self.telemetry.colorSpace == .displayP3Sdr { outputFlags |= 1 << 1 }
+            if self.telemetry.renderedChroma444 { outputFlags |= 1 << 2 }
             self.statsLock.unlock()
 
             if pixelFormat != 0 {
@@ -426,7 +542,10 @@ final class DisplayViewController: UIViewController {
                     transferUs: transferUs,
                     droppedFrames: 0,
                     decoderIsHw: isHw ? 1 : 0,
-                    thermalState: UInt8(ProcessInfo.processInfo.thermalState.rawValue)
+                    thermalState: UInt8(ProcessInfo.processInfo.thermalState.rawValue),
+                    outputFlags: outputFlags,
+                    outputWidth: outputWidth,
+                    outputHeight: outputHeight
                 )
                 self.server.sendClientStats(stats)
 
@@ -451,7 +570,7 @@ final class DisplayViewController: UIViewController {
             idleTitleLabel.text = "TetherXDR · 等待有线连接"
             idleSubLabel.text = """
             已就绪（原生 \(w)×\(h) @ \(hz)Hz · Ultra Retina XDR）
-            请用雷电 5 / USB 3.2 数据线连接 Windows 电脑并启动 TetherXDR。
+            请用支持数据传输的 USB-C 线连接 Windows 电脑并启动 TetherXDR。
             三指双击可随时开关性能悬浮窗，右上角 XDR 按钮可调整护屏与防误触。
             当前状态：\(telemetry.statusText)
             """
@@ -464,6 +583,7 @@ final class DisplayViewController: UIViewController {
             Status: \(telemetry.statusText)
             """
         }
+        refreshBooleanToggleButtons()
         updateHudLabel()
     }
 
@@ -477,25 +597,61 @@ final class DisplayViewController: UIViewController {
         let colorStr: String
         switch telemetry.colorSpace {
         case .srgbRec709: colorStr = "sRGB"
-        case .displayP3Sdr: colorStr = "10b P3"
-        case .bt2020PqHdr10: colorStr = "HDR10"
+        case .displayP3Sdr: colorStr = (telemetry.codec == .hevc10Bit || telemetry.codec == .av110Bit) ? "10-bit P3 stream" : "P3 stream"
+        case .bt2020PqHdr10: colorStr = (telemetry.codec == .hevc10Bit || telemetry.codec == .av110Bit) ? "HDR10 stream" : "HDR stream"
         }
         let decTag = [telemetry.isHardwareDecode ? "HW" : "SW", telemetry.decodedFormat]
             .filter { !$0.isEmpty }.joined(separator: " ")
+        let linkSource = telemetry.transportLabel.contains("Wired NIC") ? (isChinese ? "Windows 本机网卡报告" : "Windows NIC report") : (isChinese ? "Windows USB 端口报告" : "Windows USB port report")
+        let linkRate: String
+        if telemetry.negotiatedRateState == 2 {
+            linkRate = isChinese ? "\(linkSource) ≥\(telemetry.negotiatedRateMbps) Mb/s 级 (准确值未公开)" : "\(linkSource) ≥\(telemetry.negotiatedRateMbps) Mb/s class (exact rate unavailable)"
+        } else if telemetry.negotiatedRateState == 1 {
+            linkRate = isChinese ? "\(linkSource) \(telemetry.negotiatedRateMbps) Mb/s" : "\(linkSource) \(telemetry.negotiatedRateMbps) Mb/s"
+        } else {
+            linkRate = isChinese ? "协商速率未提供" : "PHY rate unavailable"
+        }
+        let cableRate = telemetry.physicalCapabilityKnown ? "\(telemetry.physicalRateMbps) Mbps cable" : (isChinese ? "线材能力未知" : "Cable capability unknown")
+        let tenBitDecoded = telemetry.decodedFormat == "x420" || telemetry.decodedFormat == "xf20"
+        var outputLimits: [String] = []
+        let hasOutputEvidence = telemetry.hasLinkDiagnostics && telemetry.hostOutputFps > 0 && telemetry.decodedWidth > 0 && !telemetry.decodedFormat.isEmpty
+        if hasOutputEvidence {
+            let native = UIScreen.main.nativeBounds
+            let nativeW = Int(max(native.width, native.height))
+            let nativeH = Int(min(native.width, native.height))
+            let streamW = Int(max(telemetry.width, telemetry.height))
+            let streamH = Int(min(telemetry.width, telemetry.height))
+            let decodedW = Int(max(telemetry.decodedWidth, telemetry.decodedHeight))
+            let decodedH = Int(min(telemetry.decodedWidth, telemetry.decodedHeight))
+            if streamW != nativeW || streamH != nativeH || decodedW != nativeW || decodedH != nativeH { outputLimits.append(isChinese ? "分辨率降档：需 iPad 原生 \(nativeW)×\(nativeH)" : "Resolution limited: native \(nativeW)×\(nativeH) required") }
+            if telemetry.refreshHz != 120 { outputLimits.append(isChinese ? "刷新降档：当前 \(telemetry.refreshHz)Hz，需 120Hz" : "Refresh limited: \(telemetry.refreshHz)Hz selected, 120Hz required") }
+            if telemetry.hostOutputFps < 114 { outputLimits.append(isChinese ? "主机实测 \(telemetry.hostOutputFps.formatted(.number.precision(.fractionLength(0)))) FPS（需 ≥114）" : "Host measured below 114 FPS") }
+            if telemetry.fps < 114 { outputLimits.append(isChinese ? "iPad 已呈现 \(telemetry.fps.formatted(.number.precision(.fractionLength(0)))) FPS（需 ≥114）" : "iPad presented below 114 FPS") }
+            if (telemetry.codec != .hevc10Bit && telemetry.codec != .av110Bit) || !tenBitDecoded { outputLimits.append(isChinese ? "色深降档：需 10-bit 解码" : "Bit depth limited: 10-bit decode required") }
+            if (telemetry.colorSpace != .displayP3Sdr && telemetry.colorSpace != .bt2020PqHdr10) { outputLimits.append(isChinese ? "色域降档：需 P3/宽色域" : "Gamut limited: P3/wide gamut required") }
+            if telemetry.chromaMode != .dualHw444BaseY || !telemetry.renderedChroma444 { outputLimits.append(isChinese ? "色度降档：需完整双流 4:4:4" : "Chroma limited: complete dual-stream 4:4:4 required") }
+        }
+        let outputStatus = !hasOutputEvidence
+            ? (isChinese ? "输出状态：证据不足" : "Output status: insufficient evidence")
+            : outputLimits.isEmpty
+                ? (isChinese ? "完全输出：原生分辨率 · 120Hz · 10-bit P3/宽色域 · 双流 4:4:4 已呈现；面板电气输出未测" : "Full output: native resolution · 120Hz · 10-bit P3/wide gamut · dual-stream 4:4:4 presented; panel signaling not measured")
+                : "\(isChinese ? "限制输出" : "Limited output"): \(outputLimits.joined(separator: " / "))"
 
         if isChinese {
             hudLabel.text = String(
-                format: "同步 %.0f Hz · 内容 %.0f FPS | %dx%d %@ %@ | %@ %.0f Mbps [%@]\n采集 %.1f | 转换 %.1f | 编码 %.1f | 传输 %.1f | 解码 %.1f | 渲染 %.1f | 总 %.1f ms",
-                telemetry.vsyncHz, telemetry.fps, telemetry.width, telemetry.height, colorStr, chromaStr,
-                telemetry.transportLabel, telemetry.bitrateMbps, decTag,
+                format: "TXDR v1 · 同步 %.0f Hz · 实测内容 %.0f FPS (主机 %.0f)\n输出 %dx%d %@ %@ | %@ 实测 %.1f Mbps (目标 %.0f)\n%@ · %@ | 解码 %@\n%@\n采集 %.1f | 转换 %.1f | 编码 %.1f | 传输 %.1f | 解码 %.1f | 渲染 %.1f | 总 %.1f ms",
+                telemetry.vsyncHz, telemetry.fps, telemetry.hostOutputFps, telemetry.width, telemetry.height, colorStr, chromaStr,
+                telemetry.transportLabel, telemetry.hasLinkDiagnostics ? telemetry.measuredPayloadMbps : telemetry.bitrateMbps, telemetry.targetBitrateMbps,
+                linkRate, cableRate, decTag, outputStatus,
                 telemetry.captureMs, telemetry.convertMs, telemetry.encodeMs,
                 telemetry.transferMs, telemetry.decodeMs, telemetry.renderMs, telemetry.totalMs
             )
         } else {
             hudLabel.text = String(
-                format: "VSync %.0f Hz · Content %.0f FPS | %dx%d %@ %@ | %@ %.0f Mbps [%@]\nCap %.1f | Conv %.1f | Enc %.1f | Net %.1f | Dec %.1f | Ren %.1f | Tot %.1f ms",
-                telemetry.vsyncHz, telemetry.fps, telemetry.width, telemetry.height, colorStr, chromaStr,
-                telemetry.transportLabel, telemetry.bitrateMbps, decTag,
+                format: "TXDR v1 · VSync %.0f Hz · Measured content %.0f FPS (host %.0f)\nOutput %dx%d %@ %@ | %@ measured %.1f Mbps (target %.0f)\n%@ · %@ | Decoder %@\n%@\nCap %.1f | Conv %.1f | Enc %.1f | Net %.1f | Dec %.1f | Ren %.1f | Tot %.1f ms",
+                telemetry.vsyncHz, telemetry.fps, telemetry.hostOutputFps, telemetry.width, telemetry.height, colorStr, chromaStr,
+                telemetry.transportLabel, telemetry.hasLinkDiagnostics ? telemetry.measuredPayloadMbps : telemetry.bitrateMbps, telemetry.targetBitrateMbps,
+                linkRate, cableRate, decTag, outputStatus,
                 telemetry.captureMs, telemetry.convertMs, telemetry.encodeMs,
                 telemetry.transferMs, telemetry.decodeMs, telemetry.renderMs, telemetry.totalMs
             )

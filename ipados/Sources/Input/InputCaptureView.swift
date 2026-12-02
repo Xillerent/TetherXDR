@@ -7,6 +7,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
 
     var palmRejectionEnabled: Bool = true
+    var inputCaptureEnabled: Bool = true
     var squeezeAction: UInt32 = 2     // 2=RightClick (customizable)
     var doubleTapAction: UInt32 = 1   // 1=ToggleEraser (customizable)
     var onPenEvent: ((TxdrPenEvent) -> Void)?
@@ -14,10 +15,13 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     var onToggleHudGesture: (() -> Void)?
 
     private var activeFingerMap: [ObjectIdentifier: UInt32] = [:]
+    private var activeFingerPoints: [UInt32: TxdrTouchPoint] = [:]
     private var nextFingerId: UInt32 = 1
     private var isPencilActiveOrHovering: Bool = false
     private var lastPencilTime: CFTimeInterval = 0
     private var isEraserToggled: Bool = false
+    private var lastPenEvent: TxdrPenEvent?
+    private var penInContact: Bool = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -52,12 +56,43 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         addGestureRecognizer(hudTap)
     }
 
+    func setInputCaptureEnabled(_ enabled: Bool) {
+        guard inputCaptureEnabled != enabled else { return }
+        if !enabled {
+            if penInContact, let lastPenEvent {
+                var cancel = lastPenEvent
+                cancel.state = 4 // Cancel
+                cancel.pressure = 0
+                onPenEvent?(cancel)
+            } else if let lastPenEvent, lastPenEvent.state == 0 || lastPenEvent.state == 3 {
+                var leave = lastPenEvent
+                leave.state = 5 // Leave
+                leave.pressure = 0
+                onPenEvent?(leave)
+            }
+            let cancelledPoints = activeFingerPoints.values.map { point -> TxdrTouchPoint in
+                var cancelled = point
+                cancelled.state = 4
+                return cancelled
+            }
+            if !cancelledPoints.isEmpty {
+                onTouchBatch?(cancelledPoints, false)
+            }
+            activeFingerMap.removeAll(keepingCapacity: true)
+            activeFingerPoints.removeAll(keepingCapacity: true)
+            isPencilActiveOrHovering = false
+            penInContact = false
+        }
+        inputCaptureEnabled = enabled
+    }
+
     @objc private func handleHudToggleTap() {
         onToggleHudGesture?()
     }
 
     // MARK: - Apple Pencil Pro Hover
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
+        guard inputCaptureEnabled else { return }
         let loc = recognizer.location(in: self)
         let norm = normalize(point: loc)
         let alt = Float(recognizer.altitudeAngle)
@@ -89,11 +124,14 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             buttons: isEraserToggled ? (1 << 1) : 0,
             actionCode: 0
         )
+        lastPenEvent = ev
+        penInContact = false
         onPenEvent?(ev)
     }
 
     // MARK: - Apple Pencil Pro Squeeze & Double-Tap
     func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
+        guard inputCaptureEnabled else { return }
         if doubleTapAction == 1 {
             isEraserToggled.toggle()
         }
@@ -108,6 +146,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     }
 
     func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
+        guard inputCaptureEnabled else { return }
         guard squeeze.phase == .ended else { return }
         if squeezeAction == 1 {
             isEraserToggled.toggle()
@@ -140,6 +179,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     }
 
     private func processTouches(_ touches: Set<UITouch>, phaseState: UInt16, event: UIEvent?) {
+        guard inputCaptureEnabled else { return }
         var fingerPoints: [TxdrTouchPoint] = []
         let now = CACurrentMediaTime()
 
@@ -180,6 +220,8 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                         buttons: isEraserToggled ? (1 << 1) : 0,
                         actionCode: 0
                     )
+                    lastPenEvent = ev
+                    penInContact = (sampleState == 1 || sampleState == 2)
                     onPenEvent?(ev)
                 }
             } else if touch.type == .direct {
@@ -194,26 +236,40 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                     nextFingerId = (nextFingerId % 64) + 1
                     activeFingerMap[key] = pid
                 }
-                if phaseState == 3 || phaseState == 4 {
-                    activeFingerMap.removeValue(forKey: key)
-                }
-
+                let wasForwarded = activeFingerPoints[pid] != nil
                 if palmActive && phaseState != 3 && phaseState != 4 {
+                    if let previous = activeFingerPoints.removeValue(forKey: pid) {
+                        var cancel = previous
+                        cancel.state = 4
+                        fingerPoints.append(cancel)
+                    }
+                    continue
+                }
+                if (phaseState == 3 || phaseState == 4) && !wasForwarded {
+                    activeFingerMap.removeValue(forKey: key)
                     continue
                 }
 
                 let pt = touch.preciseLocation(in: self)
                 let norm = normalize(point: pt)
-                let rad = Float(touch.majorRadius)
-                fingerPoints.append(TxdrTouchPoint(
+                let rad = Float(touch.majorRadius * contentScaleFactor)
+                let forwardedState: UInt16 = phaseState == 2 && !wasForwarded ? 1 : phaseState
+                let point = TxdrTouchPoint(
                     pointerId: pid,
-                    state: phaseState,
+                    state: forwardedState,
                     normX: norm.x,
                     normY: norm.y,
                     radiusX: rad,
                     radiusY: rad,
                     pressure: 0.5
-                ))
+                )
+                fingerPoints.append(point)
+                if phaseState == 3 || phaseState == 4 {
+                    activeFingerMap.removeValue(forKey: key)
+                    activeFingerPoints.removeValue(forKey: pid)
+                } else {
+                    activeFingerPoints[pid] = point
+                }
             }
         }
 

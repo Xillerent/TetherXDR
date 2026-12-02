@@ -5,6 +5,8 @@ import UIKit
 final class WiredStreamServer {
     private let queue = DispatchQueue(label: "com.tetherxdr.network", qos: .userInteractive)
     private var listener: NWListener?
+    private var listenPort: UInt16?
+    private var retryListen: DispatchWorkItem?
     private var activeConnection: NWConnection?
     private let videoReceiveBudget = VideoReceiveBudget(capacity: 4)
     private var activeGeneration: UInt64 = 0
@@ -16,14 +18,34 @@ final class WiredStreamServer {
     private var hasClockSync: Bool = false
 
     var onConnectionStateChanged: ((Bool, String) -> Void)?
+    var onSetupFailure: ((UInt32, UInt32) -> Void)?
     var onHelloAck: ((TxdrHelloAck) -> Void)?
+    var onLinkDiagnostics: ((TxdrLinkDiagnostics) -> Void)?
     var onVideoPacket: ((TxdrVideoFrameMeta, Data, UInt32, @escaping () -> Void) -> Void)?
     var onAudioPacket: ((TxdrAudioMeta, Data) -> Void)?
     var onDisplayState: ((TxdrDisplayPowerState) -> Void)?
 
     func startListening(port: UInt16 = TxdrProtocol.defaultTcpPort) {
-        stop()
+        let serviceName = UIDevice.current.name
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.listenPort = port
+            guard self.listener == nil else { return }
+            self.createListener(port: port, serviceName: serviceName)
+        }
+    }
 
+    private func retryListener(port: UInt16, serviceName: String) {
+        retryListen?.cancel()
+        let retry = DispatchWorkItem { [weak self] in
+            guard let self, self.listenPort == port, self.listener == nil else { return }
+            self.createListener(port: port, serviceName: serviceName)
+        }
+        retryListen = retry
+        queue.asyncAfter(deadline: .now() + 1, execute: retry)
+    }
+
+    private func createListener(port: UInt16, serviceName: String) {
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
         tcpOptions.enableFastOpen = true
@@ -35,26 +57,36 @@ final class WiredStreamServer {
 
         guard let nwPort = NWEndpoint.Port(rawValue: port),
               let newListener = try? NWListener(using: params, on: nwPort) else {
-            onConnectionStateChanged?(false, "Listener init failed")
+            onConnectionStateChanged?(false, "Listener init failed · retrying")
+            retryListener(port: port, serviceName: serviceName)
             return
         }
 
         // Advertise Bonjour so direct wired NIC auto-mode can discover iPad automatically too
-        newListener.service = NWListener.Service(name: UIDevice.current.name, type: "_tetherxdr._tcp")
+        newListener.service = NWListener.Service(name: serviceName, type: "_tetherxdr._tcp")
 
-        newListener.stateUpdateHandler = { [weak self] state in
+        newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+            guard let self, let newListener, self.listener === newListener else { return }
             switch state {
             case .ready:
-                self?.onConnectionStateChanged?(false, "Listening :\(port)")
+                if self.activeConnection == nil {
+                    self.onConnectionStateChanged?(false, "Listening :\(port)")
+                }
             case .failed(let err):
-                self?.onConnectionStateChanged?(false, "Listener failed: \(err.localizedDescription)")
+                newListener.cancel()
+                self.listener = nil
+                if self.activeConnection == nil {
+                    self.onConnectionStateChanged?(false, "Listener failed · \(err.localizedDescription) · retrying")
+                }
+                self.retryListener(port: port, serviceName: serviceName)
             default:
                 break
             }
         }
 
-        newListener.newConnectionHandler = { [weak self] conn in
-            self?.acceptConnection(conn)
+        newListener.newConnectionHandler = { [weak self, weak newListener] conn in
+            guard let self, let newListener, self.listener === newListener else { conn.cancel(); return }
+            self.acceptConnection(conn)
         }
 
         listener = newListener
@@ -63,6 +95,9 @@ final class WiredStreamServer {
 
     func stop() {
         queue.sync {
+            listenPort = nil
+            retryListen?.cancel()
+            retryListen = nil
             videoReceiveBudget.endConnection(activeGeneration)
             activeConnection?.cancel()
             activeConnection = nil
@@ -84,7 +119,7 @@ final class WiredStreamServer {
             guard let self, self.activeConnection === conn, self.activeGeneration == generation else { return }
             switch state {
             case .ready:
-                self.onConnectionStateChanged?(true, "Connected")
+                self.onConnectionStateChanged?(false, "Windows · preparing display")
                 self.sendHelloReq()
                 self.receiveHeader(on: conn, generation: generation)
             case .failed(let err):
@@ -221,10 +256,21 @@ final class WiredStreamServer {
         let recvUs = MonotonicClock.nowMicros()
 
         switch type {
+        case .linkDiagnostics:
+            if let diagnostics = TxdrLinkDiagnostics(data: payload) {
+                onLinkDiagnostics?(diagnostics)
+            }
+
+        case .setupStatus:
+            if payload.count == 8 {
+                onSetupFailure?(payload.readLE(UInt32.self, at: 0), payload.readLE(UInt32.self, at: 4))
+            }
+
         case .helloAck:
             if let ack = TxdrHelloAck(data: payload) {
                 clockOffsetUs = Int64(recvUs) - Int64(ack.hostTimeUs)
                 hasClockSync = true
+                onConnectionStateChanged?(true, "Connected")
                 onHelloAck?(ack)
             }
 

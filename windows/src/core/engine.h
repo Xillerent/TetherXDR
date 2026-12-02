@@ -34,7 +34,8 @@ private:
     void MainLoop();
     void HandleIncomingPacket(const PacketHeader& hdr, const std::vector<uint8_t>& payload);
     void HandleClientDisconnected();
-    bool StartStreamingPipeline(const AppConfig& cfg);
+    enum class SetupResult : uint32_t { Ready, Display, Capture, Encoder };
+    SetupResult StartStreamingPipeline(const AppConfig& cfg);
     void StopStreamingPipeline();
 
     std::mutex cfg_mu_;

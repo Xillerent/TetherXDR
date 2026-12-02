@@ -217,8 +217,12 @@ final class MetalVideoRenderer {
                         presentedOutputFlags |= 1 << 0
                     }
                     if let primaries = CVBufferGetAttachment(base, kCVImageBufferColorPrimariesKey, nil)?.takeUnretainedValue() {
-                        if CFEqual(primaries, kCVImageBufferColorPrimaries_P3_D65) ||
-                           CFEqual(primaries, kCVImageBufferColorPrimaries_ITU_R_2020) {
+                        let p3 = cs == .displayP3Sdr && CFEqual(primaries, kCVImageBufferColorPrimaries_P3_D65)
+                        let transfer = CVBufferGetAttachment(base, kCVImageBufferTransferFunctionKey, nil)?.takeUnretainedValue()
+                        let bt2020Pq = cs == .bt2020PqHdr10 &&
+                            CFEqual(primaries, kCVImageBufferColorPrimaries_ITU_R_2020) &&
+                            transfer.map { CFEqual($0, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) } == true
+                        if p3 || bt2020Pq {
                             presentedOutputFlags |= 1 << 1
                         }
                     }

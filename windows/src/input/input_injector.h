@@ -2,6 +2,8 @@
 
 #include <windows.h>
 #include <cstdint>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 #include "tetherxdr_protocol.h"
 
@@ -19,7 +21,9 @@ public:
     void InjectPenEvent(const PenEventPayload& ev);
     void InjectTouchBatch(const std::vector<TouchPoint>& points);
 
-    bool IsSyntheticPointerReady() const { return pen_device_ != nullptr; }
+    bool IsPenDeviceReady() const { return pen_device_ != nullptr; }
+    bool IsTouchDeviceReady() const { return touch_device_ != nullptr; }
+    void ResetActivePointers();
 
 private:
     void ExecuteCustomPenAction(PenActionCode action, LONG screenX, LONG screenY);
@@ -30,6 +34,11 @@ private:
     RECT target_rect_{0, 0, 2420, 1668};
     bool pen_in_contact_ = false;
     bool pen_in_range_ = false;
+    std::mutex state_mu_;
+    POINTER_TYPE_INFO last_pen_info_{};
+    std::unordered_map<uint32_t, POINTER_TYPE_INFO> active_touch_pointers_;
+    ULONGLONG last_pen_error_log_ms_ = 0;
+    ULONGLONG last_touch_error_log_ms_ = 0;
 };
 
 } // namespace tetherxdr

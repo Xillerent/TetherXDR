@@ -15,7 +15,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     GetModuleFileNameW(nullptr, exeDir, MAX_PATH);
     PathRemoveFileSpecW(exeDir);
     tetherxdr::Logger::Instance().Init(std::wstring(exeDir) + L"\\tetherxdr.log");
-    TXDR_LOG_INFO("=== TetherXDR v0.1.0-alpha Starting ===");
+    TXDR_LOG_INFO("=== TetherXDR v0.1.0-alpha.6 Starting ===");
 
     tetherxdr::TetherEngine engine;
     engine.Start();

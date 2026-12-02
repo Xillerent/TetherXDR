@@ -32,6 +32,7 @@ struct LiveTelemetry {
     bool connected = false;
     bool vdd_installed = false;
     bool vdd_active = false;
+    uint32_t vdd_problem = 0;
     bool usbmux_available = false;
     std::string status_text = "Waiting for iPad";
     std::string device_name = "";
@@ -39,8 +40,18 @@ struct LiveTelemetry {
     uint16_t active_width = 2420;
     uint16_t active_height = 1668;
     uint16_t active_hz = 120;
+    uint16_t native_width = 2420;
+    uint16_t native_height = 1668;
+    uint8_t active_codec = static_cast<uint8_t>(VideoCodec::Hevc10Bit);
+    uint8_t active_color_space = static_cast<uint8_t>(ColorSpace::DisplayP3Sdr);
+    uint8_t active_chroma_mode = static_cast<uint8_t>(ChromaMode::DualHw444BaseY);
     float fps = 0.0f;
+    float host_fps = 0.0f;
     float bitrate_mbps = 0.0f;
+    uint8_t negotiated_rate_state = 0;
+    uint32_t negotiated_rate_mbps = 0;
+    bool physical_capability_known = false;
+    uint32_t physical_rate_mbps = 0;
     float capture_ms = 0.0f;
     float convert_ms = 0.0f;
     float encode_ms = 0.0f;
@@ -49,6 +60,12 @@ struct LiveTelemetry {
     float render_ms = 0.0f;
     bool has_client_stats = false;
     bool client_hw_decode = false;
+    uint16_t client_output_flags = 0;
+    uint16_t client_output_width = 0;
+    uint16_t client_output_height = 0;
+    bool has_client_output_metadata = false;
+    uint8_t output_verdict_state = static_cast<uint8_t>(OutputVerdictState::Insufficient);
+    uint16_t output_verdict_reasons = 0;
     uint32_t dropped_frames = 0;
 };
 

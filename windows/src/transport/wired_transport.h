@@ -19,6 +19,7 @@ public:
 
     bool Connect(const AppConfig& cfg, std::string& outActiveTransport, bool* usbDevicePresent = nullptr);
     void Disconnect();
+    uint32_t ActiveNicIndex() const { return active_nic_index_.load(); }
     bool IsConnected() const { return connected_.load(); }
 
     bool SendPacket(PacketType type, const void* payload, uint32_t payloadSize, uint32_t flags = 0);
@@ -41,6 +42,7 @@ private:
 
     SOCKET sock_ = INVALID_SOCKET;
     std::atomic<bool> connected_{false};
+    std::atomic<uint32_t> active_nic_index_{0};
     bool winsock_ok_ = false;
     std::atomic<uint64_t> send_seq_{1};
     // lifecycle_mu_ owns recv_thread_; send_mu_ protects sock_ and serializes whole frames.

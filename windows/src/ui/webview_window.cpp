@@ -245,12 +245,26 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
         cfg.wired_nic_ip = getStr("wired_nic_ip");
         cfg.audio_enabled = getBool("audio_enabled", cfg.audio_enabled);
         cfg.pen_input_enabled = getBool("pen_input_enabled", cfg.pen_input_enabled);
+        cfg.touch_input_enabled = cfg.pen_input_enabled;
         cfg.oled_protect = getBool("oled_protect", cfg.oled_protect);
         std::string lang = getStr("language");
         if (!lang.empty()) cfg.language = lang;
         engine_.UpdateConfig(cfg);
     } else if (cmd == "reconnect") {
         engine_.ForceReconnect();
+    } else if (cmd == "repair_vdd") {
+        std::wstring instance;
+        DWORD problem = 0;
+        VddManager monitor;
+        if (monitor.GetDriverDeviceInfo(instance, problem) && problem != 0 && problem != MAXDWORD) {
+            wchar_t system[MAX_PATH]{};
+            if (GetSystemDirectoryW(system, MAX_PATH)) {
+                const std::wstring utility = std::wstring(system) + L"\\pnputil.exe";
+                const std::wstring args = L"/restart-device \"" + instance + L"\"";
+                const auto rc = reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"runas", utility.c_str(), args.c_str(), nullptr, SW_HIDE));
+                if (rc <= 32) TXDR_LOG_WARN("Windows did not start the MttVDD repair.");
+            }
+        }
     } else if (cmd == "install_vdd") {
         wchar_t directory[MAX_PATH]{};
         GetModuleFileNameW(nullptr, directory, MAX_PATH);
@@ -277,6 +291,7 @@ void WebViewWindow::PushTelemetryToUi() {
     oss << "window.updateTelemetry({"
         << "\"connected\":" << (t.connected ? "true" : "false") << ","
         << "\"vdd_installed\":" << (t.vdd_installed ? "true" : "false") << ","
+        << "\"vdd_problem\":" << t.vdd_problem << ","
         << "\"vdd_active\":" << (t.vdd_active ? "true" : "false") << ","
         << "\"usbmux_available\":" << (t.usbmux_available ? "true" : "false") << ","
         << "\"status_text\":\"" << EscapeJson(t.status_text) << "\","
@@ -285,6 +300,17 @@ void WebViewWindow::PushTelemetryToUi() {
         << "\"active_width\":" << t.active_width << ","
         << "\"active_height\":" << t.active_height << ","
         << "\"active_hz\":" << t.active_hz << ","
+        << "\"native_width\":" << t.native_width << ","
+        << "\"native_height\":" << t.native_height << ","
+        << "\"active_codec\":" << static_cast<unsigned>(t.active_codec) << ","
+        << "\"active_color_space\":" << static_cast<unsigned>(t.active_color_space) << ","
+        << "\"active_chroma_mode\":" << static_cast<unsigned>(t.active_chroma_mode) << ","
+        << "\"host_fps\":" << t.host_fps << ","
+        << "\"negotiated_rate_known\":" << (t.negotiated_rate_state != 0 ? "true" : "false") << ","
+        << "\"negotiated_rate_state\":" << static_cast<unsigned>(t.negotiated_rate_state) << ","
+        << "\"link_rate_mbps\":" << t.negotiated_rate_mbps << ","
+        << "\"physical_capability_known\":" << (t.physical_capability_known ? "true" : "false") << ","
+        << "\"physical_rate_mbps\":" << t.physical_rate_mbps << ","
         << "\"fps\":" << t.fps << ","
         << "\"bitrate_mbps\":" << t.bitrate_mbps << ","
         << "\"capture_ms\":" << t.capture_ms << ","
@@ -295,6 +321,12 @@ void WebViewWindow::PushTelemetryToUi() {
         << "\"render_ms\":" << t.render_ms << ","
         << "\"has_client_stats\":" << (t.has_client_stats ? "true" : "false") << ","
         << "\"client_hw_decode\":" << (t.client_hw_decode ? "true" : "false") << ","
+        << "\"has_client_output_metadata\":" << (t.has_client_output_metadata ? "true" : "false") << ","
+        << "\"client_output_flags\":" << t.client_output_flags << ","
+        << "\"client_output_width\":" << t.client_output_width << ","
+        << "\"client_output_height\":" << t.client_output_height << ","
+        << "\"output_verdict_state\":" << static_cast<unsigned>(t.output_verdict_state) << ","
+        << "\"output_verdict_reasons\":" << t.output_verdict_reasons << ","
         << "\"logs\":[";
     for (size_t i = 0; i < logs.size(); ++i) {
         if (i > 0) oss << ",";

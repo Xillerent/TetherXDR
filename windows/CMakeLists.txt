@@ -17,6 +17,7 @@ set(WV2_LIB_FILE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/build/native/
 set(TETHERXDR_SOURCES
     src/main.cpp
     src/core/engine.cpp
+    src/core/usb_link_diagnostic.cpp
     src/vdd/vdd_manager.cpp
     src/capture/dxgi_capture.cpp
     src/capture/cursor_compositor.cpp
@@ -55,6 +56,7 @@ target_link_libraries(TetherXDR PRIVATE
     winmm
     dwmapi
     advapi32
+    cfgmgr32
 )
 
 option(TETHERXDR_BUILD_TESTS "Build local hardware verification tools" OFF)
@@ -65,13 +67,15 @@ if(TETHERXDR_BUILD_USB_LINK_DIAGNOSTIC)
 endif()
 
 if(TETHERXDR_BUILD_TESTS)
+    add_executable(tetherxdr_output_verdict_smoke tests/output_verdict_smoke.cpp)
+    target_include_directories(tetherxdr_output_verdict_smoke PRIVATE ../protocol)
     add_executable(tetherxdr_vdd_smoke tests/vdd_smoke.cpp src/vdd/vdd_manager.cpp)
     target_include_directories(tetherxdr_vdd_smoke PRIVATE src ../protocol)
-    target_link_libraries(tetherxdr_vdd_smoke PRIVATE setupapi user32 advapi32)
+    target_link_libraries(tetherxdr_vdd_smoke PRIVATE setupapi user32 advapi32 cfgmgr32)
     add_executable(tetherxdr_vdd_capture_smoke tests/vdd_capture_smoke.cpp src/vdd/vdd_manager.cpp
         src/capture/dxgi_capture.cpp src/capture/cursor_compositor.cpp src/encode/nvenc_encoder.cpp)
     target_include_directories(tetherxdr_vdd_capture_smoke PRIVATE src ../protocol ${NV_HEADER_DIRS})
-    target_link_libraries(tetherxdr_vdd_capture_smoke PRIVATE d3d11 dxgi d3dcompiler setupapi user32 gdi32 advapi32 dwmapi)
+    target_link_libraries(tetherxdr_vdd_capture_smoke PRIVATE d3d11 dxgi d3dcompiler setupapi user32 gdi32 advapi32 dwmapi cfgmgr32)
     add_executable(tetherxdr_gpu_smoke tests/gpu_smoke.cpp src/encode/nvenc_encoder.cpp)
     target_include_directories(tetherxdr_gpu_smoke PRIVATE src ../protocol ${NV_HEADER_DIRS})
     target_link_libraries(tetherxdr_gpu_smoke PRIVATE d3d11 dxgi)
@@ -83,18 +87,19 @@ if(TETHERXDR_BUILD_TESTS)
     target_include_directories(tetherxdr_usb_device_smoke PRIVATE src)
     target_link_libraries(tetherxdr_usb_device_smoke PRIVATE ws2_32)
     add_executable(tetherxdr_host_stream_smoke tests/host_stream_smoke.cpp
-        src/core/engine.cpp src/vdd/vdd_manager.cpp src/capture/dxgi_capture.cpp src/capture/cursor_compositor.cpp
+        src/core/engine.cpp src/core/usb_link_diagnostic.cpp src/vdd/vdd_manager.cpp src/capture/dxgi_capture.cpp src/capture/cursor_compositor.cpp
         src/encode/nvenc_encoder.cpp src/transport/usbmux_client.cpp
         src/transport/wired_transport.cpp src/input/input_injector.cpp
         src/audio/wasapi_capture.cpp)
     target_include_directories(tetherxdr_host_stream_smoke PRIVATE src ../protocol ${NV_HEADER_DIRS})
     target_link_libraries(tetherxdr_host_stream_smoke PRIVATE
-        d3d11 dxgi d3dcompiler ws2_32 iphlpapi setupapi user32 gdi32 dwmapi advapi32 avrt mmdevapi winmm ole32)
+        d3d11 dxgi d3dcompiler ws2_32 iphlpapi setupapi user32 gdi32 dwmapi advapi32 avrt mmdevapi winmm ole32 cfgmgr32)
     add_executable(tetherxdr_cursor_compositor_smoke tests/cursor_compositor_smoke.cpp src/capture/cursor_compositor.cpp)
     target_include_directories(tetherxdr_cursor_compositor_smoke PRIVATE src)
     target_link_libraries(tetherxdr_cursor_compositor_smoke PRIVATE d3d11 d3dcompiler)
     enable_testing()
     add_test(NAME transport_loopback COMMAND tetherxdr_transport_loopback)
+    add_test(NAME output_verdict_smoke COMMAND tetherxdr_output_verdict_smoke)
     set_tests_properties(transport_loopback PROPERTIES TIMEOUT 30)
     add_test(NAME usb_device_smoke_noop COMMAND tetherxdr_usb_device_smoke)
     set_tests_properties(usb_device_smoke_noop PROPERTIES TIMEOUT 5)

@@ -1,10 +1,13 @@
 #include "core/engine.h"
+#include "output_verdict.h"
+#include "core/usb_link_diagnostic.h"
 #include "core/clock.h"
 #include "core/logger.h"
 #include "transport/usbmux_client.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <thread>
 
@@ -66,7 +69,9 @@ TetherEngine::~TetherEngine() {
 
 bool TetherEngine::Start() {
     if (running_.load()) return true;
-    input_.Initialize();
+    if (!input_.Initialize()) {
+        TXDR_LOG_WARN("Synthetic pen and touch injection are unavailable; video will continue without remote input.");
+    }
 
     {
         std::lock_guard<std::mutex> lk(tel_mu_);
@@ -87,8 +92,8 @@ void TetherEngine::Stop() {
     }
     transport_.Disconnect();
     StopStreamingPipeline();
-    vdd_.DeactivateVirtualDisplay();
     input_.Shutdown();
+    vdd_.DeactivateVirtualDisplay();
 }
 
 AppConfig TetherEngine::GetConfig() {
@@ -99,9 +104,23 @@ AppConfig TetherEngine::GetConfig() {
 void TetherEngine::UpdateConfig(const AppConfig& newCfg) {
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
+        const auto& prev = config_;
+        if ((prev.pen_input_enabled && !newCfg.pen_input_enabled) ||
+            (prev.touch_input_enabled && !newCfg.touch_input_enabled)) {
+            input_.ResetActivePointers();
+        }
+        if (prev.transport_mode != newCfg.transport_mode || prev.tcp_port != newCfg.tcp_port ||
+            prev.wired_nic_ip != newCfg.wired_nic_ip) {
+            reconnect_requested_.store(true);
+        }
+        if (prev.width != newCfg.width || prev.height != newCfg.height || prev.refresh_hz != newCfg.refresh_hz ||
+            prev.codec != newCfg.codec || prev.chroma_mode != newCfg.chroma_mode || prev.color_space != newCfg.color_space ||
+            prev.bitrate_mbps != newCfg.bitrate_mbps || prev.audio_enabled != newCfg.audio_enabled ||
+            prev.mirror_mode != newCfg.mirror_mode || prev.auto_vdd_manage != newCfg.auto_vdd_manage) {
+            reconfig_requested_.store(true);
+        }
         config_ = newCfg;
     }
-    reconfig_requested_.store(true);
     TXDR_LOG_INFO("Configuration updated: " + std::to_string(newCfg.width) + "x" +
                   std::to_string(newCfg.height) + "@" + std::to_string(newCfg.refresh_hz) +
                   "Hz bitrate=" + std::to_string(newCfg.bitrate_mbps) + "Mbps");
@@ -113,6 +132,7 @@ void TetherEngine::ForceReconnect() {
 
 void TetherEngine::NotifyPowerEvent(bool isSuspendingOrLocked) {
     suspended_or_locked_.store(isSuspendingOrLocked);
+    if (isSuspendingOrLocked) input_.ResetActivePointers();
     if (transport_.IsConnected()) {
         DisplayStatePayload st{};
         st.state = static_cast<uint8_t>(isSuspendingOrLocked ? DisplayPowerState::PcLockedOrSleep : DisplayPowerState::Active);
@@ -149,6 +169,8 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             {
                 std::lock_guard<std::mutex> lk(tel_mu_);
                 telemetry_.device_name = req.device_name;
+                telemetry_.native_width = req.native_width;
+                telemetry_.native_height = req.native_height;
             }
             hello_received_.store(true);
         }
@@ -160,8 +182,8 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         break;
 
     case PacketType::InputPen: {
-        AppConfig cfg = GetConfig();
-        if (cfg.pen_input_enabled && payload.size() >= sizeof(PenEventPayload)) {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        if (config_.pen_input_enabled && payload.size() >= sizeof(PenEventPayload)) {
             PenEventPayload ev{};
             std::memcpy(&ev, payload.data(), sizeof(ev));
             input_.InjectPenEvent(ev);
@@ -170,8 +192,8 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     }
 
     case PacketType::InputTouch: {
-        AppConfig cfg = GetConfig();
-        if (cfg.touch_input_enabled && payload.size() >= sizeof(TouchBatchHeader)) {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        if (config_.touch_input_enabled && payload.size() >= sizeof(TouchBatchHeader)) {
             TouchBatchHeader th{};
             std::memcpy(&th, payload.data(), sizeof(th));
             size_t count = th.count;
@@ -187,9 +209,9 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     }
 
     case PacketType::ClientStats: {
-        if (payload.size() >= sizeof(ClientStatsPayload)) {
+        if (payload.size() >= offsetof(ClientStatsPayload, output_flags)) {
             ClientStatsPayload st{};
-            std::memcpy(&st, payload.data(), sizeof(st));
+            std::memcpy(&st, payload.data(), std::min(payload.size(), sizeof(st)));
             std::lock_guard<std::mutex> lk(tel_mu_);
             telemetry_.has_client_stats = true;
             telemetry_.fps = st.fps;
@@ -198,6 +220,12 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             telemetry_.transfer_ms = static_cast<float>(st.transfer_us) / 1000.0f;
             telemetry_.client_hw_decode = (st.decoder_is_hw != 0);
             telemetry_.dropped_frames = st.dropped_frames;
+            telemetry_.client_output_flags = st.output_flags;
+            if (payload.size() >= sizeof(ClientStatsPayload)) {
+                telemetry_.client_output_width = st.output_width;
+                telemetry_.client_output_height = st.output_height;
+                telemetry_.has_client_output_metadata = st.output_width != 0 && st.output_height != 0;
+            }
         }
         break;
     }
@@ -212,29 +240,36 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
 
 void TetherEngine::HandleClientDisconnected() {
     TXDR_LOG_WARN("iPad disconnected -> tearing down stream and restoring display topology.");
+    input_.ResetActivePointers();
     std::lock_guard<std::mutex> lk(tel_mu_);
     telemetry_.connected = false;
     telemetry_.status_text = "Waiting for iPad";
     telemetry_.active_transport = "None";
     telemetry_.has_client_stats = false;
+    telemetry_.has_client_output_metadata = false;
+    telemetry_.client_output_flags = 0;
+    telemetry_.client_output_width = telemetry_.client_output_height = 0;
+    telemetry_.negotiated_rate_state = 0;
+    telemetry_.negotiated_rate_mbps = 0;
+    telemetry_.vdd_problem = 0;
     telemetry_.device_name.clear();
     telemetry_.fps = 0.0f;
     telemetry_.bitrate_mbps = 0.0f;
 }
 
-bool TetherEngine::StartStreamingPipeline(const AppConfig& cfg) {
+TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& cfg) {
     StopStreamingPipeline();
 
     if (cfg.auto_vdd_manage) {
         if (!vdd_.ActivateVirtualDisplay(cfg, active_monitor_)) {
             TXDR_LOG_ERR("Failed to locate/activate display target.");
-            return false;
+            return SetupResult::Display;
         }
     } else {
         active_monitor_ = vdd_.FindVirtualMonitor();
         if (!active_monitor_.found) {
             TXDR_LOG_ERR("No active TetherXDR virtual monitor.");
-            return false;
+            return SetupResult::Display;
         }
     }
 
@@ -243,13 +278,13 @@ bool TetherEngine::StartStreamingPipeline(const AppConfig& cfg) {
     bool dual444 = (cfg.chroma_mode == ChromaMode::DualHw444BaseY);
     if (!capture_.Initialize(active_monitor_.device_name, cfg.width, cfg.height, dual444, cfg.color_space)) {
         TXDR_LOG_ERR("DxgiCapture::Initialize failed.");
-        return false;
+        return SetupResult::Capture;
     }
 
     if (!encoder_.Initialize(capture_.GetDevice(), cfg.width, cfg.height, cfg.refresh_hz, cfg.bitrate_mbps, dual444)) {
         TXDR_LOG_ERR("NVENC initialization failed: " + encoder_.LastError());
         capture_.Shutdown();
-        return false;
+        return SetupResult::Encoder;
     }
 
     if (cfg.audio_enabled) {
@@ -267,6 +302,9 @@ bool TetherEngine::StartStreamingPipeline(const AppConfig& cfg) {
         telemetry_.active_width = cfg.width;
         telemetry_.active_height = cfg.height;
         telemetry_.active_hz = cfg.refresh_hz;
+        telemetry_.active_codec = static_cast<uint8_t>(cfg.codec);
+        telemetry_.active_color_space = static_cast<uint8_t>(cfg.color_space);
+        telemetry_.active_chroma_mode = static_cast<uint8_t>(cfg.chroma_mode);
     }
 
     streaming_active_.store(true);
@@ -274,7 +312,7 @@ bool TetherEngine::StartStreamingPipeline(const AppConfig& cfg) {
     TXDR_LOG_INFO("Streaming pipeline live (" + std::to_string(cfg.width) + "x" +
                   std::to_string(cfg.height) + "@" + std::to_string(cfg.refresh_hz) +
                   "Hz, Dual444=" + (dual444 ? "ON" : "OFF") + ")");
-    return true;
+    return SetupResult::Ready;
 }
 
 void TetherEngine::StopStreamingPipeline() {
@@ -289,7 +327,11 @@ void TetherEngine::StopStreamingPipeline() {
 void TetherEngine::MainLoop() {
     uint64_t lastProbeUs = 0;
     uint64_t handshakeDeadlineUs = 0;
+    uint64_t nextSetupAttemptUs = 0;
     uint64_t lastPingUs = 0;
+    uint64_t lastUsbDiagQueryUs = 0;
+    UsbLinkEvidence usbLinkEvidence{};
+    bool usbDiagQueried = false;
     uint64_t bytesWindow = 0;
     uint64_t bwWindowStartUs = MonotonicClock::NowMicros();
     const bool tracePerformance = GetEnvironmentVariableW(L"TETHERXDR_PERF_TRACE", nullptr, 0) != 0;
@@ -303,7 +345,8 @@ void TetherEngine::MainLoop() {
 
     while (running_.load()) {
         if (reconnect_requested_.exchange(false) || !transport_.IsConnected()) {
-            if (streaming_active_.load()) {
+            if (streaming_active_.load() || nextSetupAttemptUs != 0) {
+                nextSetupAttemptUs = 0;
                 StopStreamingPipeline();
                 vdd_.DeactivateVirtualDisplay();
                 HandleClientDisconnected();
@@ -326,6 +369,7 @@ void TetherEngine::MainLoop() {
                 hello_received_.store(false);
                 bool usbDevicePresent = false;
                 if (transport_.Connect(cfg, activeTx, &usbDevicePresent)) {
+                    nextSetupAttemptUs = 0;
                     handshakeDeadlineUs = MonotonicClock::NowMicros() + 3000000ULL;
                     std::lock_guard<std::mutex> lk(tel_mu_);
                     telemetry_.active_transport = activeTx;
@@ -350,7 +394,12 @@ void TetherEngine::MainLoop() {
             continue;
         }
 
-        if (reconfig_requested_.exchange(false) || !streaming_active_.load()) {
+        const bool settingsChanged = reconfig_requested_.exchange(false);
+        if (!settingsChanged && !streaming_active_.load() && MonotonicClock::NowMicros() < nextSetupAttemptUs) {
+            Sleep(50);
+            continue;
+        }
+        if (settingsChanged || !streaming_active_.load()) {
             lastFrame = {};
             firstFrameSent = false;
             bytesWindow = framesWindow = encodeUsWindow = sendUsWindow = 0;
@@ -361,11 +410,24 @@ void TetherEngine::MainLoop() {
             framePeriod = std::chrono::ceil<SteadyClock::duration>(
                 std::chrono::duration<double>(1.0 / targetFps));
             nextCaptureDeadline = SteadyClock::now();
-            if (!StartStreamingPipeline(cfg)) {
-                transport_.Disconnect();
+            const auto setup = StartStreamingPipeline(cfg);
+            if (setup != SetupResult::Ready) {
+                // The iPad is already reachable. Keep its session while the display driver recovers.
                 StopStreamingPipeline();
-                vdd_.DeactivateVirtualDisplay();
-                HandleClientDisconnected();
+                std::wstring instance;
+                DWORD problem = 0;
+                const bool installed = vdd_.GetDriverDeviceInfo(instance, problem);
+                const SetupStatusPayload status{static_cast<uint32_t>(setup), installed ? problem : 0};
+                transport_.SendPacket(PacketType::SetupStatus, &status, sizeof(status));
+                {
+                    std::lock_guard<std::mutex> lk(tel_mu_);
+                    telemetry_.connected = false;
+                    telemetry_.vdd_installed = installed;
+                    telemetry_.vdd_problem = installed ? problem : 0;
+                    telemetry_.status_text = setup == SetupResult::Display ? "Display setup failed" :
+                                             setup == SetupResult::Capture ? "Capture setup failed" : "Encoder setup failed";
+                }
+                nextSetupAttemptUs = MonotonicClock::NowMicros() + 3000000ULL;
                 continue;
             }
             HelloAckPayload ack{};
@@ -381,6 +443,7 @@ void TetherEngine::MainLoop() {
             {
                 std::lock_guard<std::mutex> lk(tel_mu_);
                 ack.transport_active = telemetry_.active_transport == "Wired NIC" ? 2 : 1;
+                telemetry_.vdd_problem = 0;
                 telemetry_.connected = true;
                 telemetry_.status_text = "Connected (" + telemetry_.active_transport + ")";
             }
@@ -394,18 +457,71 @@ void TetherEngine::MainLoop() {
         uint64_t nowUs = MonotonicClock::NowMicros();
         if (nowUs - bwWindowStartUs >= 1000000ULL) {
             const double seconds = (nowUs - bwWindowStartUs) / 1000000.0;
-            std::lock_guard<std::mutex> lk(tel_mu_);
-            telemetry_.bitrate_mbps = static_cast<float>(bytesWindow * 8.0 / (seconds * 1000000.0));
-            if (tracePerformance) {
-                const double divisor = 1000.0 * std::max<uint64_t>(1, framesWindow);
-                TXDR_LOG_INFO("[perf] host_fps=" + std::to_string(framesWindow / seconds) +
-                    " ipad_fps=" + std::to_string(telemetry_.fps) +
-                    " encode_ms=" + std::to_string(encodeUsWindow / divisor) +
-                    " send_ms=" + std::to_string(sendUsWindow / divisor) +
-                    " decode_ms=" + std::to_string(telemetry_.decode_ms) +
-                    " render_ms=" + std::to_string(telemetry_.render_ms) +
-                    " mbps=" + std::to_string(telemetry_.bitrate_mbps));
+            std::string activeTransport;
+            {
+                std::lock_guard<std::mutex> lk(tel_mu_);
+                activeTransport = telemetry_.active_transport;
             }
+            LinkDiagnosticsPayload diagnostic{};
+            diagnostic.transport_active = activeTransport == "Wired NIC" ? 2 : 1;
+            if (diagnostic.transport_active == 1 &&
+                (!usbDiagQueried || (nowUs - lastUsbDiagQueryUs) >= 5000000ULL)) {
+                usbLinkEvidence = QuerySingleIosUsbLinkEvidence();
+                usbDiagQueried = true;
+                lastUsbDiagQueryUs = nowUs;
+            }
+            if (diagnostic.transport_active == 2) {
+                uint32_t nicRateMbps = 0;
+                if (QueryNicLinkRate(transport_.ActiveNicIndex(), nicRateMbps)) {
+                    diagnostic.negotiated_rate_state = 1;
+                    diagnostic.link_rate_mbps = nicRateMbps;
+                }
+            } else {
+                diagnostic.negotiated_rate_state = usbLinkEvidence.rateState;
+                diagnostic.link_rate_mbps = usbLinkEvidence.rateMbps;
+            }
+            diagnostic.physical_capability_known = 0; // The cable itself is not identified or tested.
+            diagnostic.codec = static_cast<uint8_t>(streamConfig.codec);
+            diagnostic.stream_width = streamConfig.width;
+            diagnostic.stream_height = streamConfig.height;
+            diagnostic.refresh_hz = streamConfig.refresh_hz;
+            diagnostic.color_space = static_cast<uint8_t>(streamConfig.color_space);
+            diagnostic.chroma_mode = static_cast<uint8_t>(streamConfig.chroma_mode);
+            diagnostic.target_bitrate_kbps = streamConfig.bitrate_mbps * 1000u;
+            diagnostic.measured_payload_kbps = static_cast<uint32_t>(bytesWindow * 8.0 / (seconds * 1000.0));
+            diagnostic.host_output_fps = static_cast<float>(framesWindow / seconds);
+            {
+                std::lock_guard<std::mutex> lk(tel_mu_);
+                telemetry_.bitrate_mbps = static_cast<float>(bytesWindow * 8.0 / (seconds * 1000000.0));
+                telemetry_.host_fps = static_cast<float>(framesWindow / seconds);
+                telemetry_.negotiated_rate_state = diagnostic.negotiated_rate_state;
+                telemetry_.negotiated_rate_mbps = diagnostic.link_rate_mbps;
+                telemetry_.physical_capability_known = false;
+                const auto verdict = ComputeOutputVerdict(
+                    diagnostic.stream_width, diagnostic.stream_height,
+                    telemetry_.native_width, telemetry_.native_height, diagnostic.refresh_hz,
+                    diagnostic.codec, diagnostic.color_space, diagnostic.chroma_mode,
+                    diagnostic.host_output_fps, telemetry_.fps, telemetry_.has_client_stats,
+                    telemetry_.client_output_width, telemetry_.client_output_height,
+                    telemetry_.client_output_flags, telemetry_.has_client_output_metadata,
+                    diagnostic.negotiated_rate_state, diagnostic.link_rate_mbps,
+                    diagnostic.target_bitrate_kbps);
+                diagnostic.verdict_state = static_cast<uint8_t>(verdict.state);
+                diagnostic.verdict_reasons = verdict.reasons;
+                telemetry_.output_verdict_state = diagnostic.verdict_state;
+                telemetry_.output_verdict_reasons = verdict.reasons;
+                if (tracePerformance) {
+                    const double divisor = 1000.0 * std::max<uint64_t>(1, framesWindow);
+                    TXDR_LOG_INFO("[perf] host_fps=" + std::to_string(framesWindow / seconds) +
+                        " ipad_fps=" + std::to_string(telemetry_.fps) +
+                        " encode_ms=" + std::to_string(encodeUsWindow / divisor) +
+                        " send_ms=" + std::to_string(sendUsWindow / divisor) +
+                        " decode_ms=" + std::to_string(telemetry_.decode_ms) +
+                        " render_ms=" + std::to_string(telemetry_.render_ms) +
+                        " mbps=" + std::to_string(telemetry_.bitrate_mbps));
+                }
+            }
+            transport_.SendPacket(PacketType::LinkDiagnostics, &diagnostic, sizeof(diagnostic));
             bytesWindow = framesWindow = encodeUsWindow = sendUsWindow = 0;
             bwWindowStartUs = nowUs;
         }

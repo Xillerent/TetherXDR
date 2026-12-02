@@ -1,0 +1,112 @@
+// Isolated dynamic test for the production InputInjector implementation.
+// Every Windows pointer creation/injection API call is replaced locally; this
+// test never creates OS pointer devices, moves the cursor, or sends keys.
+#include <windows.h>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <vector>
+
+#include "input/input_injector.h"
+
+namespace mock {
+struct Call { HSYNTHETICPOINTERDEVICE device; std::vector<POINTER_TYPE_INFO> points; };
+inline std::vector<Call> calls;
+inline int created = 0;
+inline HSYNTHETICPOINTERDEVICE WINAPI Create(POINTER_INPUT_TYPE type, ULONG, POINTER_FEEDBACK_MODE) {
+    ++created;
+    return reinterpret_cast<HSYNTHETICPOINTERDEVICE>(static_cast<uintptr_t>(type));
+}
+inline BOOL WINAPI Destroy(HSYNTHETICPOINTERDEVICE) { return TRUE; }
+inline BOOL WINAPI Inject(HSYNTHETICPOINTERDEVICE device, const POINTER_TYPE_INFO* points, UINT32 count) {
+    Call c{device, {}};
+    c.points.assign(points, points + count);
+    calls.push_back(std::move(c));
+    return TRUE;
+}
+inline ULONGLONG WINAPI Tick() { return 10000; }
+inline BOOL WINAPI Cursor(LONG, LONG) { assert(false && "cursor movement must remain mocked"); return FALSE; }
+inline UINT WINAPI Send(UINT, LPINPUT, int) { assert(false && "SendInput must remain mocked"); return 0; }
+}
+
+#define CreateSyntheticPointerDevice mock::Create
+#define DestroySyntheticPointerDevice mock::Destroy
+#define InjectSyntheticPointerInput mock::Inject
+#define GetTickCount64 mock::Tick
+#define SetCursorPos mock::Cursor
+#define SendInput mock::Send
+#include "../src/input/input_injector.cpp"
+
+using namespace tetherxdr;
+
+static void check(bool ok, const char* message) {
+    if (!ok) { std::cerr << "FAIL: " << message << '\n'; std::exit(1); }
+}
+
+int main() {
+    InputInjector injector;
+    check(injector.Initialize(), "mock pointer devices initialize");
+    check(mock::created == 2 && injector.IsPenDeviceReady() && injector.IsTouchDeviceReady(), "PT_PEN and PT_TOUCH devices");
+    injector.SetTargetMonitorRect(RECT{100, 200, 1100, 1000});
+
+    PenEventPayload pen{};
+    pen.norm_x = .25f; pen.norm_y = .75f; pen.pressure = .625f;
+    pen.tilt_x_deg = -31; pen.tilt_y_deg = 47; pen.roll_deg = 725;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.size() == 1 && mock::calls.back().points.size() == 1, "pen down emitted");
+    auto p = mock::calls.back().points[0].penInfo;
+    check(mock::calls.back().points[0].type == PT_PEN, "actual production path emits PT_PEN");
+    check((p.pointerInfo.pointerFlags & (POINTER_FLAG_NEW | POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE)) ==
+          (POINTER_FLAG_NEW | POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT | POINTER_FLAG_INRANGE), "first pen event DOWN/NEW");
+    check(p.pointerInfo.ptPixelLocation.x == 350 && p.pointerInfo.ptPixelLocation.y == 799, "pen normalized coordinate mapping");
+    check((p.penMask & (PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y | PEN_MASK_ROTATION)) ==
+          (PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y | PEN_MASK_ROTATION), "pressure/tilt/rotation masks");
+    check(p.pressure == 640 && p.tiltX == -31 && p.tiltY == 47 && p.rotation == 5, "pressure/tilt/rotation values");
+    pen.state = static_cast<uint16_t>(PenEventState::Move); pen.pressure = .2f; pen.roll_deg = -10;
+    injector.InjectPenEvent(pen);
+    check((mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags & POINTER_FLAG_UPDATE) != 0, "pen MOVE emitted");
+    check(mock::calls.back().points[0].penInfo.pressure == 204 && mock::calls.back().points[0].penInfo.rotation == 350, "pen MOVE values retained");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
+    check((mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags & POINTER_FLAG_UP) != 0, "pen UP emitted");
+
+    std::vector<TouchPoint> fingers;
+    for (uint32_t id = 1; id <= 10; ++id) fingers.push_back(TouchPoint{id, 1, 0, id / 11.0f, .5f, 9, 11, .5f});
+    injector.InjectTouchBatch(fingers);
+    check(mock::calls.back().points.size() == 10, "all ten simultaneous contacts emitted");
+    for (size_t i = 0; i < 10; ++i) {
+        const auto& t = mock::calls.back().points[i].touchInfo;
+        check(mock::calls.back().points[i].type == PT_TOUCH, "touch pointer type");
+        check((t.pointerInfo.pointerFlags & (POINTER_FLAG_NEW | POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT)) ==
+              (POINTER_FLAG_NEW | POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT), "touch DOWN/NEW");
+        check(t.pointerInfo.pointerId == i + 1, "touch contacts sorted by stable pointer id");
+    }
+    fingers.clear();
+    fingers.push_back(TouchPoint{2, 2, 0, .3f, .4f, 9, 11, .5f});
+    injector.InjectTouchBatch(fingers);
+    check(mock::calls.back().points.size() == 10, "untouched contacts persist in simultaneous frame");
+    size_t moved = 0;
+    for (const auto& info : mock::calls.back().points) {
+        const auto& t = info.touchInfo;
+        check(t.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT, "other fingers remain in contact");
+        if (t.pointerInfo.pointerId == 2) moved = (t.pointerInfo.pointerFlags & POINTER_FLAG_UPDATE) != 0;
+    }
+    check(moved == 1, "one finger update with nine held contacts");
+    fingers = {TouchPoint{1, 3, 0, .1f, .5f, 9, 11, .5f}, TouchPoint{2, 4, 0, .3f, .4f, 9, 11, .5f}};
+    injector.InjectTouchBatch(fingers);
+    check(mock::calls.back().points.size() == 10, "simultaneous finger UP and CANCEL with eight held");
+    bool sawUp = false, sawCancel = false;
+    for (const auto& info : mock::calls.back().points) {
+        const auto& t = info.touchInfo;
+        if (t.pointerInfo.pointerId == 1) sawUp = (t.pointerInfo.pointerFlags & POINTER_FLAG_UP) != 0;
+        if (t.pointerInfo.pointerId == 2) sawCancel = (t.pointerInfo.pointerFlags & (POINTER_FLAG_UP | POINTER_FLAG_CANCELED)) ==
+                                                       (POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
+    }
+    check(sawUp && sawCancel, "touch UP and CANCEL flags preserved");
+    injector.Shutdown();
+    check(!injector.IsPenDeviceReady() && !injector.IsTouchDeviceReady(), "shutdown releases devices");
+    std::cout << "PASS: production InputInjector mock API trace: PT_PEN pressure/tilt/rotation + DOWN/MOVE/UP; 10 contacts simultaneous and retained-frame updates. No real pointer API, cursor, keyboard, or app was touched.\n";
+    return 0;
+}

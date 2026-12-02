@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 namespace tetherxdr {
 
@@ -32,6 +33,8 @@ bool InputInjector::Initialize() {
 }
 
 void InputInjector::Shutdown() {
+    ResetActivePointers();
+    std::lock_guard<std::mutex> lk(state_mu_);
     if (pen_device_) {
         DestroySyntheticPointerDevice(pen_device_);
         pen_device_ = nullptr;
@@ -40,9 +43,44 @@ void InputInjector::Shutdown() {
         DestroySyntheticPointerDevice(touch_device_);
         touch_device_ = nullptr;
     }
+    active_touch_pointers_.clear();
+}
+
+void InputInjector::ResetActivePointers() {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    if (pen_device_ && (pen_in_contact_ || pen_in_range_)) {
+        POINTER_TYPE_INFO info = last_pen_info_;
+        info.type = PT_PEN;
+        info.penInfo.pointerInfo.pointerType = PT_PEN;
+        info.penInfo.pointerInfo.pointerFlags = pen_in_contact_
+            ? POINTER_FLAG_UP | POINTER_FLAG_CANCELED
+            : POINTER_FLAG_UPDATE;
+        if (!InjectSyntheticPointerInput(pen_device_, &info, 1)) {
+            TXDR_LOG_WARN("Failed to release synthetic pen on input reset err=" + std::to_string(GetLastError()));
+        }
+    }
+    pen_in_contact_ = false;
+    pen_in_range_ = false;
+
+    if (touch_device_ && !active_touch_pointers_.empty()) {
+        std::vector<POINTER_TYPE_INFO> cancel;
+        cancel.reserve(active_touch_pointers_.size());
+        for (auto& [pointerId, info] : active_touch_pointers_) {
+            info.touchInfo.pointerInfo.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
+            cancel.push_back(info);
+        }
+        std::sort(cancel.begin(), cancel.end(), [](const auto& a, const auto& b) {
+            return a.touchInfo.pointerInfo.pointerId < b.touchInfo.pointerInfo.pointerId;
+        });
+        if (!InjectSyntheticPointerInput(touch_device_, cancel.data(), static_cast<UINT32>(cancel.size()))) {
+            TXDR_LOG_WARN("Failed to release synthetic touch contacts on input reset err=" + std::to_string(GetLastError()));
+        }
+    }
+    active_touch_pointers_.clear();
 }
 
 void InputInjector::SetTargetMonitorRect(const RECT& monitorRect) {
+    std::lock_guard<std::mutex> lk(state_mu_);
     if (monitorRect.right > monitorRect.left && monitorRect.bottom > monitorRect.top) {
         target_rect_ = monitorRect;
     }
@@ -105,6 +143,10 @@ void InputInjector::ExecuteCustomPenAction(PenActionCode action, LONG screenX, L
 }
 
 void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    if (!std::isfinite(ev.norm_x) || !std::isfinite(ev.norm_y) || !std::isfinite(ev.pressure) ||
+        !std::isfinite(ev.tilt_x_deg) || !std::isfinite(ev.tilt_y_deg) ||
+        !std::isfinite(ev.roll_deg) || !std::isfinite(ev.hover_z)) return;
     if (ev.action_code != static_cast<uint32_t>(PenActionCode::None)) {
         LONG cx = -1, cy = -1;
         if (ev.norm_x >= 0.0f && ev.norm_y >= 0.0f) {
@@ -130,7 +172,9 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
     pen.pointerInfo.ptPixelLocation.x = px;
     pen.pointerInfo.ptPixelLocation.y = py;
 
+    if (ev.state > static_cast<uint16_t>(PenEventState::Leave)) return;
     auto state = static_cast<PenEventState>(ev.state);
+    const bool newPointer = !pen_in_range_ && (state == PenEventState::Hover || state == PenEventState::Down);
     POINTER_FLAGS flags = POINTER_FLAG_NONE;
     switch (state) {
     case PenEventState::Hover:
@@ -163,6 +207,7 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
         pen_in_range_ = false;
         break;
     }
+    if (newPointer) flags |= POINTER_FLAG_NEW;
     pen.pointerInfo.pointerFlags = flags;
 
     pen.penFlags = PEN_FLAG_NONE;
@@ -181,17 +226,31 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
     if (rot < 0) rot += 360;
     pen.rotation = static_cast<UINT32>(rot);
 
-    InjectSyntheticPointerInput(pen_device_, &info, 1);
+    last_pen_info_ = info;
+    if (!InjectSyntheticPointerInput(pen_device_, &info, 1)) {
+        const DWORD error = GetLastError();
+        const ULONGLONG now = GetTickCount64();
+        if (now - last_pen_error_log_ms_ >= 5000) {
+            last_pen_error_log_ms_ = now;
+            TXDR_LOG_WARN("InjectSyntheticPointerInput(PT_PEN) failed err=" + std::to_string(error));
+        }
+    }
 }
 
 void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
+    std::lock_guard<std::mutex> lk(state_mu_);
     if (!touch_device_ || points.empty()) return;
 
-    std::vector<POINTER_TYPE_INFO> batch;
-    batch.reserve(std::min<size_t>(points.size(), 10));
+    std::vector<POINTER_TYPE_INFO> ended;
+    std::unordered_set<uint32_t> updatedIds;
+    ended.reserve(std::min<size_t>(points.size(), 10));
+    updatedIds.reserve(std::min<size_t>(points.size(), 10));
 
     for (size_t i = 0; i < points.size() && i < 10; ++i) {
         const auto& pt = points[i];
+        if (pt.pointer_id == 0 || pt.state < 1 || pt.state > 4) continue;
+        if (!std::isfinite(pt.norm_x) || !std::isfinite(pt.norm_y) ||
+            !std::isfinite(pt.radius_x) || !std::isfinite(pt.radius_y) || !std::isfinite(pt.pressure)) continue;
         float nx = std::clamp(pt.norm_x, 0.0f, 1.0f);
         float ny = std::clamp(pt.norm_y, 0.0f, 1.0f);
         LONG px = target_rect_.left + static_cast<LONG>(std::lround(nx * static_cast<float>(target_rect_.right - target_rect_.left - 1)));
@@ -205,22 +264,66 @@ void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
         t.pointerInfo.ptPixelLocation.x = px;
         t.pointerInfo.ptPixelLocation.y = py;
 
+        const bool newPointer = !active_touch_pointers_.contains(pt.pointer_id);
+        if (newPointer && pt.state != 1) continue;
+        if (newPointer && active_touch_pointers_.size() >= 10) continue;
         switch (pt.state) {
-        case 1: t.pointerInfo.pointerFlags = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT; break;
+        case 1:
+            t.pointerInfo.pointerFlags = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+            if (newPointer) t.pointerInfo.pointerFlags |= POINTER_FLAG_NEW;
+            break;
         case 2: t.pointerInfo.pointerFlags = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT; break;
         case 3: t.pointerInfo.pointerFlags = POINTER_FLAG_UP; break;
         default: t.pointerInfo.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED; break;
         }
 
         t.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE;
-        LONG r = std::max<LONG>(2, static_cast<LONG>(pt.radius_x));
-        t.rcContact = { px - r, py - r, px + r, py + r };
+        const LONG width = target_rect_.right - target_rect_.left;
+        const LONG height = target_rect_.bottom - target_rect_.top;
+        LONG rx = std::max<LONG>(2, static_cast<LONG>(std::lround(std::clamp(pt.radius_x, 0.0f, static_cast<float>(width)))));
+        LONG ry = std::max<LONG>(2, static_cast<LONG>(std::lround(std::clamp(pt.radius_y, 0.0f, static_cast<float>(height)))));
+        t.rcContact = {
+            std::max(target_rect_.left, px - rx),
+            std::max(target_rect_.top, py - ry),
+            std::min(target_rect_.right, px + rx),
+            std::min(target_rect_.bottom, py + ry)
+        };
         t.pressure = static_cast<UINT32>(std::clamp(pt.pressure, 0.0f, 1.0f) * 1024.0f);
-        batch.push_back(info);
+        updatedIds.insert(pt.pointer_id);
+        if (pt.state == 3 || pt.state == 4) {
+            ended.push_back(info);
+            active_touch_pointers_.erase(pt.pointer_id);
+        } else {
+            active_touch_pointers_[pt.pointer_id] = info;
+        }
     }
 
+    std::vector<POINTER_TYPE_INFO> batch;
+    batch.reserve(std::min<size_t>(active_touch_pointers_.size() + ended.size(), 10));
+    for (const auto& [pointerId, active] : active_touch_pointers_) {
+        POINTER_TYPE_INFO frameInfo = active;
+        if (!updatedIds.contains(pointerId)) {
+            frameInfo.touchInfo.pointerInfo.pointerFlags = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+        }
+        batch.push_back(frameInfo);
+    }
+    batch.insert(batch.end(), ended.begin(), ended.end());
+    if (batch.size() > 10) {
+        TXDR_LOG_WARN("Rejecting synthetic touch frame above Windows 10-contact limit.");
+        return;
+    }
+    std::sort(batch.begin(), batch.end(), [](const auto& a, const auto& b) {
+        return a.touchInfo.pointerInfo.pointerId < b.touchInfo.pointerInfo.pointerId;
+    });
     if (!batch.empty()) {
-        InjectSyntheticPointerInput(touch_device_, batch.data(), static_cast<UINT32>(batch.size()));
+        if (!InjectSyntheticPointerInput(touch_device_, batch.data(), static_cast<UINT32>(batch.size()))) {
+            const DWORD error = GetLastError();
+            const ULONGLONG now = GetTickCount64();
+            if (now - last_touch_error_log_ms_ >= 5000) {
+                last_touch_error_log_ms_ = now;
+                TXDR_LOG_WARN("InjectSyntheticPointerInput(PT_TOUCH) failed err=" + std::to_string(error));
+            }
+        }
     }
 }
 

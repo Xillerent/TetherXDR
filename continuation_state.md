@@ -1,13 +1,11 @@
-# TetherXDR 续作入口
+# TetherXDR 接力记录
 
-2026-12-02 20:33 UTC+8。后续开发使用 D:/BaiduNetdiskDownload/Codex/TetherXDR/TetherXDR，此目录含 .git。相邻 D:/BaiduNetdiskDownload/Codex/TetherXDR/TetherXDR.checkpoints 保存本地检查点；两者的外层目录是 D:/BaiduNetdiskDownload/Codex/TetherXDR。试用分支 perf/m4-frame-pacing；迁移前的 alpha.4 源提交 60e820f20f5d8e317c0330f29b322ffaed2899ce。
+2026-12-02 21:44 UTC+8。工作目录 D:/BaiduNetdiskDownload/Codex/TetherXDR/TetherXDR。检查点在同级 TetherXDR.checkpoints，本次文件名末尾为 build6-pause-120fps.zip。分支 perf/m4-frame-pacing。用户要求本次收尾保存，持续 120 FPS 留到下次。
 
-- 当前 Windows 开发入口是 windows/scripts/build_windows.ps1 -Config Release -IncludeTests，生成 windows/out/build-release/Release/TetherXDR.exe。windows/build/Release 下仍保留原试用二进制；从旧盘复制的 CMake 工程仅作历史留档。签名、校验和发布脚本按项目位置查找新构建。日常构建、改代码和保存进度均使用 D 盘。
-- 已在 D 盘从源码编译、打开并检查完整待机窗口；截图在 windows/out/verification/migration/windows-host.png。回环、光标合成、RTX 单/双流编码、三条 HEVC 的 ffprobe 均通过。Git fsck 正常。101 个第三方依赖文件与源副本逐项相符。26 个 iPad 工具启动器与激活脚本已修正；pip 与 pymobiledevice3 均从 D 运行。
-- 迁移前已有的 31 个 ZIP 及 4 个校验侧车与旧盘逐字节哈希一致。Build3 与 alpha.4 完整包、内部清单和历史版本散列均经复核。备份内原始路径是归档时的记录。原试用版本和 iPad 构建 4 均保留。迁移后的工具恢复包 windows/out/verification/migration/relocated-tools.zip 以外层目录为解压根，包含已迁移的 venv 启动器和相邻检查点工具。新阶段检查点名以 migrated-d-drive.zip 结尾。
-- 本轮没有重签或重装 iPad 客户端。验收时 Windows 面板显示等待 iPad，本次未重新测试真机串流；验收启动的进程已正常关闭。没有在运行的测试命令。
-
-- Windows 试用 ZIP、iPad 未签名 IPA 和散列在 releases/v0.1.0-alpha.4/。iPad 提交 0797b4f，CI 46795725453。验证在 windows/out/verification/perf-build4/，包含 trial.json、双流控制面板 final-host.png、资源 CSV、光标/回环测试与副流 P010 中性值 512 读回结果。首帧色条夹具在此显示布局读黑，本轮端到端逐像素回归尚未验收。构建 3 的实机色彩确认与旧发布包仍在。
-- USB 当前为 High-Speed（标称 480 Mb/s）。用户观察 iPad 同步约 120 Hz。Windows 单流发送中位数 172.7 → 115.4 FPS，iPad 内容 60.0 → 59.2 FPS，详见 releases/v0.1.0-alpha.4/STATUS.md。桌面短采样没有控制画面运动。雷电线尚未到货，线材影响与持续 120 FPS 均未验证。
-
-- 最近用量 20:33 UTC+8，五小时剩余 51%，每周剩余 77%。下一步按用户试用反馈在上述 D 盘仓库继续。
+- 双端交付在 releases/v0.1.0-alpha.6/binaries/，artifacts.json 保存两包字节数和 SHA-256。逐份复核哈希、CRC、Windows 包内 EXE/UI 和 iPad 构建号通过。iPad CI 46893081885 成功，构建源提交 c387b7670ef7ace2398d827dfba7db0d8077d018。本次通过 USB 再次确认 iPad16,3 已安装构建 6。Windows 开发入口 windows/scripts/build_windows.ps1 -Config Release -IncludeTests。
+- 实机连接故障为 MttVDD Code 43 与已存在但未附加的虚拟输出。只重启该设备后，使用 CCD 单独附加虚拟屏。退出仅恢复本程序附加的输出。活动路径证据 windows/out/verification/wired-session/app-connected.txt 和 app-closed.txt：串流时仅 MAG 与 iPad，退出仅 MAG，内屏保持断开。此刻主机已关闭，虚拟屏已分离，没有进行中的构建或签名。启动开发主机 windows/out/build-release/Release/TetherXDR.exe 可继续。
+- Windows 标题与分辨率说明、双端链路报告及菜单开关已实现。USB 端口 EX_V2 报 SuperSpeedPlus 或以上（≥10 Gb/s 级），确切物理线速、线材额定规格未测。资料与测试在 windows/out/verification/link/。真实界面原图在 windows/out/verification/wired-session/host6-connected.png、ipad-live.png、ipad-build5-menu.png，后两张 2420×1668，无损优化后约 3.0/2.9 MB。
+- 实笔和多指经过 build5 真机到 Windows 原生 WM_POINTER 画板验收：8 次落笔及抬笔、9 次触点按下及抬起、实际同时 4 指、压力峰值 720/1024，记录含倾角。测试窗口已关闭。windows/out/verification/input/input_pointer_qa.log；十指动态模拟通过，未实测十指或量化与原生 iPad 的手感差异。构建6沿用该输入代码。
+- 唯一待续用户问题：持续实际呈现 120 FPS。当前同步 120 Hz；旧版客户端 + 修复主机的 16 秒约 120 Hz 动画，中段 14 个窗口 host 99.73、iPad 60.00 FPS 中位数，编码 9.68 ms。windows/out/verification/wired-session/motion.log 与 motion-perf.log。build5 真机 HUD 也曾读到实际内容约 60 FPS。不要把这些不同版本的采样称为 build6 正式基准。
+- 下次获得授权后，从已装构建6和同一线缆复用 --motion-only 场景，分段测采集、双流编码、解码和实际 Metal 呈现，再定位限制。Windows GPU/回环见 wired-session/release6-tests/；双端现用同一输出判据。另有一处构建完成后保存的 MetalVideoRenderer.swift 变动，细化 BT.2020 的 PQ 检查，未包含在已安装 IPA，可在下次 iPad 构建时带入。构建6判断 P3 或 BT.2020 色域元数据，无面板电气测量。
+- 最近账户读数 21:44 UTC+8，五小时剩余42%，每周剩余75%。历史迁移基线提交 31a6bc0；旧版本与各阶段证据已保存在前序检查点。

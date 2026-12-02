@@ -20,9 +20,8 @@
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; }
   body { background: var(--bg); color: var(--text); padding: 18px; user-select: none; overflow-x: hidden; }
   .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .logo { width: 36px; height: 36px; border-radius: 10px; background: linear-gradient(135deg, #0ea5e9, #6366f1); display: grid; place-items: center; font-weight: 800; font-size: 15px; box-shadow: 0 0 20px var(--accent-glow); }
-  .title h1 { font-size: 18px; font-weight: 700; letter-spacing: 0.3px; }
+  .brand { display: flex; align-items: center; gap: 0; }
+  .title h1 { font-size: 20px; font-weight: 720; letter-spacing: 0.15px; line-height: 1.2; }
   .title p { font-size: 12px; color: var(--muted); }
   .header-actions { display: flex; gap: 8px; align-items: center; }
   .pill { padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--card-border); background: var(--card); }
@@ -53,6 +52,7 @@
   @media (max-width: 670px) {
     .main-grid { grid-template-columns: 1fr; }
     .telemetry-grid { grid-template-columns: repeat(3, 1fr); }
+    .diag-strip { grid-template-columns:repeat(2,minmax(0,1fr)); }
     .header { flex-wrap: wrap; gap: 10px; }
   }
 
@@ -65,6 +65,29 @@
   .latency-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
   .lat-chip { background: #0e1320; border: 1px solid #222a3d; border-radius: 8px; padding: 6px 10px; font-size: 12px; font-variant-numeric: tabular-nums; }
   .lat-chip b { color: var(--accent); }
+  .select-with-info { display:flex; align-items:center; gap:7px; }
+  .select-with-info select { min-width:270px; }
+  .info-btn { width:22px; height:22px; padding:0; border-radius:50%; color:#b9c4d8; border:1px solid #3b4860; background:#101625; font-size:12px; font-weight:700; cursor:pointer; vertical-align:middle; }
+  .info-btn:hover, .info-btn:focus-visible { color:white; border-color:var(--accent); outline:none; }
+  .diag-strip { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; margin:-6px 0 14px; }
+  .diag-item { min-width:0; padding:9px 11px; background:#101520; border:1px solid var(--card-border); border-radius:9px; }
+  .diag-item span { display:block; color:var(--muted); font-size:10px; margin-bottom:3px; }
+  .diag-item strong { display:block; font-size:12px; font-weight:600; overflow-wrap:anywhere; }
+  dialog { color:var(--text); background:#151b28; border:1px solid #39445a; border-radius:12px; width:min(430px,calc(100vw - 36px)); padding:18px; box-shadow:0 20px 70px #0009; }
+  dialog::backdrop { background:#0009; }
+  dialog h3 { margin:0 0 9px; font-size:15px; }
+  dialog p { color:#b7c2d4; font-size:12px; line-height:1.6; }
+  dialog { max-height:calc(100vh - 32px); overflow-y:auto; }
+  .res-info-heading { position:relative; display:grid; grid-template-columns:auto auto; justify-content:start; align-items:center; gap:0 7px; }
+  .res-info-heading small { grid-column:1 / -1; }
+  .res-popover { display:none; position:absolute; z-index:5; top:30px; left:0; width:min(440px,calc(100vw - 48px)); max-height:min(70vh,520px); overflow:auto; padding:12px; background:#151b28; border:1px solid #39445a; border-radius:10px; box-shadow:0 16px 42px #000b; color:var(--text); }
+  .res-info-heading:hover .res-popover, .res-info-heading:focus-within .res-popover { display:block; }
+  .res-table { width:100%; border-collapse:collapse; font-size:11px; line-height:1.4; }
+  .res-table th,.res-table td { padding:6px 5px; border-bottom:1px solid #2a3345; text-align:left; vertical-align:top; }
+  .res-table th { color:#8b96ad; font-weight:600; }
+  .res-table td:first-child { white-space:nowrap; color:#e8edf7; }
+  .res-note { margin-top:9px; color:#aebad0; font-size:11px; line-height:1.5; }
+  dialog .btn { margin-top:14px; float:right; }
 
   .log-box { margin-top: 14px; background: #080a0f; border: 1px solid var(--card-border); border-radius: 10px; padding: 10px; height: 128px; overflow-y: auto; font-family: Consolas, monospace; font-size: 11.5px; color: #9fb0cc; line-height: 1.45; }
   .footer-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
@@ -73,9 +96,8 @@
 <body>
   <div class="header">
     <div class="brand">
-      <div class="logo">XDR</div>
       <div class="title">
-        <h1>TetherXDR <span style="font-size:11px;color:var(--accent);font-weight:600;">v0.1.0-alpha</span></h1>
+        <h1>TetherXDR <span style="font-size:11px;color:var(--accent);font-weight:600;">v0.1.0-alpha.6</span></h1>
         <p id="subtitle">11 英寸 iPad Pro M4 · 2420×1668 @ 120Hz 有线扩展屏</p>
       </div>
     </div>
@@ -94,19 +116,26 @@
     <div class="metric"><div class="label" data-i18n="m_dev">已连接设备</div><div class="val" id="mDev" style="font-size:14px;">--</div><div class="sub" id="mDevSub">插线自动连接</div></div>
   </div>
 
+  <div class="diag-strip" aria-label="Observed link and output diagnostics">
+    <div class="diag-item"><span data-i18n="d_protocol">协议通道</span><strong id="dProtocol">等待连接</strong></div>
+    <div class="diag-item"><span data-i18n="d_phy">协商链路速率</span><strong id="dPhy">未提供</strong></div>
+    <div class="diag-item"><span data-i18n="d_cable">线材物理能力</span><strong id="dCable">未知（未识别/测试）</strong></div>
+    <div class="diag-item"><span data-i18n="d_stream">压缩码流与输出</span><strong id="dStream">等待实测</strong></div>
+  </div>
+
   <div class="main-grid">
     <div class="card">
       <h2 data-i18n="sec_display">画面与编码引擎（RTX 4080 双 NVENC）</h2>
 
       <div class="row">
-        <div><label data-i18n="l_res">分辨率与刷新率</label><small data-i18n="s_res">原生 2420×1668@120Hz 点对点匹配</small></div>
-        <select id="selRes" onchange="pushConfig()">
+        <div class="res-info-heading"><label data-i18n="l_res">分辨率与刷新率</label><button type="button" class="info-btn" id="resInfo" aria-label="查看所有分辨率带宽详情 / View all resolution bandwidth details" aria-haspopup="dialog" aria-controls="resolutionDialog" onclick="showResolutionInfo()">i</button><div class="res-popover" id="resHover" role="tooltip"></div><small data-i18n="s_res">原生 2420×1668@120Hz 点对点匹配</small></div>
+        <div class="select-with-info"><select id="selRes" onchange="updateResolutionInfo();pushConfig()">
           <option value="2420x1668x120" selected>2420 × 1668 @ 120Hz (原生横屏)</option>
           <option value="2420x1668x60">2420 × 1668 @ 60Hz (省电)</option>
           <option value="1668x2420x120">1668 × 2420 @ 120Hz (原生竖屏)</option>
           <option value="2560x1600x120">2560 × 1600 @ 120Hz (16:10)</option>
           <option value="2560x1440x120">2560 × 1440 @ 120Hz (16:9)</option>
-        </select>
+        </select></div>
       </div>
 
       <div class="row">
@@ -160,7 +189,7 @@
       </div>
 
       <div class="row">
-        <div><label data-i18n="l_pen">Apple Pencil Pro + 10 指触控注入</label><small data-i18n="s_pen">240Hz 压感 / 倾斜 / 笔身旋转 / 悬停 -> Windows Ink</small></div>
+        <div><label data-i18n="l_pen">Apple Pencil Pro + 10 指触控注入</label><small data-i18n="s_pen">笔压 / 倾斜 / 笔身旋转 / 悬停 -> Windows Ink</small></div>
         <input type="checkbox" id="chkPen" checked onchange="pushConfig()">
       </div>
 
@@ -183,6 +212,7 @@
     </div>
     <div class="footer-actions">
       <button class="btn primary" onclick="sendAction('reconnect')" data-i18n="b_reconn">立即重新探测连接</button>
+      <button hidden id="repairVdd" class="btn" onclick="sendAction('repair_vdd')" data-i18n="b_repair">重启虚拟显示驱动</button>
       <button class="btn" onclick="sendAction('install_vdd')" data-i18n="b_vdd">安装/配置虚拟显示驱动</button>
       <button class="btn" onclick="sendAction('open_docs')" data-i18n="b_docs">打开文档与排错目录</button>
     </div>
@@ -196,7 +226,7 @@ const dict = {
     subtitle: '11 英寸 iPad Pro M4 · 2420×1668 @ 120Hz 有线扩展屏',
     m_fps:'实时帧率', m_lat:'端到端延迟', m_bw:'实时码率', m_vdd:'虚拟显示器', m_mux:'Apple USB 服务', m_dev:'已连接设备',
     sec_display:'画面与编码引擎（RTX 4080 双 NVENC）', sec_link:'有线通道、外设与护屏', sec_lat:'全链路毫秒级分项延迟与诊断日志',
-    l_res:'分辨率与刷新率', s_res:'原生 2420×1668@120Hz 点对点匹配',
+    l_res:'分辨率与刷新率', s_res:'每档右侧 i 查看像素负载与测量边界',
     l_chroma:'色度模式（4:4:4 锐度）', s_chroma:'双流纯硬解 4:4:4 让代码红蓝细字零发虚',
     l_color:'色彩空间与 HDR', s_color:'10-bit Display P3 或 1600 尼特 HDR10',
     l_bitrate:'目标码率：', s_bitrate:'提高码率可减轻压缩失真',
@@ -204,16 +234,17 @@ const dict = {
     l_tx:'有线传输通道', s_tx:'默认优先直连网卡，无则毫秒回退 USB 隧道',
     l_ip:'直连网卡目标 IP（可选）', s_ip:'留空自动探测；接入有线网卡直连时可指定',
     l_audio:'低延迟有线音频（48kHz PCM）', s_audio:'可选：将 Windows 声音 0 编解码延迟传至 iPad 四扬声器',
-    l_pen:'Apple Pencil Pro + 10 指触控注入', s_pen:'240Hz 压感 / 倾斜 / 笔身旋转 / 悬停 -> Windows Ink',
+    l_pen:'Apple Pencil Pro + 10 指触控注入', s_pen:'笔压 / 倾斜 / 笔身旋转 / 悬停 -> Windows Ink',
     l_oled:'串联 OLED 防烧屏保护', s_oled:'锁屏/休眠/静止超时自动切纯黑像素熄灭',
     lat_cap:'采集', lat_conv:'GPU转换', lat_enc:'NVENC编码', lat_net:'有线传输', lat_dec:'iPad解码', lat_ren:'Metal渲染',
-    b_reconn:'立即重新探测连接', b_vdd:'安装/配置虚拟显示驱动', b_docs:'打开文档与排错目录'
+    b_repair:'重启虚拟显示驱动', b_reconn:'立即重新探测连接', b_vdd:'安装/配置虚拟显示驱动', b_docs:'打开文档与排错目录', b_close:'关闭',
+    d_protocol:'协议通道', d_phy:'协商链路速率', d_cable:'线材物理能力', d_stream:'压缩码流与输出'
   },
   en: {
     subtitle: '11-inch iPad Pro M4 · 2420×1668 @ 120Hz wired display',
     m_fps:'Live FPS', m_lat:'End-to-End', m_bw:'Bitrate', m_vdd:'Virtual Display', m_mux:'Apple USB Mux', m_dev:'Connected iPad',
     sec_display:'Display & Encoder (RTX 4080 Dual NVENC)', sec_link:'Wired Transport, Input & OLED Care', sec_lat:'Per-Stage Latency Telemetry & Logs',
-    l_res:'Resolution & Refresh', s_res:'Native 2420×1668@120Hz pixel-perfect fit',
+    l_res:'Resolution & Refresh', s_res:'Use the i button for each tier’s pixel load and limits',
     l_chroma:'Chroma Pipeline (4:4:4)', s_chroma:'Dual-Stream HW 4:4:4 for razor-sharp code & UI',
     l_color:'Color Space & HDR', s_color:'10-bit Display P3 SDR or 1600-nit HDR10 XDR',
     l_bitrate:'Target Bitrate: ', s_bitrate:'Higher bitrate reduces compression artifacts',
@@ -221,12 +252,65 @@ const dict = {
     l_tx:'Wired Transport Mode', s_tx:'Auto prefers Wired NIC with instant USB tunnel fallback',
     l_ip:'Direct Wired NIC IP (Optional)', s_ip:'Leave blank for auto-probe',
     l_audio:'Low-Latency Wired Audio (48kHz PCM)', s_audio:'Optional 0ms codec delay audio to iPad quad speakers',
-    l_pen:'Apple Pencil Pro + 10-Finger Touch', s_pen:'240Hz Pressure / Tilt / Barrel Roll / Hover -> Windows Ink',
+    l_pen:'Apple Pencil Pro + 10-Finger Touch', s_pen:'Pressure / Tilt / Barrel Roll / Hover -> Windows Ink',
     l_oled:'Tandem OLED Burn-In Care', s_oled:'Pure black pixel-off on PC sleep/lock/idle',
     lat_cap:'Capture', lat_conv:'GPU Conv', lat_enc:'NVENC', lat_net:'Wired', lat_dec:'Decode', lat_ren:'Metal',
-    b_reconn:'Reconnect Now', b_vdd:'Install / Configure VDD', b_docs:'Open Docs & Troubleshooting'
+    b_repair:'Restart virtual display driver', b_reconn:'Reconnect Now', b_vdd:'Install / Configure VDD', b_docs:'Open Docs & Troubleshooting', b_close:'Close',
+    d_protocol:'Protocol path', d_phy:'Negotiated link rate', d_cable:'Cable physical capability', d_stream:'Compressed stream & output'
   }
 };
+
+const resolutionTiers = [
+  ['2420x1668x120','2420×1668','120 Hz','14.532 Gbps'],
+  ['2420x1668x60','2420×1668','60 Hz','7.266 Gbps'],
+  ['1668x2420x120','1668×2420','120 Hz','14.532 Gbps'],
+  ['2560x1600x120','2560×1600','120 Hz','14.746 Gbps'],
+  ['2560x1440x120','2560×1440','120 Hz','13.271 Gbps']
+];
+function resolutionDetailsHtml() {
+  const zh = lang === 'zh';
+  const rows = resolutionTiers.map(([key, size, hz, raw]) => {
+    const tag = key === '2420x1668x120' ? (zh ? ' · 原生横屏' : ' · native landscape')
+      : key === '2420x1668x60' ? (zh ? ' · 省电' : ' · power saving')
+      : key === '1668x2420x120' ? (zh ? ' · 原生竖屏' : ' · native portrait')
+      : key === '2560x1600x120' ? ' · 16:10' : ' · 16:9';
+    return `<tr><td>${size} @ ${hz}${tag}</td><td>${raw}</td></tr>`;
+  }).join('');
+  return `<table class="res-table"><thead><tr><th>${zh?'可选分辨率 / 刷新率':'Available resolution / refresh'}</th><th>${zh?'10-bit 4:4:4 活动像素未压缩':'10-bit 4:4:4 active-pixel uncompressed'}</th></tr></thead><tbody>${rows}</tbody></table>
+    <p class="res-note">${zh
+      ? '计算：宽×高×刷新率×30 bit；仅活动像素，不含消隐/协议开销。HEVC 是有损压缩，目标码率由上方滑杆设置（当前 '+document.getElementById('rngBitrate').value+' Mbps）；实际码流会随画面复杂度、编码器和网络变化，请以实时码率实测值为准。'
+      : 'Calculation: width × height × refresh × 30 bits; active pixels only, excluding blanking and protocol overhead. HEVC is lossy: the slider sets the target bitrate (currently '+document.getElementById('rngBitrate').value+' Mbps); actual stream rate varies with content, encoder and transport. Use the live bitrate measurement.'}</p>
+    <p class="res-note">${zh
+      ? '接口判断：USB 2.0 标称最高 480 Mb/s；USB 3.x 常见 5/10/20 Gb/s；USB4 与 Thunderbolt 3/4 可至 40 Gb/s（具体看设备、线材与模式协商）。这些是接口/链路能力等级，不是此应用吞吐保证；USBmux/Apple USB 服务可只提供 USB 隧道，不能据此认定 USB4/TB。当前传输显示的协商速率来自主机网卡或 USB 端口报告；线材能力需单独识别/测试，净吞吐与实际视频码率需分别实测。'
+      : 'Interface guide: USB 2.0 is up to 480 Mb/s; common USB 3.x tiers are 5/10/20 Gb/s; USB4 and Thunderbolt 3/4 can reach 40 Gb/s depending on devices, cable and negotiated mode. These are capability classes, not this app’s throughput guarantee. Apple USB/usbmux tunneling alone does not identify USB4 or Thunderbolt. Negotiated rate shown here comes from the host NIC or USB-port report; cable capability requires separate identification/testing, and useful throughput and video bitrate must be measured separately.'}</p>
+    <p class="res-note">${zh?'官方依据：':'Official basis: '}<a href="https://support.apple.com/en-us/119892" target="_blank" rel="noreferrer">Apple iPad Pro M4 tech specs</a> · <a href="https://www.usb.org/usb-32-0" target="_blank" rel="noreferrer">USB-IF USB 3.2</a> · <a href="https://www.usb.org/usb4" target="_blank" rel="noreferrer">USB4</a>.</p>`;
+}
+function updateResolutionInfo() {
+  const html = resolutionDetailsHtml();
+  document.getElementById('resHover').innerHTML = html;
+  document.getElementById('resolutionBody').innerHTML = html;
+}
+function showResolutionInfo() {
+  updateResolutionInfo();
+  document.getElementById('resolutionDialog').showModal();
+}
+
+function outputEvidence(t) {
+  if (!t.connected) return lang === 'zh' ? '等待连接' : 'Waiting for connection';
+  const state = Number(t.output_verdict_state || 0), mask = Number(t.output_verdict_reasons || 0);
+  if (state === 0) return lang === 'zh' ? '证据不足（等待已呈现帧率与解码/色彩输出证据）' : 'Insufficient evidence (waiting for presented FPS and decoded/color output evidence)';
+  const reasons = [];
+  if (mask & 1) reasons.push(lang === 'zh' ? '分辨率低于原生' : 'Below native resolution');
+  if (mask & 2) reasons.push(lang === 'zh' ? `配置刷新 ${t.active_hz}Hz（需 120Hz）` : `Configured refresh ${t.active_hz}Hz (120Hz required)`);
+  if (mask & 4) reasons.push(lang === 'zh' ? `主机实测 ${Number(t.host_fps).toFixed(0)} FPS（需 ≥114）` : `Host measured ${Number(t.host_fps).toFixed(0)} FPS (≥114 required)`);
+  if (mask & 8) reasons.push(lang === 'zh' ? `iPad 已呈现 ${Number(t.fps).toFixed(0)} FPS（需 ≥114）` : `iPad presented ${Number(t.fps).toFixed(0)} FPS (≥114 required)`);
+  if (mask & 16) reasons.push(lang === 'zh' ? '未确认 10-bit 解码' : '10-bit decode not confirmed');
+  if (mask & 32) reasons.push(lang === 'zh' ? '未确认 P3/宽色域元数据' : 'P3/wide-gamut metadata not confirmed');
+  if (mask & 64) reasons.push(lang === 'zh' ? '未确认完整双流 4:4:4 呈现' : 'Complete dual-stream 4:4:4 presentation not confirmed');
+  if (mask & 128) reasons.push(lang === 'zh' ? '协商链路速率低于目标码率' : 'Negotiated link rate is below target bitrate');
+  if (reasons.length) return `${lang === 'zh' ? '限制输出' : 'Limited output'}: ${reasons.join(' / ')}`;
+  return lang === 'zh' ? '完全输出：原生分辨率 · 120Hz · ≥114 FPS · 10-bit P3/宽色域元数据 · 双流 4:4:4 已呈现；面板扫描与色准未测' : 'Full output: native resolution · 120Hz · ≥114 FPS · 10-bit P3/wide-gamut metadata · dual-stream 4:4:4 presented; panel scanout and calibration not measured';
+}
 
 function toggleLang() {
   lang = (lang === 'zh') ? 'en' : 'zh';
@@ -239,6 +323,7 @@ function toggleLang() {
       el.textContent = dict[lang][k];
     }
   });
+  updateResolutionInfo();
   pushConfig();
 }
 
@@ -272,7 +357,15 @@ function sendAction(act) {
 window.updateTelemetry = function(t) {
   const dot = document.getElementById('connDot');
   dot.className = t.connected ? 'dot ok' : 'dot';
-  const waiting = lang === 'zh' ? '等待 iPad 客户端' : 'Waiting for iPad app';
+  const zh = lang === 'zh';
+  const setup = {
+    'Display setup failed': zh ? '等待虚拟显示器' : 'Waiting for virtual display',
+    'Capture setup failed': zh ? '等待桌面捕获' : 'Waiting for desktop capture',
+    'Encoder setup failed': zh ? '等待硬件编码器' : 'Waiting for hardware encoder'
+  }[t.status_text];
+  const waiting = setup || (zh ? '等待 iPad 客户端' : 'Waiting for iPad app');
+  document.getElementById('repairVdd').hidden = !t.vdd_problem;
+  const problem = t.vdd_problem ? 'Code ' + t.vdd_problem : '';
   document.getElementById('connText').textContent = t.connected ? (lang === 'zh' ? '已连接' : 'Connected') :
     (t.status_text === 'Waiting for iPad handshake' ? (lang === 'zh' ? '等待握手' : 'Waiting for handshake') : waiting);
   document.getElementById('mFps').textContent = t.fps.toFixed(0);
@@ -281,13 +374,24 @@ window.updateTelemetry = function(t) {
   document.getElementById('mTot').textContent = t.has_client_stats ? `${tot.toFixed(1)} ms` : '-- ms';
   document.getElementById('mDec').textContent = t.has_client_stats ? (t.client_hw_decode ? 'HW VideoToolbox' : 'SW Fallback') : '—';
   document.getElementById('mBw').textContent = `${t.bitrate_mbps.toFixed(0)} Mbps`;
+  document.getElementById('dProtocol').textContent = t.connected ? `${t.active_transport} · TXDR v1 / TCP` : (lang === 'zh' ? '等待连接' : 'Waiting for connection');
+  const rateSource = t.active_transport === 'Wired NIC' ? (lang === 'zh' ? '本机网卡报告' : 'Local NIC report') : (lang === 'zh' ? 'USB 端口报告' : 'USB port report');
+  const negotiated = t.negotiated_rate_known ? (t.negotiated_rate_state === 2 ? (lang === 'zh' ? `${rateSource} ≥ ${t.link_rate_mbps} Mb/s 级（准确值未公开）` : `${rateSource} ≥ ${t.link_rate_mbps} Mb/s class (exact value unavailable)`) : `${rateSource} ${t.link_rate_mbps} Mb/s`) : (lang === 'zh' ? '未由此传输报告' : 'Not reported by this transport');
+  document.getElementById('dPhy').textContent = negotiated;
+  document.getElementById('dCable').textContent = t.physical_capability_known ? `${t.physical_rate_mbps} Mbps` : (lang === 'zh' ? '未知（线材未识别/测试）' : 'Unknown (cable not identified/tested)');
+  const codecName = (t.active_codec === 2 || t.active_codec === 3) ? '10-bit stream' : '8-bit/unknown stream';
+  const colorName = ['Rec.709','Display P3 SDR','BT.2020 PQ HDR10'][t.active_color_space] || 'color unknown';
+  const chromaName = t.active_chroma_mode === 1 ? '4:4:4 dual stream' : '4:2:0/other';
+  const streamDetails = `${t.active_width}×${t.active_height} · ${codecName} ${colorName} · ${chromaName} · host ${Number(t.host_fps || 0).toFixed(0)} / client ${Number(t.fps || 0).toFixed(0)} FPS`;
+  document.getElementById('dStream').textContent = `${outputEvidence(t)} · ${streamDetails}`;
   document.getElementById('mTx').textContent = t.active_transport && t.active_transport !== 'None' ? t.active_transport : '—';
-  document.getElementById('mVdd').textContent = t.vdd_active ? (lang==='zh'?'已激活':'Active') : (t.vdd_installed ? (lang==='zh'?'已就绪':'Ready') : (lang==='zh'?'未安装':'Missing'));
+  document.getElementById('mVdd').textContent = problem ? problem : t.vdd_active ? (lang==='zh'?'已激活':'Active') : (t.vdd_installed ? (lang==='zh'?'已就绪':'Ready') : (lang==='zh'?'未安装':'Missing'));
   document.getElementById('mMux').textContent = t.usbmux_available ? (lang==='zh'?'在线':'Online') : (lang==='zh'?'离线':'Offline');
   document.getElementById('mDev').textContent = t.device_name || '--';
   const usbPresent = t.status_text === 'USB device present';
   if (usbPresent) document.getElementById('mDev').textContent = lang === 'zh' ? 'USB 已接入' : 'USB device attached';
-  document.getElementById('mDevSub').textContent = t.connected ? t.active_transport :
+  document.getElementById('mDevSub').textContent = setup ? [t.active_transport, setup, problem].filter(Boolean).join(' · ') :
+    t.connected ? t.active_transport :
     usbPresent ? (lang === 'zh' ? '请在 iPad 上打开 TetherXDR' : 'Open TetherXDR on iPad') :
     (lang === 'zh' ? '插线自动连接' : 'Connect a USB cable');
   document.getElementById('lCap').textContent = t.capture_ms.toFixed(1);
@@ -302,6 +406,8 @@ window.updateTelemetry = function(t) {
     lb.scrollTop = lb.scrollHeight;
   }
 };
+document.addEventListener('DOMContentLoaded', updateResolutionInfo);
 </script>
+  <dialog id="resolutionDialog" aria-labelledby="resolutionTitle"><h3 id="resolutionTitle">可选分辨率与带宽参考 / Resolution & bandwidth reference</h3><div id="resolutionBody"></div><button class="btn" onclick="document.getElementById('resolutionDialog').close()" data-i18n="b_close">关闭</button></dialog>
 </body>
 </html>

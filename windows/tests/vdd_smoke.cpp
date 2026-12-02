@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -67,6 +68,21 @@ bool SameTopology(const std::vector<ActiveDisplayState>& a, const std::vector<Ac
     return true;
 }
 
+bool IsMttVdd(const ActiveDisplayState& display) {
+    return CompareStringOrdinal(display.deviceId.c_str(), static_cast<int>(display.deviceId.size()),
+                                L"Root\\MttVDD", -1, TRUE) == CSTR_EQUAL;
+}
+
+bool SamePhysicalDisplays(const std::vector<ActiveDisplayState>& before,
+                          const std::vector<ActiveDisplayState>& during) {
+    std::vector<ActiveDisplayState> beforePhysical, duringPhysical;
+    std::copy_if(before.begin(), before.end(), std::back_inserter(beforePhysical),
+                 [](const auto& d) { return !IsMttVdd(d); });
+    std::copy_if(during.begin(), during.end(), std::back_inserter(duringPhysical),
+                 [](const auto& d) { return !IsMttVdd(d); });
+    return SameTopology(beforePhysical, duringPhysical);
+}
+
 void PrintDisplays(const wchar_t* heading, const std::vector<ActiveDisplayState>& displays) {
     std::wcout << heading << L" (" << displays.size() << L" active display(s)):\n";
     for (const auto& d : displays) {
@@ -90,6 +106,12 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (!manager.IsPipeWritable()) {
         std::wcerr << L"The MttVDD control pipe did not accept a harmless PING write.\n";
+        return 4;
+    }
+    std::wstring vddInstanceId;
+    DWORD vddProblemCode = 0;
+    if (!manager.GetDriverDeviceInfo(vddInstanceId, vddProblemCode) || vddProblemCode != 0) {
+        std::wcerr << L"Cannot identify a healthy MttVDD PnP instance for topology isolation.\n";
         return 4;
     }
     if (manager.PingPipe()) {
@@ -124,6 +146,13 @@ int wmain(int argc, wchar_t** argv) {
         std::wcerr << L"MttVDD activation failed.\n";
     }
 
+    const auto during = CaptureActiveDisplays();
+    const bool physicalDisplaysPreserved = SamePhysicalDisplays(before, during);
+    if (!physicalDisplaysPreserved) {
+        std::wcerr << L"VDD activation changed a non-MttVDD display or re-enabled a previously disconnected display.\n";
+        PrintDisplays(L"During activation", during);
+    }
+
     // Always restore even when activation returned an unexpected mode.
     const bool restored = manager.DeactivateVirtualDisplay();
     const auto after = CaptureActiveDisplays();
@@ -132,7 +161,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!topologyRestored) std::wcerr << L"Active display topology or mode differs from the pre-test snapshot.\n";
     if (!restored) std::wcerr << L"VddManager reported an error while restoring prior driver/topology state.\n";
 
-    const bool passed = activationValid && restored && topologyRestored;
+    const bool passed = activationValid && physicalDisplaysPreserved && restored && topologyRestored;
     std::wcout << (passed ? L"VDD lifecycle smoke test PASSED.\n" : L"VDD lifecycle smoke test FAILED.\n");
     return passed ? 0 : 1;
 }

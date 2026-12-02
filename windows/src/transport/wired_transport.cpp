@@ -1,6 +1,7 @@
 #include "transport/wired_transport.h"
 #include "transport/usbmux_client.h"
 #include "core/clock.h"
+#include "core/usb_link_diagnostic.h"
 #include "core/logger.h"
 
 #include <ws2tcpip.h>
@@ -77,6 +78,43 @@ SOCKET WiredTransport::TryConnectTcpWithTimeout(const std::string& ip, uint16_t 
     return s;
 }
 
+// Identify the specific transmitting interface of this established direct IPv4 socket.
+bool QueryNicLinkRate(uint32_t interfaceIndex, uint32_t& rateMbps) {
+    rateMbps = 0;
+    if (interfaceIndex == 0) return false;
+    MIB_IF_ROW2 row{};
+    row.InterfaceIndex = interfaceIndex;
+    if (GetIfEntry2(&row) != NO_ERROR || row.OperStatus != IfOperStatusUp ||
+        row.TransmitLinkSpeed == 0 || row.TransmitLinkSpeed == UINT64_MAX) return false;
+    const uint64_t mbps = row.TransmitLinkSpeed / 1000000ULL;
+    if (mbps == 0 || mbps > UINT32_MAX) return false;
+    rateMbps = static_cast<uint32_t>(mbps);
+    return true;
+}
+
+static ULONG LocalEthernetIndex(SOCKET s) {
+    sockaddr_in local{};
+    int len = sizeof(local);
+    if (getsockname(s, reinterpret_cast<sockaddr*>(&local), &len) != 0 || local.sin_family != AF_INET) return 0;
+    ULONG size = 0;
+    constexpr ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    if (GetAdaptersAddresses(AF_INET, flags, nullptr, nullptr, &size) != ERROR_BUFFER_OVERFLOW) return 0;
+    std::vector<uint8_t> storage(size);
+    auto adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data());
+    if (GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size) != NO_ERROR) return 0;
+    ULONG index = 0;
+    for (auto* a = adapters; a; a = a->Next) {
+        if (a->OperStatus != IfOperStatusUp || a->IfType != IF_TYPE_ETHERNET_CSMACD) continue;
+        for (auto* u = a->FirstUnicastAddress; u; u = u->Next) {
+            const auto addr = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+            if (!addr || addr->sin_family != AF_INET || addr->sin_addr.s_addr != local.sin_addr.s_addr) continue;
+            if (index && index != a->IfIndex) return 0;
+            index = a->IfIndex;
+        }
+    }
+    return index;
+}
+
 SOCKET WiredTransport::TryConnectWiredNic(const std::string& manualIp, uint16_t port) {
     if (!manualIp.empty()) {
         return TryConnectTcpWithTimeout(manualIp, port, 120);
@@ -139,6 +177,7 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
         s = TryConnectWiredNic(cfg.wired_nic_ip, cfg.tcp_port);
         if (s != INVALID_SOCKET) {
             outActiveTransport = "Wired NIC";
+            active_nic_index_.store(LocalEthernetIndex(s));
         }
     }
 
@@ -172,6 +211,7 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
 void WiredTransport::Disconnect() {
     std::lock_guard<std::mutex> lifecycle(lifecycle_mu_);
     bool wasConnected = connected_.exchange(false);
+    active_nic_index_.store(0);
     {
         std::lock_guard<std::mutex> sendLock(send_mu_);
         if (sock_ != INVALID_SOCKET) {

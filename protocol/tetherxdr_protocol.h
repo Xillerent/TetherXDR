@@ -259,6 +259,12 @@ struct ClientCadenceStats {
 };
 static_assert(sizeof(ClientCadenceStats) == 13);
 
+// Optional build 8 tail following ClientCadenceStats (41-byte ClientStats).
+struct ClientDecodeQueueStats {
+    uint32_t mean_wait_us; // Mean decode-enqueue to render-start wait for committed video in the HUD window
+};
+static_assert(sizeof(ClientDecodeQueueStats) == 4, "ClientDecodeQueueStats must be 4 bytes");
+
 struct SetupStatusPayload { uint32_t stage; uint32_t windows_problem_code; };
 static_assert(sizeof(SetupStatusPayload) == 8);
 

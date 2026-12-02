@@ -1,0 +1,302 @@
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+
+namespace tetherxdr {
+
+static constexpr uint32_t kProtocolMagic   = 0x52445854u; // "TXDR" little-endian
+static constexpr uint16_t kProtocolVersion = 0x0001u;
+static constexpr uint16_t kDefaultTcpPort  = 27420u;      // Fixed iPad local listener port for usbmuxd & wired TCP
+static constexpr uint16_t kDefaultUdpPort  = 27421u;      // Optional direct wired NIC UDP port
+
+enum class PacketType : uint16_t {
+    HelloReq      = 0x0001, // Client -> Host
+    HelloAck      = 0x0002, // Host -> Client
+    ConfigUpdate  = 0x0003, // Bidirectional live parameter switch
+    Ping          = 0x0004, // Host -> Client clock sync / RTT
+    Pong          = 0x0005, // Client -> Host clock sync reply
+
+    VideoFrame    = 0x0010, // Host -> Client encoded frame (HEVC/AV1)
+    KeyframeReq   = 0x0011, // Client -> Host request immediate IDR
+
+    AudioPacket   = 0x0020, // Host -> Client 48kHz PCM / Opus
+
+    InputPen      = 0x0030, // Client -> Host Apple Pencil Pro 240Hz event
+    InputTouch    = 0x0031, // Client -> Host multi-touch batch
+
+    ClientStats   = 0x0040, // Client -> Host decode/render telemetry
+    SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
+    DisplayState  = 0x0050, // Host -> Client active/sleep/idle-OLED state
+    LinkDiagnostics = 0x0051, // Optional v1 extension; older peers may ignore
+};
+
+enum class VideoCodec : uint8_t {
+    Hevc8Bit  = 1,
+    Hevc10Bit = 2,
+    Av110Bit  = 3,
+};
+
+enum class ChromaMode : uint8_t {
+    Yuv420            = 0, // Standard single-stream 4:2:0 (fastest, lowest latency)
+    DualHw444BaseY    = 1, // Plane 0 of Dual-Stream HW 4:4:4 (full-res Y + 4:2:0 fallback UV)
+    DualHw444ChromaUV = 2, // Plane 1 of Dual-Stream HW 4:4:4 (stacked full-res Cb + Cr in Y plane)
+    SingleStream444   = 3, // Experimental single-stream HEVC 4:4:4
+};
+
+enum class ColorSpace : uint8_t {
+    SrgbRec709    = 0,
+    DisplayP3Sdr  = 1,
+    Bt2020PqHdr10 = 2,
+};
+
+enum class TransportMode : uint8_t {
+    Auto       = 0, // Prefer direct wired NIC, fallback to usbmuxd USB tunnel
+    UsbMuxOnly = 1, // Force usbmuxd (127.0.0.1:27015)
+    WiredNic   = 2, // Force direct wired Ethernet / Thunderbolt Bridge IP
+};
+
+enum VideoFrameFlags : uint8_t {
+    kVideoFlagKeyframe   = 1u << 0,
+    kVideoFlagHasConfig  = 1u << 1, // Contains VPS/SPS/PPS
+    kVideoFlagFullRange  = 1u << 2,
+    kVideoFlagPairEnd    = 1u << 3, // Marks the final plane of a frame_id (ready to present)
+};
+
+enum class DisplayPowerState : uint8_t {
+    Active          = 0,
+    PcLockedOrSleep = 1,
+    IdleOledBlack   = 2,
+    Disconnecting   = 3,
+};
+
+enum class PenEventState : uint16_t {
+    Hover  = 0,
+    Down   = 1,
+    Move   = 2,
+    Up     = 3,
+    Cancel = 4,
+    Leave  = 5,
+};
+
+enum PenButtonFlags : uint16_t {
+    kPenFlagBarrel    = 1u << 0,
+    kPenFlagEraser    = 1u << 1,
+    kPenFlagSqueeze   = 1u << 2,
+    kPenFlagDoubleTap = 1u << 3,
+};
+
+enum ClientOutputFlags : uint16_t {
+    kClientOutputDecoded10Bit = 1u << 0, // Presented decoded pixel buffer uses 10-bit format
+    kClientOutputP3Metadata   = 1u << 1, // Presented pixel buffer carries P3/PQ wide-gamut primaries
+    kClientOutputChroma444    = 1u << 2, // Presented shader used the paired dual-stream chroma plane
+};
+
+enum class OutputVerdictState : uint8_t { Insufficient = 0, Limited = 1, Full = 2 };
+enum OutputVerdictReason : uint16_t {
+    kVerdictResolution = 1u << 0,
+    kVerdictRefresh    = 1u << 1,
+    kVerdictHostFps    = 1u << 2,
+    kVerdictClientFps  = 1u << 3,
+    kVerdictBitDepth   = 1u << 4,
+    kVerdictGamut      = 1u << 5,
+    kVerdictChroma     = 1u << 6,
+    kVerdictLinkRate   = 1u << 7,
+};
+
+enum class PenActionCode : uint32_t {
+    None        = 0,
+    ToggleEraser = 1,
+    RightClick  = 2,
+    Undo        = 3,
+    Eyedropper  = 4,
+    Redo        = 5,
+};
+
+#pragma pack(push, 1)
+
+struct PacketHeader {
+    uint32_t magic;        // kProtocolMagic
+    uint16_t version;      // kProtocolVersion
+    uint16_t type;         // PacketType
+    uint32_t flags;        // General flags
+    uint32_t payload_size; // Payload byte count after this 32-byte header
+    uint64_t seq_id;       // Monotonic packet sequence ID
+    uint64_t timestamp_us; // Sender monotonic timestamp (microseconds)
+};
+static_assert(sizeof(PacketHeader) == 32, "PacketHeader must be 32 bytes");
+
+struct HelloReqPayload {
+    uint16_t native_width;       // 2420
+    uint16_t native_height;      // 1668
+    uint16_t max_refresh_hz;     // 120
+    uint16_t scale_x100;         // 200 (2.0x)
+    uint32_t capability_flags;   // bit0=HEVC10, bit1=AV1_10, bit2=DUAL_444, bit3=EDR_HDR, bit4=PENCIL_PRO, bit5=AUDIO_PCM
+    uint32_t edr_headroom_x100;  // e.g. 160 = 1.6x or 1600 nits hint
+    char     device_name[64];    // UTF-8 e.g. "iPad Pro 11 (M4)"
+};
+static_assert(sizeof(HelloReqPayload) == 80, "HelloReqPayload must be 80 bytes");
+
+struct HelloAckPayload {
+    uint16_t stream_width;
+    uint16_t stream_height;
+    uint16_t refresh_hz;
+    uint8_t  codec;              // VideoCodec
+    uint8_t  chroma_mode;        // 0=420, 1=Dual444, 3=Single444
+    uint8_t  color_space;        // ColorSpace
+    uint8_t  audio_enabled;      // 0 or 1
+    uint8_t  transport_active;   // 1=usbmuxd, 2=wired_nic
+    uint8_t  reserved0;
+    uint32_t target_bitrate_kbps;
+    uint64_t host_time_us;       // Host monotonic baseline for clock sync
+};
+static_assert(sizeof(HelloAckPayload) == 24, "HelloAckPayload must be 24 bytes");
+
+struct ConfigUpdatePayload {
+    uint16_t width;
+    uint16_t height;
+    uint16_t refresh_hz;
+    uint8_t  codec;
+    uint8_t  chroma_mode;
+    uint8_t  color_space;
+    uint8_t  audio_enabled;
+    uint8_t  oled_protect_enabled;
+    uint8_t  mirror_mode;
+    uint32_t target_bitrate_kbps;
+};
+static_assert(sizeof(ConfigUpdatePayload) == 16, "ConfigUpdatePayload must be 16 bytes");
+
+struct PingPongPayload {
+    uint64_t host_send_us;
+    uint64_t client_recv_us;
+    uint64_t client_send_us;
+};
+static_assert(sizeof(PingPongPayload) == 24, "PingPongPayload must be 24 bytes");
+
+struct VideoFrameMeta {
+    uint32_t frame_id;
+    uint16_t width;
+    uint16_t height;
+    uint8_t  codec;              // VideoCodec
+    uint8_t  chroma_mode;        // ChromaMode
+    uint8_t  color_space;        // ColorSpace
+    uint8_t  flags;              // VideoFrameFlags
+    uint32_t capture_us;         // Host DXGI acquire time (us)
+    uint32_t convert_us;         // Host D3D11 compute time (us)
+    uint32_t encode_us;          // Host NVENC encode time (us)
+    uint64_t capture_qpc_us;     // Host monotonic time at capture
+    uint64_t send_qpc_us;        // Host monotonic time right before send()
+    uint32_t bitrate_kbps;       // Instantaneous measured bitrate
+    uint32_t reserved;
+};
+static_assert(sizeof(VideoFrameMeta) == 48, "VideoFrameMeta must be 48 bytes");
+
+struct AudioPacketMeta {
+    uint32_t sample_rate;        // 48000
+    uint16_t channels;           // 2
+    uint16_t bits_per_sample;    // 16
+    uint8_t  codec;              // 0=Raw PCM, 1=Opus
+    uint8_t  flags;
+    uint16_t frame_samples;      // e.g. 240 (5ms) or 480 (10ms)
+    uint32_t sequence;
+};
+static_assert(sizeof(AudioPacketMeta) == 16, "AudioPacketMeta must be 16 bytes");
+
+struct PenEventPayload {
+    float    norm_x;             // [0.0, 1.0] mapped to virtual monitor
+    float    norm_y;             // [0.0, 1.0] mapped to virtual monitor
+    float    pressure;           // [0.0, 1.0]
+    float    tilt_x_deg;         // [-90, +90]
+    float    tilt_y_deg;         // [-90, +90]
+    float    roll_deg;           // [0, 360) Apple Pencil Pro barrel roll
+    float    hover_z;            // [0.0, 1.0]
+    uint16_t state;              // PenEventState
+    uint16_t buttons;            // PenButtonFlags
+    uint32_t action_code;        // PenActionCode
+    uint32_t reserved;
+};
+static_assert(sizeof(PenEventPayload) == 40, "PenEventPayload must be 40 bytes");
+
+struct TouchPoint {
+    uint32_t pointer_id;
+    uint16_t state;              // 1=Down, 2=Move, 3=Up, 4=Cancel
+    uint16_t reserved;
+    float    norm_x;
+    float    norm_y;
+    float    radius_x;
+    float    radius_y;
+    float    pressure;
+};
+static_assert(sizeof(TouchPoint) == 28, "TouchPoint must be 28 bytes");
+
+struct TouchBatchHeader {
+    uint8_t  count;              // 0..10
+    uint8_t  palm_rejected;      // 1 if pencil active and palm suppressed
+    uint16_t reserved;
+};
+static_assert(sizeof(TouchBatchHeader) == 4, "TouchBatchHeader must be 4 bytes");
+
+struct ClientStatsPayload {
+    float    fps;
+    uint32_t decode_us;
+    uint32_t render_us;
+    uint32_t transfer_us;
+    uint32_t dropped_frames;
+    uint8_t  decoder_is_hw;      // 1=VideoToolbox Hardware, 0=Software fallback
+    uint8_t  thermal_state;      // ProcessInfo.ThermalState 0..3
+    uint16_t output_flags;       // ClientOutputFlags: evidence from actually presented pixel buffers
+    uint16_t output_width;       // Decoded pixel buffer width; 0 means not reported (legacy peer)
+    uint16_t output_height;      // Decoded pixel buffer height; 0 means not reported
+};
+static_assert(sizeof(ClientStatsPayload) == 28, "ClientStatsPayload must be 28 bytes");
+
+// Optional build 7 tail following the 28-byte ClientStatsPayload.
+struct ClientCadenceStats {
+    float vsync_hz;
+    float decoded_fps;       // Complete single frames or matched dual pairs
+    float submitted_fps;     // Video drawables committed for presentation
+    uint8_t low_power_mode;
+};
+static_assert(sizeof(ClientCadenceStats) == 13);
+
+// Optional build 8 tail following ClientCadenceStats (41-byte ClientStats).
+struct ClientDecodeQueueStats {
+    uint32_t mean_wait_us; // Mean decode-enqueue to render-start wait for committed video in the HUD window
+};
+static_assert(sizeof(ClientDecodeQueueStats) == 4, "ClientDecodeQueueStats must be 4 bytes");
+
+struct SetupStatusPayload { uint32_t stage; uint32_t windows_problem_code; };
+static_assert(sizeof(SetupStatusPayload) == 8);
+
+struct LinkDiagnosticsPayload {
+    uint8_t  transport_active;          // 1=usbmuxd TCP tunnel, 2=direct wired NIC
+    uint8_t  negotiated_rate_state;     // 0=unavailable; 1=exact; 2=lower bound only
+    uint8_t  physical_capability_known; // 0=not measured/identified; 1=physical_rate_mbps is valid
+    uint8_t  codec;
+    uint16_t stream_width;
+    uint16_t stream_height;
+    uint16_t refresh_hz;                // configured stream cadence, not measured FPS
+    uint8_t  color_space;
+    uint8_t  chroma_mode;
+    uint32_t target_bitrate_kbps;       // encoder target, not link speed
+    uint32_t measured_payload_kbps;     // app payload goodput over the sample window
+    uint32_t link_rate_mbps;            // valid only when negotiated_rate_known
+    uint32_t physical_rate_mbps;        // valid only when physical_capability_known
+    float    host_output_fps;           // encoded frames / sample window
+    uint8_t  verdict_state;             // optional v1 extension: OutputVerdictState
+    uint8_t  reserved_verdict;
+    uint16_t verdict_reasons;           // optional v1 extension: OutputVerdictReason mask
+};
+static_assert(offsetof(LinkDiagnosticsPayload, verdict_state) == 32, "LinkDiagnosticsPayload v1 prefix must stay 32 bytes");
+static_assert(sizeof(LinkDiagnosticsPayload) == 36, "LinkDiagnosticsPayload with verdict must be 36 bytes");
+
+struct DisplayStatePayload {
+    uint8_t  state;              // DisplayPowerState
+    uint8_t  reserved[3];
+    uint32_t idle_seconds;
+};
+static_assert(sizeof(DisplayStatePayload) == 8, "DisplayStatePayload must be 8 bytes");
+
+#pragma pack(pop)
+
+} // namespace tetherxdr

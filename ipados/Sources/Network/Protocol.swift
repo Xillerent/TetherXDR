@@ -17,7 +17,7 @@ enum TxdrProtocol {
     static let penEventSize = 40
     static let touchBatchHeaderSize = 4
     static let touchPointSize = 28
-    static let clientStatsSize = 41
+    static let clientStatsSize = 45
     static let displayStateSize = 8
     static let linkDiagnosticsSize = 32
 }
@@ -331,6 +331,7 @@ struct TxdrClientStats {
     var decodedFps: Float
     var submittedFps: Float
     var lowPowerMode: Bool
+    var queueWaitUs: UInt32
 
     func encode() -> Data {
         var d = Data(capacity: TxdrProtocol.clientStatsSize)
@@ -348,6 +349,7 @@ struct TxdrClientStats {
         d.appendLE(decodedFps.bitPattern)
         d.appendLE(submittedFps.bitPattern)
         d.append(lowPowerMode ? 1 : 0)
+        d.appendLE(queueWaitUs)
         return d
     }
 }

@@ -61,6 +61,8 @@ struct LiveTelemetry {
     bool has_client_stats = false;
     bool has_client_cadence = false;
     ClientCadenceStats client_cadence{};
+    bool has_client_decode_queue_wait = false;
+    uint32_t client_decode_queue_wait_us = 0;
     uint8_t client_thermal_state = 0;
     bool client_hw_decode = false;
     uint16_t client_output_flags = 0;

@@ -97,7 +97,7 @@
   <div class="header">
     <div class="brand">
       <div class="title">
-        <h1>TetherXDR <span style="font-size:11px;color:var(--accent);font-weight:600;">v0.1.0-alpha.7</span></h1>
+        <h1>TetherXDR <span style="font-size:11px;color:var(--accent);font-weight:600;">v0.1.0-alpha.8</span></h1>
         <p id="subtitle">11 英寸 iPad Pro M4 · 2420×1668 @ 120Hz 有线扩展屏</p>
       </div>
     </div>
@@ -208,7 +208,8 @@
       <div class="lat-chip"><span data-i18n="lat_enc">NVENC编码</span>: <b id="lEnc">0.0</b> ms</div>
       <div class="lat-chip"><span data-i18n="lat_net">有线传输</span>: <b id="lNet">0.0</b> ms</div>
       <div class="lat-chip"><span data-i18n="lat_dec">iPad解码</span>: <b id="lDec">0.0</b> ms</div>
-      <div class="lat-chip"><span data-i18n="lat_ren">Metal渲染</span>: <b id="lRen">0.0</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_queue">解码队列</span>: <b id="lQueue">—</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_ren">Drawable呈现延迟</span>: <b id="lRen">0.0</b> ms</div>
     </div>
     <div class="footer-actions">
       <button class="btn primary" onclick="sendAction('reconnect')" data-i18n="b_reconn">立即重新探测连接</button>
@@ -236,7 +237,7 @@ const dict = {
     l_audio:'低延迟有线音频（48kHz PCM）', s_audio:'可选：将 Windows 声音 0 编解码延迟传至 iPad 四扬声器',
     l_pen:'Apple Pencil Pro + 10 指触控注入', s_pen:'笔压 / 倾斜 / 笔身旋转 / 悬停 -> Windows Ink',
     l_oled:'串联 OLED 防烧屏保护', s_oled:'锁屏/休眠/静止超时自动切纯黑像素熄灭',
-    lat_cap:'采集', lat_conv:'GPU转换', lat_enc:'NVENC编码', lat_net:'有线传输', lat_dec:'iPad解码', lat_ren:'Metal渲染',
+    lat_cap:'采集', lat_conv:'GPU转换', lat_enc:'NVENC编码', lat_net:'有线传输', lat_dec:'iPad解码', lat_queue:'解码队列等待', lat_ren:'Drawable呈现延迟',
     b_repair:'重启虚拟显示驱动', b_reconn:'立即重新探测连接', b_vdd:'安装/配置虚拟显示驱动', b_docs:'打开文档与排错目录', b_close:'关闭',
     d_protocol:'协议通道', d_phy:'协商链路速率', d_cable:'线材物理能力', d_stream:'压缩码流与输出'
   },
@@ -254,7 +255,7 @@ const dict = {
     l_audio:'Low-Latency Wired Audio (48kHz PCM)', s_audio:'Optional 0ms codec delay audio to iPad quad speakers',
     l_pen:'Apple Pencil Pro + 10-Finger Touch', s_pen:'Pressure / Tilt / Barrel Roll / Hover -> Windows Ink',
     l_oled:'Tandem OLED Burn-In Care', s_oled:'Pure black pixel-off on PC sleep/lock/idle',
-    lat_cap:'Capture', lat_conv:'GPU Conv', lat_enc:'NVENC', lat_net:'Wired', lat_dec:'Decode', lat_ren:'Metal',
+    lat_cap:'Capture', lat_conv:'GPU Conv', lat_enc:'NVENC', lat_net:'Wired', lat_dec:'Decode', lat_queue:'Decode queue wait', lat_ren:'Drawable present latency',
     b_repair:'Restart virtual display driver', b_reconn:'Reconnect Now', b_vdd:'Install / Configure VDD', b_docs:'Open Docs & Troubleshooting', b_close:'Close',
     d_protocol:'Protocol path', d_phy:'Negotiated link rate', d_cable:'Cable physical capability', d_stream:'Compressed stream & output'
   }
@@ -370,7 +371,7 @@ window.updateTelemetry = function(t) {
     (t.status_text === 'Waiting for iPad handshake' ? (lang === 'zh' ? '等待握手' : 'Waiting for handshake') : waiting);
   document.getElementById('mFps').textContent = t.fps.toFixed(0);
   document.getElementById('mMode').textContent = `${t.active_width}×${t.active_height} @ ${t.active_hz}Hz`;
-  const tot = t.capture_ms + t.convert_ms + t.encode_ms + t.transfer_ms + t.decode_ms + t.render_ms;
+  const tot = t.capture_ms + t.convert_ms + t.encode_ms + t.transfer_ms + t.decode_ms + t.render_ms + (t.has_client_decode_queue_wait ? t.client_decode_queue_wait_ms : 0);
   document.getElementById('mTot').textContent = t.has_client_stats ? `${tot.toFixed(1)} ms` : '-- ms';
   document.getElementById('mDec').textContent = t.has_client_stats ? (t.client_hw_decode ? 'HW VideoToolbox' : 'SW Fallback') : '—';
   document.getElementById('mBw').textContent = `${t.bitrate_mbps.toFixed(0)} Mbps`;
@@ -399,6 +400,7 @@ window.updateTelemetry = function(t) {
   document.getElementById('lEnc').textContent = t.encode_ms.toFixed(1);
   document.getElementById('lNet').textContent = t.transfer_ms.toFixed(1);
   document.getElementById('lDec').textContent = t.decode_ms.toFixed(1);
+  document.getElementById('lQueue').textContent = t.has_client_decode_queue_wait ? t.client_decode_queue_wait_ms.toFixed(1) : '—';
   document.getElementById('lRen').textContent = t.render_ms.toFixed(1);
   if (t.logs && t.logs.length) {
     const lb = document.getElementById('logBox');

@@ -319,6 +319,8 @@ void WebViewWindow::PushTelemetryToUi() {
         << "\"transfer_ms\":" << t.transfer_ms << ","
         << "\"decode_ms\":" << t.decode_ms << ","
         << "\"render_ms\":" << t.render_ms << ","
+        << "\"has_client_decode_queue_wait\":" << (t.has_client_decode_queue_wait ? "true" : "false") << ","
+        << "\"client_decode_queue_wait_ms\":" << (static_cast<double>(t.client_decode_queue_wait_us) / 1000.0) << ","
         << "\"has_client_stats\":" << (t.has_client_stats ? "true" : "false") << ","
         << "\"client_hw_decode\":" << (t.client_hw_decode ? "true" : "false") << ","
         << "\"has_client_output_metadata\":" << (t.has_client_output_metadata ? "true" : "false") << ","

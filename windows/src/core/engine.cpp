@@ -224,6 +224,13 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             if (telemetry_.has_client_cadence) {
                 std::memcpy(&telemetry_.client_cadence, payload.data() + sizeof(st), sizeof(ClientCadenceStats));
             }
+            telemetry_.has_client_decode_queue_wait = payload.size() >= sizeof(st) + sizeof(ClientCadenceStats) + sizeof(ClientDecodeQueueStats);
+            telemetry_.client_decode_queue_wait_us = 0;
+            if (telemetry_.has_client_decode_queue_wait) {
+                ClientDecodeQueueStats queueStats{};
+                std::memcpy(&queueStats, payload.data() + sizeof(st) + sizeof(ClientCadenceStats), sizeof(queueStats));
+                telemetry_.client_decode_queue_wait_us = queueStats.mean_wait_us;
+            }
             telemetry_.dropped_frames = st.dropped_frames;
             telemetry_.client_output_flags = st.output_flags;
             if (payload.size() >= sizeof(ClientStatsPayload)) {
@@ -524,6 +531,9 @@ void TetherEngine::MainLoop() {
                         " send_ms=" + std::to_string(sendUsWindow / divisor) +
                         " decode_ms=" + std::to_string(telemetry_.decode_ms) +
                         " render_ms=" + std::to_string(telemetry_.render_ms) +
+                        (telemetry_.has_client_decode_queue_wait
+                            ? " queue_ms=" + std::to_string(static_cast<double>(telemetry_.client_decode_queue_wait_us) / 1000.0)
+                            : "") +
                         " mbps=" + std::to_string(telemetry_.bitrate_mbps) +
                         (telemetry_.has_client_cadence
                             ? " vsync_hz=" + std::to_string(telemetry_.client_cadence.vsync_hz) +

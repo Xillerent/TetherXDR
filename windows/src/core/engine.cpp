@@ -6,6 +6,48 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <thread>
+
+namespace {
+using SteadyClock = std::chrono::steady_clock;
+
+class FrameDeadlineWaiter {
+public:
+    FrameDeadlineWaiter() {
+        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (Windows 10 1803+).
+        timer_ = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002UL,
+                                        TIMER_MODIFY_STATE | SYNCHRONIZE);
+    }
+
+    ~FrameDeadlineWaiter() {
+        if (timer_) CloseHandle(timer_);
+    }
+
+    void WaitUntil(SteadyClock::time_point deadline) const {
+        if (!timer_) {
+            std::this_thread::sleep_until(deadline);
+            return;
+        }
+
+        while (true) {
+            const auto remaining = deadline - SteadyClock::now();
+            if (remaining <= SteadyClock::duration::zero()) return;
+
+            const auto remainingNs = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count();
+            LARGE_INTEGER dueTime{};
+            dueTime.QuadPart = -((remainingNs + 99) / 100); // Relative time in 100ns units, rounded up.
+            if (!SetWaitableTimer(timer_, &dueTime, 0, nullptr, nullptr, FALSE) ||
+                WaitForSingleObject(timer_, INFINITE) != WAIT_OBJECT_0) {
+                std::this_thread::sleep_until(deadline);
+                return;
+            }
+        }
+    }
+
+private:
+    HANDLE timer_ = nullptr;
+};
+} // namespace
 
 namespace tetherxdr {
 
@@ -255,6 +297,9 @@ void TetherEngine::MainLoop() {
     CapturedGpuFrame lastFrame{}; // Textures belong to the current capture pipeline.
     AppConfig streamConfig;
     bool firstFrameSent = false;
+    FrameDeadlineWaiter frameWaiter;
+    SteadyClock::time_point nextCaptureDeadline{};
+    SteadyClock::duration framePeriod{};
 
     while (running_.load()) {
         if (reconnect_requested_.exchange(false) || !transport_.IsConnected()) {
@@ -312,6 +357,10 @@ void TetherEngine::MainLoop() {
             bwWindowStartUs = MonotonicClock::NowMicros();
             streamConfig = GetConfig();
             const auto& cfg = streamConfig;
+            const uint16_t targetFps = std::max<uint16_t>(1, cfg.refresh_hz);
+            framePeriod = std::chrono::ceil<SteadyClock::duration>(
+                std::chrono::duration<double>(1.0 / targetFps));
+            nextCaptureDeadline = SteadyClock::now();
             if (!StartStreamingPipeline(cfg)) {
                 transport_.Disconnect();
                 StopStreamingPipeline();
@@ -369,6 +418,11 @@ void TetherEngine::MainLoop() {
             Sleep(100);
             continue;
         }
+
+        frameWaiter.WaitUntil(nextCaptureDeadline);
+        // Schedule from the actual wake time. Late work skips missed slots instead
+        // of encoding a burst to catch up with stale capture notifications.
+        nextCaptureDeadline = SteadyClock::now() + framePeriod;
 
         CapturedGpuFrame gpuFrame{};
         int capStatus = capture_.AcquireAndConvertFrame(8, gpuFrame); // 8ms cadence for 120Hz

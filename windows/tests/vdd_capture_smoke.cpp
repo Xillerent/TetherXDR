@@ -92,6 +92,74 @@ bool IsIsolatedVirtualRect(const MonitorTargetInfo& target) {
     return true;
 }
 
+bool VerifyDesktopPattern(HWND window, int frameIndex, int attempts = 1) {
+    if (!IsWindow(window) || !IsWindowVisible(window)) {
+        std::cerr << "Pattern window is not actually visible.\n";
+        return false;
+    }
+    RECT client{};
+    POINT origin{0, 0};
+    if (!GetClientRect(window, &client) || !ClientToScreen(window, &origin)) return false;
+    const int width = client.right - client.left;
+    const int height = client.bottom - client.top;
+    if (width <= 0 || height <= 220) return false;
+
+    HDC desktop = GetDC(nullptr);
+    if (!desktop) {
+        std::cerr << "Could not read desktop pixels for the virtual-output check.\n";
+        return false;
+    }
+    bool valid = false;
+    COLORREF actualMarker = CLR_INVALID;
+    COLORREF actualBar = CLR_INVALID;
+    size_t failedBar = kBars.size();
+    for (int attempt = 0; attempt < attempts && !valid; ++attempt) {
+        valid = true;
+        failedBar = kBars.size();
+        for (size_t i = 0; i < kBars.size(); ++i) {
+            const int x = static_cast<int>((static_cast<int64_t>(2 * i + 1) * width) / (2 * kBars.size()));
+            const COLORREF actual = GetPixel(desktop, origin.x + x, origin.y + height / 2);
+            const COLORREF expected = kBars[i];
+            if (actual == CLR_INVALID ||
+                std::abs(static_cast<int>(GetRValue(actual)) - GetRValue(expected)) > 32 ||
+                std::abs(static_cast<int>(GetGValue(actual)) - GetGValue(expected)) > 32 ||
+                std::abs(static_cast<int>(GetBValue(actual)) - GetBValue(expected)) > 32) {
+                failedBar = i;
+                actualBar = actual;
+                valid = false;
+                break;
+            }
+        }
+        const int markerX = 60 + (frameIndex * 185) % (width - 180) + 40;
+        actualMarker = GetPixel(desktop, origin.x + markerX, origin.y + 190);
+        if (actualMarker == CLR_INVALID ||
+            std::abs(static_cast<int>(GetRValue(actualMarker)) - 255) > 32 ||
+            std::abs(static_cast<int>(GetGValue(actualMarker)) - 128) > 32 ||
+            std::abs(static_cast<int>(GetBValue(actualMarker)) - 0) > 32) {
+            valid = false;
+        }
+        if (!valid && attempt + 1 < attempts) Sleep(10);
+    }
+    ReleaseDC(nullptr, desktop);
+    if (!valid) {
+        std::cerr << "Desktop pixel verification failed for frame " << frameIndex;
+        if (failedBar < kBars.size()) {
+            std::cerr << "; bar " << failedBar << " RGB=";
+            if (actualBar == CLR_INVALID) std::cerr << "invalid";
+            else std::cerr << static_cast<int>(GetRValue(actualBar)) << ','
+                           << static_cast<int>(GetGValue(actualBar)) << ','
+                           << static_cast<int>(GetBValue(actualBar));
+        }
+        std::cerr << "; marker RGB=";
+        if (actualMarker == CLR_INVALID) std::cerr << "invalid";
+        else std::cerr << static_cast<int>(GetRValue(actualMarker)) << ','
+                       << static_cast<int>(GetGValue(actualMarker)) << ','
+                       << static_cast<int>(GetBValue(actualMarker));
+        std::cerr << ".\n";
+    }
+    return valid;
+}
+
 struct LiveCleanup {
     VddManager& manager;
     HWND window = nullptr;
@@ -134,8 +202,15 @@ bool CreateBarsWindow(const MonitorTargetInfo& target, HWND& outWindow) {
         return false;
     }
     SetWindowPos(window, HWND_TOPMOST, target.desktop_rect.left, target.desktop_rect.top, width, height,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                 SWP_NOACTIVATE);
+    // The first ShowWindow call can be overridden by the process startup show state.
     ShowWindow(window, SW_SHOWNOACTIVATE);
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    if (!IsWindowVisible(window)) {
+        std::wcerr << L"Pattern window remained hidden after two ShowWindow calls.\n";
+        DestroyWindow(window);
+        return false;
+    }
     UpdateWindow(window);
     outWindow = window;
     RECT actual{};
@@ -145,13 +220,14 @@ bool CreateBarsWindow(const MonitorTargetInfo& target, HWND& outWindow) {
         std::wcerr << L"Pattern window does not exactly cover the verified MttVDD output.\n";
         return false;
     }
+    if (!VerifyDesktopPattern(window, 0, 40)) return false;
     return true;
 }
 
 bool SetPatternFrame(HWND window, int frameIndex) {
     g_patternFrame = frameIndex;
     if (!InvalidateRect(window, nullptr, FALSE) || !UpdateWindow(window)) return false;
-    return true;
+    return IsWindowVisible(window) != FALSE;
 }
 
 bool PumpWindowMessages();
@@ -364,6 +440,9 @@ bool RunMotionSample() {
         if (window) DestroyWindow(window);
         return false;
     }
+    const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!timer) { DestroyWindow(window); return false; }
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     int painted = 0;
@@ -373,8 +452,16 @@ bool RunMotionSample() {
         const auto frame = static_cast<int>(us * kRefreshHz / 1000000);
         if (!PumpWindowMessages() || !SetPatternFrame(window, frame)) { ok = false; break; }
         ++painted;
-        std::this_thread::sleep_until(start + std::chrono::microseconds((frame + 1LL) * 1000000 / kRefreshHz + 1));
+        const auto next = start + std::chrono::microseconds((frame + 1LL) * 1000000 / kRefreshHz + 1);
+        const auto ticks = std::chrono::duration_cast<std::chrono::nanoseconds>(next - Clock::now()).count() / 100;
+        if (ticks > 0) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -ticks;
+            if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) ||
+                WaitForSingleObject(timer, INFINITE) != WAIT_OBJECT_0) { ok = false; break; }
+        }
     }
+    CloseHandle(timer);
     DestroyWindow(window);
     const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
     std::cout << "painted=" << painted << " seconds=" << elapsed << " paint_fps=" << painted / elapsed << '\n';

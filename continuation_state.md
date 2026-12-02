@@ -1,11 +1,11 @@
 # TetherXDR 续作入口
 
-2026-12-02 02:02 UTC+8，按用户要求暂停开发。工程 E:/Antigravity/TetherXDR；完整恢复包 E:/Antigravity/TetherXDR.checkpoints/20261202-0202-M4-Build3-full.zip，旁边 .sha256 和 .verify.json 记录校验。源代码断点分支 checkpoint/m4-build3-perf-20261202。已验 iPad 版本源提交 ffe645bba28ea8c9b4d032cfda0b40c73b8962a0。
-- 已确认：11 英寸 M4 iPad Pro，iPad16,3 / iPadOS 27.0，第 3 版用户真机确认颜色完全正常。旧版的绿紫花屏曾在单流/双流均复现；独立 FFmpeg 和 Apple VideoToolbox 的八色条校验、Xcode CI 46707046762 通过。实机触控点击可用。
-- 材料：releases/v0.1.0-alpha.3/binaries/ 保存最新可用 Windows ZIP 与未签名 ARM64 IPA；artifacts.json 记录大小和 SHA-256。旧版 ZIP/IPA 也保留。完整证据在 windows/out/verification/（真实窗口 PNG、用户原始 JPG、主/色度 HEVC、重建 RGB、CI 日志、色条及布局验证）；源、驱动、依赖、测试、构建树、工具环境也在完整本地包。账户密码及 Apple 私钥由用户/系统管理。
-- 本机状态：暂停时运行 Windows 主机 PID 40040，windows/out/perf-baseline-build/Release/TetherXDR.exe，客户端已连接。没有重置桌面或关闭用户软件。该实例设置 TETHERXDR_PERF_TRACE=1，连接时同目录 tetherxdr.log 每秒追加采样；当前日志归档到检查点时刻。没有需继续监控的云端构建或压测命令。
-- 性能断点：现用线材为用户确认的非雷电线。协商速率、线材额定速率、带宽上限和是否限帧均未测。双流 2420×1668、目标120Hz 下 12 个一秒样本中位数为主机发送 67.95 FPS、iPad 上报 60 FPS、编码 10.46 ms、提交 socket 写 0.15 ms。socket 写入时间并非端到端 USB 延迟。具体窗口及其他数字见 windows/out/verification/perf-host/saved-baseline.json。GPU engine 采样含超过 100% 的异常值，采样脚本汇总报 Argument types do not match；不作为实际 GPU 利用率或满载结论。运动窗口没有输出自己的实际绘制帧数。
-- 已保存未验：Windows DXGI 指针合成通过隔离测试与全量构建，实体指针显示仍待单独确认；NVENC 注册复用、双路先提交再收割修改及原版/新版测试二进制都在 windows/out/verification/perf-encode/ 及 windows/out/perf-encode/，优化实测与资源收益待核验。iPad 接收背压、刷新率计时的最后状态见 windows/out/verification/perf-ipad/。已发布客户端为构建号3。
-- 下次：先核对备份/分支与实际运行程序；读取 perf-host/、perf-encode/、perf-ipad/ 状态。确认实际 USB 协商速率与 iPad 刷新策略，修正采样后，在同机、同线、同内容下对比原版和候选编码器单/双流持续吞吐、P50/P95、呈现帧率和资源消耗；具备不同线材时再对照。持续120 FPS、HDR、Pencil 压感与长时间恢复仍未验收。
-- 最近用量 02:00 UTC+8 五小时剩余17%，每周10%。无后续自动开发安排。
-02:03 UTC+8 保存前实读五小时剩余3%、每周7%；已触发低额度完整检查点。
+2026-12-02 10:31 UTC+8。工程 E:/Antigravity/TetherXDR，工作分支 perf/m4-frame-pacing。M4 iPad Pro（iPad16,3）的构建 3 已由用户确认颜色正常。稳定发布件与散列在 releases/v0.1.0-alpha.3/。历史源码断点 f3bee5892af9d7a74b2cc41ab36313873d483f26；本地全量归档及提取校验正在 E:/Antigravity/TetherXDR.checkpoints/ 进行，完成前可用 20261202-020316-225435-paused-before-full-archive.zip 与该 Git 断点恢复。
+
+- 10:24 Windows 主机 PID 32020，windows/build/Release/TetherXDR.exe 已通过 USB 与 iPad 握手，2420×1668@120、双流，已发首帧。用户使用非雷电线，当前协商速率待独立核对。
+- 主机采集与 NVENC、iPad 解码队列与帧率计数正在验证。iPad 构建 4 提交 0797b4f；Windows 候选在 windows/out/perf-release4/Release。实测材料保存至 windows/out/verification/perf-build4/、perf-encode/。尚未替换真机客户端。
+- 历史双流样本中位数主机 67.95 FPS、iPad 60 FPS、编码 10.46 ms。旧 GPU 采样失真。下一步按同一动态负载分别测旧/新主机，切换单/双流，校验构建 4 与实际设备表现。持续 120 FPS、HDR 与 Pencil 压感未验。
+- 用量 10:30 UTC+8，五小时剩余 46%，每周剩余 76%。
+- 10:38 UTC+8 已验证旧本地全量包 20261202-0202-M4-Build3-full.zip，196925860 B，SHA256 8d1c4c891abd34d6d9e4473ac3dfe809805611a653ac0557437d03ba89ac6e62。Windows 当前端口实际 USB High-Speed 480 Mb/s，见 perf-host/usb-link.json。构建 4 已成功通过 Xcode CI 46795725453，unsigned IPA 在 releases/v0.1.0-alpha.4/binaries/，构建号4、SHA256 7438d894ff9974d0a96ed03c0a67d530b4a59f1bcb052fb08ec508b15d00ee98。旧程序经 120Hz 运动窗口核验发送 93.24，iPad 60 FPS。候选主机已运行于 windows/out/portable-alpha4/TetherXDR.exe PID 36880，单流超发至约180 FPS，修复中。VDD 色条探针首次未命中，正在检查测试窗口的真实可见性。最新用量五小时剩18%，每周剩71%。
+- 10:40 UTC+8 用户确认已安装并打开 iPad 构建4；USB 主机已有非整数呈现帧率回报，符合新版计时。五小时剩余11%，每周70%，触发储存断点。真机 Windows 包是未限帧候选 D245DE3F…，单流约175 FPS，iPad 约60 FPS；工程将限制超出请求刷新的编码。修正后的 VDD 探针及高精度 120Hz 运动样本已重建，尚待重测。
+- 10:42 UTC+8 用户在构建4的 iPad HUD 确认「同步」约120 Hz，真实内容约60 FPS。新 Windows 单流未限帧实机观测 172.714 FPS、iPad 60.002、编码 5.189 ms；本轮运动窗口日志为空，不能作受控场景对比。第二次窗口像素核对读到了全黑，故未宣称三路色条验收。源已加入主机限帧，临时主机 windows/out/portable-alpha4/TetherXDR.exe PID 46668 继续连接；新主机重链/打包/上机验证进行中。五小时剩1%，每周69%。旧全量归档与后续增量检查点均在 E:/Antigravity/TetherXDR.checkpoints/。

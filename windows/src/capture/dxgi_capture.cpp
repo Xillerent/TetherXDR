@@ -38,7 +38,6 @@ RWTexture2D<unorm float>  baseYOut    : register(u0);
 RWTexture2D<unorm float>  chromaYOut  : register(u1); // W x (2*H): top=Cb, bottom=Cr
 
 RWTexture2D<unorm float2> baseUVOut   : register(u0);
-RWTexture2D<unorm float2> chromaUVOut : register(u1);
 
 float3 LinearToSrgb(float3 c) {
     c = saturate(c);
@@ -120,11 +119,6 @@ void CS_ChromaUV(uint3 tid : SV_DispatchThreadID) {
     float3 ycc = RgbToYCbCr(CompositeCursor(SampleEncodedRgb(uv), tid.xy * 2 + 1));
     baseUVOut[tid.xy] = float2(ycc.y, ycc.z);
 
-    if (dual444 != 0) {
-        // Neutral UV (0.5, 0.5) for the stacked Cb/Cr luma-carrier stream
-        chromaUVOut[uint2(tid.x, tid.y)] = float2(0.5, 0.5);
-        chromaUVOut[uint2(tid.x, tid.y + uvH)] = float2(0.5, 0.5);
-    }
 }
 )";
 
@@ -373,6 +367,10 @@ bool DxgiCapture::CreateOutputTextures() {
         if (!createP010(out_width_, static_cast<uint32_t>(out_height_) * 2, chroma_p010_, chroma_y_uav_, chroma_uv_uav_)) {
             return false;
         }
+        // The auxiliary HEVC stream carries Cb and Cr in its luma plane.
+        // Its UV plane remains neutral for this texture's entire lifetime.
+        const float neutral[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
+        context_->ClearUnorderedAccessViewFloat(chroma_uv_uav_.Get(), neutral);
     }
     return true;
 }
@@ -398,6 +396,8 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
     // DXGI reports pointer-only updates through AcquireNextFrame too. Position is
     // meaningful only when LastMouseUpdateTime is nonzero; shape bytes are sent
     // only when the system cursor shape changes.
+    const bool previouslyVisible = cursor_.IsVisible() && cursor_.GetShapeView();
+    const POINT previousPosition = cursor_.GetTopLeft();
     if (frameInfo.LastMouseUpdateTime.QuadPart != 0) {
         cursor_.UpdatePosition(frameInfo.PointerPosition);
     }
@@ -438,7 +438,22 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
 
     D3D11_TEXTURE2D_DESC srcDesc{};
     srcTex->GetDesc(&srcDesc);
-    if (!acquired_copy_ || acquired_w_ != srcDesc.Width || acquired_h_ != srcDesc.Height || acquired_format_ != srcDesc.Format) {
+    const bool cached = acquired_srv_ && acquired_w_ == srcDesc.Width &&
+        acquired_h_ == srcDesc.Height && acquired_format_ == srcDesc.Format;
+    const bool pointerOnly = cached && frameInfo.LastPresentTime.QuadPart == 0 &&
+        frameInfo.AccumulatedFrames == 0 && frameInfo.TotalMetadataBufferSize == 0;
+    if (pointerOnly) {
+        const bool visible = cursor_.IsVisible() && cursor_.GetShapeView();
+        const POINT position = cursor_.GetTopLeft();
+        const bool pointerChanged = visible != previouslyVisible ||
+            (visible && (position.x != previousPosition.x || position.y != previousPosition.y ||
+                         frameInfo.PointerShapeBufferSize != 0));
+        if (!pointerChanged) {
+            duplication_->ReleaseFrame();
+            return 0;
+        }
+    }
+    if (!cached) {
         acquired_copy_.Reset();
         acquired_srv_.Reset();
         D3D11_TEXTURE2D_DESC cpDesc = srcDesc;
@@ -456,7 +471,7 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
         acquired_format_ = srcDesc.Format;
     }
 
-    context_->CopyResource(acquired_copy_.Get(), srcTex.Get());
+    if (!pointerOnly) context_->CopyResource(acquired_copy_.Get(), srcTex.Get());
     duplication_->ReleaseFrame();
     uint64_t t1 = MonotonicClock::NowMicros();
 
@@ -494,7 +509,7 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
     context_->Dispatch((out_width_ + 15) / 16, (out_height_ + 15) / 16, 1);
 
     // Pass 2: 4:2:0 UV (+ Neutral UV for Chroma stream)
-    ID3D11UnorderedAccessView* uvUavs[] = { base_uv_uav_.Get(), dual_444_ ? chroma_uv_uav_.Get() : nullptr };
+    ID3D11UnorderedAccessView* uvUavs[] = { base_uv_uav_.Get(), nullptr };
     context_->CSSetUnorderedAccessViews(0, 2, uvUavs, nullptr);
     context_->CSSetShader(cs_p010_uv_.Get(), nullptr, 0);
     context_->Dispatch(((out_width_ / 2) + 15) / 16, ((out_height_ / 2) + 15) / 16, 1);

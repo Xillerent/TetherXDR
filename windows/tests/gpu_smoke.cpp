@@ -171,8 +171,79 @@ bool RunMode(ID3D11Device* device, bool dual, const std::filesystem::path& outpu
     }
 
     bool ok = true;
+    if (benchmark) {
+        // Prime NVENC registration, map/unmap, and dual-submit paths outside the measured window.
+        for (int warm = 0; warm < 12; ++warm) {
+            DualEncodedResult discarded{};
+            if (!encoder.EncodeFrame(base.Get(), chroma.Get(), warm == 0, discarded)) {
+                std::cerr << "Warmup frame " << (warm + 1) << " failed: " << encoder.LastError() << '\n';
+                encoder.Shutdown();
+                return false;
+            }
+        }
+    }
+    if (!benchmark) {
+        ComPtr<ID3D11Texture2D> invalidBase;
+        if (!CreateSyntheticP010(device, static_cast<uint16_t>(kWidth - 2), kHeight, invalidBase)) {
+            encoder.Shutdown();
+            return false;
+        }
+        DualEncodedResult failed{};
+        const bool rejected = !encoder.EncodeFrame(invalidBase.Get(), chroma.Get(), false, failed);
+        if (!rejected || !failed.base_bitstream.empty() || !failed.chroma_bitstream.empty()) {
+            std::cerr << "Invalid base input was not cleanly rejected.\n";
+            encoder.Shutdown();
+            return false;
+        }
+        DualEncodedResult recovered{};
+        if (!encoder.EncodeFrame(base.Get(), chroma.Get(), true, recovered) || recovered.base_bitstream.empty() ||
+            (dual && recovered.chroma_bitstream.empty()) || !recovered.is_keyframe) {
+            std::cerr << "Valid frame retry after invalid base input failed: " << encoder.LastError() << '\n';
+            encoder.Shutdown();
+            return false;
+        }
+        const NalSummary recoveredBaseNals = ScanHevcAnnexB(recovered.base_bitstream);
+        if (!recoveredBaseNals.idr || !recoveredBaseNals.vps || !recoveredBaseNals.sps || !recoveredBaseNals.pps) {
+            std::cerr << "Base retry did not return a complete IDR access unit.\n";
+            encoder.Shutdown();
+            return false;
+        }
+        std::cout << "RECOVERY invalid-base rejected; valid retry passed.\n";
+
+        if (dual) {
+            ComPtr<ID3D11Texture2D> invalidChroma;
+            if (!CreateSyntheticP010(device, kWidth, static_cast<uint16_t>(kHeight * 2 - 2), invalidChroma)) {
+                encoder.Shutdown();
+                return false;
+            }
+            failed = {};
+            const bool chromaRejected = !encoder.EncodeFrame(base.Get(), invalidChroma.Get(), false, failed);
+            if (!chromaRejected || !failed.base_bitstream.empty() || !failed.chroma_bitstream.empty()) {
+                std::cerr << "Invalid chroma input did not drain the submitted base frame cleanly.\n";
+                encoder.Shutdown();
+                return false;
+            }
+            recovered = {};
+            if (!encoder.EncodeFrame(base.Get(), chroma.Get(), true, recovered) || recovered.base_bitstream.empty() ||
+                recovered.chroma_bitstream.empty() || !recovered.is_keyframe) {
+                std::cerr << "Valid dual-stream retry after chroma submission failure failed: " << encoder.LastError() << '\n';
+                encoder.Shutdown();
+                return false;
+            }
+            const NalSummary retryBaseNals = ScanHevcAnnexB(recovered.base_bitstream);
+            const NalSummary retryChromaNals = ScanHevcAnnexB(recovered.chroma_bitstream);
+            if (!retryBaseNals.idr || !retryBaseNals.vps || !retryBaseNals.sps || !retryBaseNals.pps ||
+                !retryChromaNals.idr || !retryChromaNals.vps || !retryChromaNals.sps || !retryChromaNals.pps) {
+                std::cerr << "Dual retry did not return complete base and chroma IDR access units.\n";
+                encoder.Shutdown();
+                return false;
+            }
+            std::cout << "RECOVERY chroma-submit failure drained base; dual retry passed.\n";
+        }
+    }
     std::vector<uint32_t> encodeTimes;
     encodeTimes.reserve(frameCount);
+    std::vector<uint8_t> baseStream, chromaStream;
     const auto benchmarkStart = std::chrono::steady_clock::now();
     for (int frame = 0; frame < frameCount; ++frame) {
         // Explicitly force the initial and third pictures to IDR; leave frame 2 inter.
@@ -218,10 +289,8 @@ bool RunMode(ID3D11Device* device, bool dual, const std::filesystem::path& outpu
         }
 
         if (!outputDir.empty()) {
-            const std::string suffix = dual ? "_dual" : "_single";
-            const bool writeOk = WriteBytes(outputDir / ("base" + suffix + ".hevc"), result.base_bitstream, frame != 0) &&
-                (!dual || WriteBytes(outputDir / ("chroma" + suffix + ".hevc"), result.chroma_bitstream, frame != 0));
-            if (!writeOk) ok = false;
+            baseStream.insert(baseStream.end(), result.base_bitstream.begin(), result.base_bitstream.end());
+            if (dual) chromaStream.insert(chromaStream.end(), result.chroma_bitstream.begin(), result.chroma_bitstream.end());
         }
     }
 
@@ -236,6 +305,12 @@ bool RunMode(ID3D11Device* device, bool dual, const std::filesystem::path& outpu
                   << " encode_p50_us=" << percentile(0.50)
                   << " encode_p95_us=" << percentile(0.95)
                   << " encode_fps=" << (elapsed > 0 ? encodeTimes.size() / elapsed : 0.0) << '\n';
+    }
+
+    if (!outputDir.empty()) {
+        const std::string suffix = dual ? "_dual" : "_single";
+        if (!WriteBytes(outputDir / ("base" + suffix + ".hevc"), baseStream, false) ||
+            (dual && !WriteBytes(outputDir / ("chroma" + suffix + ".hevc"), chromaStream, false))) ok = false;
     }
 
     encoder.Shutdown();

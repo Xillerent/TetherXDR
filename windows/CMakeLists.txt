@@ -58,6 +58,12 @@ target_link_libraries(TetherXDR PRIVATE
 )
 
 option(TETHERXDR_BUILD_TESTS "Build local hardware verification tools" OFF)
+option(TETHERXDR_BUILD_USB_LINK_DIAGNOSTIC "Build the read-only USB link speed diagnostic" OFF)
+if(TETHERXDR_BUILD_USB_LINK_DIAGNOSTIC)
+    add_executable(tetherxdr_usb_link_speed tests/usb_link_speed.cpp)
+    target_link_libraries(tetherxdr_usb_link_speed PRIVATE cfgmgr32 setupapi uuid)
+endif()
+
 if(TETHERXDR_BUILD_TESTS)
     add_executable(tetherxdr_vdd_smoke tests/vdd_smoke.cpp src/vdd/vdd_manager.cpp)
     target_include_directories(tetherxdr_vdd_smoke PRIVATE src ../protocol)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 
 namespace tetherxdr {
 
@@ -89,6 +90,18 @@ enum ClientOutputFlags : uint16_t {
     kClientOutputDecoded10Bit = 1u << 0,
     kClientOutputP3Metadata   = 1u << 1,
     kClientOutputChroma444    = 1u << 2,
+};
+
+enum class OutputVerdictState : uint8_t { Insufficient = 0, Limited = 1, Full = 2 };
+enum OutputVerdictReason : uint16_t {
+    kVerdictResolution = 1u << 0,
+    kVerdictRefresh    = 1u << 1,
+    kVerdictHostFps    = 1u << 2,
+    kVerdictClientFps  = 1u << 3,
+    kVerdictBitDepth   = 1u << 4,
+    kVerdictGamut      = 1u << 5,
+    kVerdictChroma     = 1u << 6,
+    kVerdictLinkRate   = 1u << 7,
 };
 
 enum class PenActionCode : uint32_t {
@@ -255,8 +268,12 @@ struct LinkDiagnosticsPayload {
     uint32_t link_rate_mbps;            // valid only when negotiated_rate_known
     uint32_t physical_rate_mbps;        // valid only when physical_capability_known
     float    host_output_fps;           // encoded frames / sample window
+    uint8_t  verdict_state;             // optional v1 extension: OutputVerdictState
+    uint8_t  reserved_verdict;
+    uint16_t verdict_reasons;           // optional v1 extension: OutputVerdictReason mask
 };
-static_assert(sizeof(LinkDiagnosticsPayload) == 32, "LinkDiagnosticsPayload must be 32 bytes");
+static_assert(offsetof(LinkDiagnosticsPayload, verdict_state) == 32, "LinkDiagnosticsPayload v1 prefix must stay 32 bytes");
+static_assert(sizeof(LinkDiagnosticsPayload) == 36, "LinkDiagnosticsPayload with verdict must be 36 bytes");
 
 struct DisplayStatePayload {
     uint8_t  state;              // DisplayPowerState

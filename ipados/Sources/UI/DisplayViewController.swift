@@ -36,6 +36,12 @@ final class TelemetryState {
     var decodedWidth: UInt16 = 0
     var decodedHeight: UInt16 = 0
     var renderedChroma444 = false
+    var presentedOutputFlags: UInt16 = 0
+    var presentedWidth: UInt16 = 0
+    var presentedHeight: UInt16 = 0
+    var verdictState: UInt8 = 0
+    var verdictReasons: UInt16 = 0
+    var hasCanonicalVerdict = false
 }
 
 final class DisplayViewController: UIViewController {
@@ -331,11 +337,14 @@ final class DisplayViewController: UIViewController {
             self?.server.sendTouchBatch(pts, palmRejected: palm)
         }
 
-        renderer?.onFramePresented = { [weak self] renderUs in
+        renderer?.onFramePresented = { [weak self] renderUs, outputFlags, outputWidth, outputHeight in
             guard let self else { return }
             self.statsLock.lock()
             self.presentedFramesInWindow += 1
             self.lastRenderUs = renderUs
+            self.telemetry.presentedOutputFlags = outputFlags
+            self.telemetry.presentedWidth = outputWidth
+            self.telemetry.presentedHeight = outputHeight
             self.statsLock.unlock()
         }
 
@@ -411,6 +420,9 @@ final class DisplayViewController: UIViewController {
                 self.telemetry.negotiatedRateMbps = diagnostic.linkRateMbps
                 self.telemetry.physicalCapabilityKnown = diagnostic.physicalCapabilityKnown
                 self.telemetry.physicalRateMbps = diagnostic.physicalRateMbps
+                self.telemetry.verdictState = diagnostic.verdictState
+                self.telemetry.verdictReasons = diagnostic.verdictReasons
+                self.telemetry.hasCanonicalVerdict = diagnostic.hasCanonicalVerdict
                 self.updateHudLabel()
             }
         }
@@ -521,12 +533,9 @@ final class DisplayViewController: UIViewController {
             self.telemetry.vsyncHz = rates.vsyncHz
             self.telemetry.renderMs = Double(renderUs) / 1000.0
             let isHw = self.telemetry.isHardwareDecode
-            let outputWidth = self.telemetry.decodedWidth
-            let outputHeight = self.telemetry.decodedHeight
-            var outputFlags: UInt16 = 0
-            if self.telemetry.decodedFormat == "x420" || self.telemetry.decodedFormat == "xf20" { outputFlags |= 1 << 0 }
-            if self.telemetry.colorSpace == .displayP3Sdr { outputFlags |= 1 << 1 }
-            if self.telemetry.renderedChroma444 { outputFlags |= 1 << 2 }
+            let outputWidth = self.telemetry.presentedWidth
+            let outputHeight = self.telemetry.presentedHeight
+            let outputFlags = self.telemetry.presentedOutputFlags
             self.statsLock.unlock()
 
             if pixelFormat != 0 {
@@ -612,29 +621,35 @@ final class DisplayViewController: UIViewController {
             linkRate = isChinese ? "协商速率未提供" : "PHY rate unavailable"
         }
         let cableRate = telemetry.physicalCapabilityKnown ? "\(telemetry.physicalRateMbps) Mbps cable" : (isChinese ? "线材能力未知" : "Cable capability unknown")
-        let tenBitDecoded = telemetry.decodedFormat == "x420" || telemetry.decodedFormat == "xf20"
-        var outputLimits: [String] = []
-        let hasOutputEvidence = telemetry.hasLinkDiagnostics && telemetry.hostOutputFps > 0 && telemetry.decodedWidth > 0 && !telemetry.decodedFormat.isEmpty
-        if hasOutputEvidence {
+        var verdictState = telemetry.verdictState
+        var verdictReasons = telemetry.verdictReasons
+        if !telemetry.hasCanonicalVerdict && telemetry.hasLinkDiagnostics {
+            // Older hosts have no verdict extension. Preserve only limitations
+            // directly established by their stream settings/measurements.
             let native = UIScreen.main.nativeBounds
-            let nativeW = Int(max(native.width, native.height))
-            let nativeH = Int(min(native.width, native.height))
-            let streamW = Int(max(telemetry.width, telemetry.height))
-            let streamH = Int(min(telemetry.width, telemetry.height))
-            let decodedW = Int(max(telemetry.decodedWidth, telemetry.decodedHeight))
-            let decodedH = Int(min(telemetry.decodedWidth, telemetry.decodedHeight))
-            if streamW != nativeW || streamH != nativeH || decodedW != nativeW || decodedH != nativeH { outputLimits.append(isChinese ? "分辨率降档：需 iPad 原生 \(nativeW)×\(nativeH)" : "Resolution limited: native \(nativeW)×\(nativeH) required") }
-            if telemetry.refreshHz != 120 { outputLimits.append(isChinese ? "刷新降档：当前 \(telemetry.refreshHz)Hz，需 120Hz" : "Refresh limited: \(telemetry.refreshHz)Hz selected, 120Hz required") }
-            if telemetry.hostOutputFps < 114 { outputLimits.append(isChinese ? "主机实测 \(telemetry.hostOutputFps.formatted(.number.precision(.fractionLength(0)))) FPS（需 ≥114）" : "Host measured below 114 FPS") }
-            if telemetry.fps < 114 { outputLimits.append(isChinese ? "iPad 已呈现 \(telemetry.fps.formatted(.number.precision(.fractionLength(0)))) FPS（需 ≥114）" : "iPad presented below 114 FPS") }
-            if (telemetry.codec != .hevc10Bit && telemetry.codec != .av110Bit) || !tenBitDecoded { outputLimits.append(isChinese ? "色深降档：需 10-bit 解码" : "Bit depth limited: 10-bit decode required") }
-            if (telemetry.colorSpace != .displayP3Sdr && telemetry.colorSpace != .bt2020PqHdr10) { outputLimits.append(isChinese ? "色域降档：需 P3/宽色域" : "Gamut limited: P3/wide gamut required") }
-            if telemetry.chromaMode != .dualHw444BaseY || !telemetry.renderedChroma444 { outputLimits.append(isChinese ? "色度降档：需完整双流 4:4:4" : "Chroma limited: complete dual-stream 4:4:4 required") }
+            let nativeW = Int(max(native.width, native.height)), nativeH = Int(min(native.width, native.height))
+            let streamW = Int(max(telemetry.width, telemetry.height)), streamH = Int(min(telemetry.width, telemetry.height))
+            if streamW != nativeW || streamH != nativeH { verdictReasons |= 1 << 0 }
+            if telemetry.refreshHz != 120 { verdictReasons |= 1 << 1 }
+            if telemetry.hostOutputFps > 0 && telemetry.hostOutputFps < 114 { verdictReasons |= 1 << 2 }
+            if telemetry.codec != .hevc10Bit && telemetry.codec != .av110Bit { verdictReasons |= 1 << 4 }
+            if telemetry.colorSpace != .displayP3Sdr && telemetry.colorSpace != .bt2020PqHdr10 { verdictReasons |= 1 << 5 }
+            if telemetry.chromaMode != .dualHw444BaseY { verdictReasons |= 1 << 6 }
+            verdictState = verdictReasons == 0 ? 0 : 1
         }
-        let outputStatus = !hasOutputEvidence
+        var outputLimits: [String] = []
+        if verdictReasons & (1 << 0) != 0 { outputLimits.append(isChinese ? "分辨率低于原生" : "Below native resolution") }
+        if verdictReasons & (1 << 1) != 0 { outputLimits.append(isChinese ? "配置刷新 \(telemetry.refreshHz)Hz（需 120Hz）" : "Configured refresh \(telemetry.refreshHz)Hz (120Hz required)") }
+        if verdictReasons & (1 << 2) != 0 { outputLimits.append(isChinese ? "主机实测 \(telemetry.hostOutputFps.formatted(.number.precision(.fractionLength(0)))) FPS（需 ≥114）" : "Host measured below 114 FPS") }
+        if verdictReasons & (1 << 3) != 0 { outputLimits.append(isChinese ? "iPad 已呈现 \(telemetry.fps.formatted(.number.precision(.fractionLength(0)))) FPS（需 ≥114）" : "iPad presented below 114 FPS") }
+        if verdictReasons & (1 << 4) != 0 { outputLimits.append(isChinese ? "未确认 10-bit 解码" : "10-bit decode not confirmed") }
+        if verdictReasons & (1 << 5) != 0 { outputLimits.append(isChinese ? "未确认 P3/宽色域元数据" : "P3/wide-gamut metadata not confirmed") }
+        if verdictReasons & (1 << 6) != 0 { outputLimits.append(isChinese ? "未确认完整双流 4:4:4 呈现" : "Complete dual-stream 4:4:4 presentation not confirmed") }
+        if verdictReasons & (1 << 7) != 0 { outputLimits.append(isChinese ? "协商链路速率低于目标码率" : "Negotiated link rate below target bitrate") }
+        let outputStatus = verdictState == 0
             ? (isChinese ? "输出状态：证据不足" : "Output status: insufficient evidence")
-            : outputLimits.isEmpty
-                ? (isChinese ? "完全输出：原生分辨率 · 120Hz · 10-bit P3/宽色域 · 双流 4:4:4 已呈现；面板电气输出未测" : "Full output: native resolution · 120Hz · 10-bit P3/wide gamut · dual-stream 4:4:4 presented; panel signaling not measured")
+            : verdictState == 2
+                ? (isChinese ? "完全输出：原生分辨率 · 120Hz · ≥114 FPS · 10-bit P3/宽色域元数据 · 双流 4:4:4 已呈现；面板扫描与色准未测" : "Full output: native resolution · 120Hz · ≥114 FPS · 10-bit P3/wide-gamut metadata · dual-stream 4:4:4 presented; panel scanout and calibration not measured")
                 : "\(isChinese ? "限制输出" : "Limited output"): \(outputLimits.joined(separator: " / "))"
 
         if isChinese {

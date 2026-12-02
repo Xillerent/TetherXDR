@@ -35,7 +35,7 @@ final class MetalVideoRenderer {
     private var shiftCounter: UInt64 = 0
 
     // Telemetry callback (render duration us)
-    var onFramePresented: ((UInt32) -> Void)?
+    var onFramePresented: ((UInt32, UInt16, UInt16, UInt16) -> Void)?
 
     init?() {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -207,10 +207,29 @@ final class MetalVideoRenderer {
             }
 
             if !isBlack {
+                var presentedOutputFlags: UInt16 = 0
+                let presentedWidth = baseBuf.map { UInt16(clamping: CVPixelBufferGetWidth($0)) } ?? 0
+                let presentedHeight = baseBuf.map { UInt16(clamping: CVPixelBufferGetHeight($0)) } ?? 0
+                if let base = baseBuf {
+                    let pixelFormat = CVPixelBufferGetPixelFormatType(base)
+                    if pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                       pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange {
+                        presentedOutputFlags |= 1 << 0
+                    }
+                    if let primaries = CVBufferGetAttachment(base, kCVImageBufferColorPrimariesKey, nil)?.takeUnretainedValue() {
+                        if CFEqual(primaries, kCVImageBufferColorPrimaries_P3_D65) ||
+                           CFEqual(primaries, kCVImageBufferColorPrimaries_ITU_R_2020) {
+                            presentedOutputFlags |= 1 << 1
+                        }
+                    }
+                    if cm == .dualHw444BaseY && chromaBuf != nil && uniforms.chromaMode == 1 {
+                        presentedOutputFlags |= 1 << 2
+                    }
+                }
                 drawable.addPresentedHandler { [weak self] presented in
                     guard presented.presentedTime >= renderStart else { return }
                     let us = min((presented.presentedTime - renderStart) * 1_000_000, Double(UInt32.max))
-                    self?.onFramePresented?(UInt32(us))
+                    self?.onFramePresented?(UInt32(us), presentedOutputFlags, presentedWidth, presentedHeight)
                 }
             }
             cmdBuf.present(drawable)

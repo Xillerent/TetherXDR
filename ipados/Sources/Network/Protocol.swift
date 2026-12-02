@@ -184,6 +184,9 @@ struct TxdrLinkDiagnostics {
     var linkRateMbps: UInt32
     var physicalRateMbps: UInt32
     var hostOutputFps: Float
+    var verdictState: UInt8 = 0
+    var verdictReasons: UInt16 = 0
+    var hasCanonicalVerdict = false
 
     init?(data: Data) {
         guard data.count >= TxdrProtocol.linkDiagnosticsSize else { return nil }
@@ -201,6 +204,11 @@ struct TxdrLinkDiagnostics {
         linkRateMbps = data.readLE(UInt32.self, at: 20)
         physicalRateMbps = data.readLE(UInt32.self, at: 24)
         hostOutputFps = Float(bitPattern: data.readLE(UInt32.self, at: 28))
+        if data.count >= 36 {
+            hasCanonicalVerdict = true
+            verdictState = data[data.startIndex + 32]
+            verdictReasons = data.readLE(UInt16.self, at: 34)
+        }
     }
 }
 

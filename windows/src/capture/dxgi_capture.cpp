@@ -369,7 +369,9 @@ bool DxgiCapture::CreateOutputTextures() {
         }
         // The auxiliary HEVC stream carries Cb and Cr in its luma plane.
         // Its UV plane remains neutral for this texture's entire lifetime.
-        const float neutral[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
+        // Center the clear inside the R16_UNORM bin for P010 neutral (512 << 6).
+        constexpr float neutralUv = (32768.0f + 0.5f) / 65535.0f;
+        const float neutral[4] = { neutralUv, neutralUv, 0.0f, 0.0f };
         context_->ClearUnorderedAccessViewFloat(chroma_uv_uav_.Get(), neutral);
     }
     return true;
@@ -508,7 +510,7 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
     context_->CSSetShader(cs_p010_luma_dual_.Get(), nullptr, 0);
     context_->Dispatch((out_width_ + 15) / 16, (out_height_ + 15) / 16, 1);
 
-    // Pass 2: 4:2:0 UV (+ Neutral UV for Chroma stream)
+    // Pass 2: base 4:2:0 UV.
     ID3D11UnorderedAccessView* uvUavs[] = { base_uv_uav_.Get(), nullptr };
     context_->CSSetUnorderedAccessViews(0, 2, uvUavs, nullptr);
     context_->CSSetShader(cs_p010_uv_.Get(), nullptr, 0);

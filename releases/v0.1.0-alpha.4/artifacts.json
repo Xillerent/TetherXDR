@@ -1,0 +1,14 @@
+{
+  "TetherXDR-iPadOS-v0.1.0-alpha.4-unsigned.ipa": {
+    "bytes": 121925,
+    "sha256": "7438d894ff9974d0a96ed03c0a67d530b4a59f1bcb052fb08ec508b15d00ee98"
+  },
+  "TetherXDR-Windows-x64-v0.1.0-alpha.4.zip": {
+    "bytes": 293572,
+    "sha256": "4558c4ec1f62861b6620dfaabcb7870e3d968c75c549d928dc454e25d59c4054"
+  },
+  "TetherXDR.exe": {
+    "bytes": 282112,
+    "sha256": "cf8bef03a5e81029ccfff0f1af0449668768fca5887d33ecb70960e0280ce445"
+  }
+}

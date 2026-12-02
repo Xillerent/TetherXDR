@@ -14,6 +14,7 @@ final class TelemetryState {
     var isHardwareDecode: Bool = true
     var decodedFormat: String = ""
     var fps: Double = 0
+    var vsyncHz: Double = 0
     var bitrateMbps: Double = 0
     var captureMs: Double = 0
     var convertMs: Double = 0
@@ -38,6 +39,8 @@ final class DisplayViewController: UIViewController {
     private let statsLock = NSLock()
     private var lastPixelFormat: OSType = 0
     private var presentedFramesInWindow: Int = 0
+    private var vsyncCallbacksInWindow: Int = 0
+    private var lastHudSampleTime: CFTimeInterval = CACurrentMediaTime()
     private var lastRenderUs: UInt32 = 0
     private var lastDecodeUs: UInt32 = 0
     private var lastTransferUs: UInt32 = 0
@@ -306,9 +309,13 @@ final class DisplayViewController: UIViewController {
             }
         }
 
-        server.onVideoPacket = { [weak self] meta, payload, transferUs in
-            guard let self else { return }
+        server.onVideoPacket = { [weak self] meta, payload, transferUs, completion in
+            guard let self else {
+                completion()
+                return
+            }
             self.decodeQueue.async {
+                defer { completion() }
                 self.decoder.processVideoPacket(meta: meta, payload: payload) { baseBuf, chromaBuf, frameMeta, decodeUs in
                     self.lastVideoFrameTime = CACurrentMediaTime()
                     if self.isOledBlackActive {
@@ -375,20 +382,33 @@ final class DisplayViewController: UIViewController {
     }
 
     @objc private func onVSync() {
+        statsLock.lock()
+        vsyncCallbacksInWindow += 1
+        statsLock.unlock()
         renderer?.renderOnVSync(screen: view.window?.screen ?? UIScreen.main)
     }
 
     private func startHudTimer() {
         hudTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self else { return }
+            let now = CACurrentMediaTime()
             self.statsLock.lock()
-            let fps = Double(self.presentedFramesInWindow) * 2.0
+            let elapsed = now - self.lastHudSampleTime
+            let rates = MeasuredDisplayRates(
+                vsyncCallbacks: self.vsyncCallbacksInWindow,
+                presentedFrames: self.presentedFramesInWindow,
+                elapsed: elapsed
+            )
+            let fps = rates.contentFps
             self.presentedFramesInWindow = 0
+            self.vsyncCallbacksInWindow = 0
+            self.lastHudSampleTime = now
             let renderUs = self.lastRenderUs
             let pixelFormat = self.lastPixelFormat
             let decodeUs = self.lastDecodeUs
             let transferUs = self.lastTransferUs
             self.telemetry.fps = fps
+            self.telemetry.vsyncHz = rates.vsyncHz
             self.telemetry.renderMs = Double(renderUs) / 1000.0
             let isHw = self.telemetry.isHardwareDecode
             self.statsLock.unlock()
@@ -465,16 +485,16 @@ final class DisplayViewController: UIViewController {
 
         if isChinese {
             hudLabel.text = String(
-                format: "%.0f FPS | %dx%d %@ %@ | %@ %.0f Mbps [%@]\n采集 %.1f | 转换 %.1f | 编码 %.1f | 传输 %.1f | 解码 %.1f | 渲染 %.1f | 总 %.1f ms",
-                telemetry.fps, telemetry.width, telemetry.height, colorStr, chromaStr,
+                format: "同步 %.0f Hz · 内容 %.0f FPS | %dx%d %@ %@ | %@ %.0f Mbps [%@]\n采集 %.1f | 转换 %.1f | 编码 %.1f | 传输 %.1f | 解码 %.1f | 渲染 %.1f | 总 %.1f ms",
+                telemetry.vsyncHz, telemetry.fps, telemetry.width, telemetry.height, colorStr, chromaStr,
                 telemetry.transportLabel, telemetry.bitrateMbps, decTag,
                 telemetry.captureMs, telemetry.convertMs, telemetry.encodeMs,
                 telemetry.transferMs, telemetry.decodeMs, telemetry.renderMs, telemetry.totalMs
             )
         } else {
             hudLabel.text = String(
-                format: "%.0f FPS | %dx%d %@ %@ | %@ %.0f Mbps [%@]\nCap %.1f | Conv %.1f | Enc %.1f | Net %.1f | Dec %.1f | Ren %.1f | Tot %.1f ms",
-                telemetry.fps, telemetry.width, telemetry.height, colorStr, chromaStr,
+                format: "VSync %.0f Hz · Content %.0f FPS | %dx%d %@ %@ | %@ %.0f Mbps [%@]\nCap %.1f | Conv %.1f | Enc %.1f | Net %.1f | Dec %.1f | Ren %.1f | Tot %.1f ms",
+                telemetry.vsyncHz, telemetry.fps, telemetry.width, telemetry.height, colorStr, chromaStr,
                 telemetry.transportLabel, telemetry.bitrateMbps, decTag,
                 telemetry.captureMs, telemetry.convertMs, telemetry.encodeMs,
                 telemetry.transferMs, telemetry.decodeMs, telemetry.renderMs, telemetry.totalMs

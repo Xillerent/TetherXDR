@@ -6,6 +6,9 @@ final class WiredStreamServer {
     private let queue = DispatchQueue(label: "com.tetherxdr.network", qos: .userInteractive)
     private var listener: NWListener?
     private var activeConnection: NWConnection?
+    private let videoReceiveBudget = VideoReceiveBudget(capacity: 4)
+    private var activeGeneration: UInt64 = 0
+    private var receivePending = false
     private var sendSeq: UInt64 = 1
 
     // Clock offset estimate: client_us - host_us
@@ -14,7 +17,7 @@ final class WiredStreamServer {
 
     var onConnectionStateChanged: ((Bool, String) -> Void)?
     var onHelloAck: ((TxdrHelloAck) -> Void)?
-    var onVideoPacket: ((TxdrVideoFrameMeta, Data, UInt32) -> Void)?
+    var onVideoPacket: ((TxdrVideoFrameMeta, Data, UInt32, @escaping () -> Void) -> Void)?
     var onAudioPacket: ((TxdrAudioMeta, Data) -> Void)?
     var onDisplayState: ((TxdrDisplayPowerState) -> Void)?
 
@@ -59,24 +62,31 @@ final class WiredStreamServer {
     }
 
     func stop() {
-        activeConnection?.cancel()
-        activeConnection = nil
-        listener?.cancel()
-        listener = nil
+        queue.sync {
+            videoReceiveBudget.endConnection(activeGeneration)
+            activeConnection?.cancel()
+            activeConnection = nil
+            receivePending = false
+            listener?.cancel()
+            listener = nil
+        }
     }
 
     private func acceptConnection(_ conn: NWConnection) {
         activeConnection?.cancel()
         activeConnection = conn
+        receivePending = false
+        let generation = videoReceiveBudget.beginConnection()
+        activeGeneration = generation
         hasClockSync = false
 
         conn.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+            guard let self, self.activeConnection === conn, self.activeGeneration == generation else { return }
             switch state {
             case .ready:
                 self.onConnectionStateChanged?(true, "Connected")
                 self.sendHelloReq()
-                self.receiveHeader(on: conn)
+                self.receiveHeader(on: conn, generation: generation)
             case .failed(let err):
                 if self.activeConnection === conn {
                     self.activeConnection = nil
@@ -159,9 +169,14 @@ final class WiredStreamServer {
         }
     }
 
-    private func receiveHeader(on conn: NWConnection) {
+    private func receiveHeader(on conn: NWConnection, generation: UInt64) {
+        guard activeConnection === conn, activeGeneration == generation,
+              !receivePending, videoReceiveBudget.canReceive(generation) else { return }
+        receivePending = true
         conn.receive(minimumIncompleteLength: TxdrProtocol.headerSize, maximumLength: TxdrProtocol.headerSize) { [weak self] content, _, isComplete, error in
             guard let self else { return }
+            guard self.activeConnection === conn, self.activeGeneration == generation else { return }
+            self.receivePending = false
             if error != nil || isComplete {
                 conn.cancel()
                 return
@@ -172,32 +187,37 @@ final class WiredStreamServer {
             }
             let payloadLen = Int(header.payloadSize)
             if payloadLen == 0 {
-                self.handlePacket(header: header, payload: Data())
-                self.receiveHeader(on: conn)
+                self.handlePacket(header: header, payload: Data(), generation: generation)
+                self.receiveHeader(on: conn, generation: generation)
             } else if payloadLen <= 32 * 1024 * 1024 {
-                self.receivePayload(on: conn, header: header, length: payloadLen)
+                self.receivePayload(on: conn, header: header, length: payloadLen, generation: generation)
             } else {
                 conn.cancel()
             }
         }
     }
 
-    private func receivePayload(on conn: NWConnection, header: TxdrPacketHeader, length: Int) {
+    private func receivePayload(on conn: NWConnection, header: TxdrPacketHeader, length: Int, generation: UInt64) {
+        guard activeConnection === conn, activeGeneration == generation, !receivePending else { return }
+        receivePending = true
         conn.receive(minimumIncompleteLength: length, maximumLength: length) { [weak self] content, _, isComplete, error in
             guard let self else { return }
+            guard self.activeConnection === conn, self.activeGeneration == generation else { return }
+            self.receivePending = false
             if error != nil || isComplete {
                 conn.cancel()
                 return
             }
             if let payload = content {
-                self.handlePacket(header: header, payload: payload)
+                let ticket = self.handlePacket(header: header, payload: payload, generation: generation)
+                if ticket != nil && !self.videoReceiveBudget.canReceive(generation) { return }
             }
-            self.receiveHeader(on: conn)
+            self.receiveHeader(on: conn, generation: generation)
         }
     }
 
-    private func handlePacket(header: TxdrPacketHeader, payload: Data) {
-        guard let type = TxdrPacketType(rawValue: header.type) else { return }
+    private func handlePacket(header: TxdrPacketHeader, payload: Data, generation: UInt64) -> VideoReceiveBudget.Ticket? {
+        guard let type = TxdrPacketType(rawValue: header.type) else { return nil }
         let recvUs = MonotonicClock.nowMicros()
 
         switch type {
@@ -209,7 +229,7 @@ final class WiredStreamServer {
             }
 
         case .ping:
-            guard payload.count >= TxdrProtocol.pingPongSize else { return }
+            guard payload.count >= TxdrProtocol.pingPongSize else { return nil }
             let hostSendUs = payload.readLE(UInt64.self, at: 0)
             // Update smoothed clock offset
             let rawOffset = Int64(recvUs) - Int64(hostSendUs)
@@ -227,7 +247,8 @@ final class WiredStreamServer {
 
         case .videoFrame:
             guard payload.count > TxdrProtocol.videoMetaSize,
-                  let meta = TxdrVideoFrameMeta(data: payload) else { return }
+                  let meta = TxdrVideoFrameMeta(data: payload),
+                  let ticket = videoReceiveBudget.reserve(generation) else { return nil }
             let nalData = payload.subdata(in: TxdrProtocol.videoMetaSize..<payload.count)
             var transferUs: UInt32 = 0
             if hasClockSync {
@@ -237,11 +258,24 @@ final class WiredStreamServer {
                     transferUs = UInt32(diff)
                 }
             }
-            onVideoPacket?(meta, nalData, transferUs)
+            guard let onVideoPacket else {
+                _ = videoReceiveBudget.release(ticket)
+                return nil
+            }
+            onVideoPacket(meta, nalData, transferUs) { [weak self] in
+                guard let self else { return }
+                self.queue.async {
+                    guard self.activeGeneration == generation,
+                          self.videoReceiveBudget.release(ticket),
+                          let conn = self.activeConnection else { return }
+                    self.receiveHeader(on: conn, generation: generation)
+                }
+            }
+            return ticket
 
         case .audioPacket:
             guard payload.count > TxdrProtocol.audioMetaSize,
-                  let meta = TxdrAudioMeta(data: payload) else { return }
+                  let meta = TxdrAudioMeta(data: payload) else { return nil }
             let audioBytes = payload.subdata(in: TxdrProtocol.audioMetaSize..<payload.count)
             onAudioPacket?(meta, audioBytes)
 
@@ -253,5 +287,6 @@ final class WiredStreamServer {
         default:
             break
         }
+        return nil
     }
 }

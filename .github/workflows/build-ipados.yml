@@ -41,6 +41,8 @@ jobs:
             Sources/Video/RenderSubmissionGate.swift \
             Sources/Video/HEVCAnnexBParser.swift \
             Sources/Video/DualStreamFramePairer.swift \
+            Sources/Network/VideoReceiveBudget.swift \
+            Sources/UI/MeasuredDisplayRates.swift \
             Tests/StreamReadinessTests.swift \
             -o "$RUNNER_TEMP/stream-readiness-tests"
           "$RUNNER_TEMP/stream-readiness-tests" Tests/Fixtures/first-frame-main10.hevc

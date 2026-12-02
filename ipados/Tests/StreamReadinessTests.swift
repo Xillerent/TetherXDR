@@ -11,6 +11,8 @@ private enum StreamReadinessTests {
     static func main() throws {
         testAnnexBPadding()
         testRenderSubmissionGate()
+        testVideoReceiveBudget()
+        testMeasuredDisplayRates()
         try testMain10FirstFrameFixture(URL(fileURLWithPath: CommandLine.arguments[1]))
         testDualStreamPairingLifecycle()
         print("Stream readiness regression tests passed")
@@ -37,6 +39,43 @@ private enum StreamReadinessTests {
         gate.didCompleteSuccessfully(generation: newer)
         require(gate.pendingGeneration == nil,
                 "A committed current frame must clear the pending render")
+    }
+
+    private static func testVideoReceiveBudget() {
+        let budget = VideoReceiveBudget(capacity: 4)
+        let firstConnection = budget.beginConnection()
+        let tickets = (0..<4).compactMap { _ in budget.reserve(firstConnection) }
+        require(tickets.count == 4, "The receive budget must admit four packets")
+        require(budget.reserve(firstConnection) == nil,
+                "The receive budget must stop admitting packets at capacity")
+        require(budget.release(tickets[0]),
+                "Finishing a packet must reopen receive capacity")
+        require(!budget.release(tickets[0]),
+                "Duplicate completion must not release capacity twice")
+        require(budget.reserve(firstConnection) != nil,
+                "Receive capacity must recover after a completed packet")
+
+        let secondConnection = budget.beginConnection()
+        let secondTickets = (0..<4).compactMap { _ in budget.reserve(secondConnection) }
+        require(secondTickets.count == 4, "A new connection must receive a fresh budget")
+        require(!budget.release(tickets[1]),
+                "A late completion from an old connection must not release new capacity")
+        require(!budget.canReceive(secondConnection),
+                "An old completion must not reopen a full new connection budget")
+        require(budget.release(secondTickets[0]),
+                "The current connection must resume after its own decode completion")
+        budget.endConnection(secondConnection)
+        require(!budget.canReceive(secondConnection),
+                "An ended connection must not resume receiving")
+    }
+
+    private static func testMeasuredDisplayRates() {
+        let rates = MeasuredDisplayRates(vsyncCallbacks: 60, presentedFrames: 30, elapsed: 0.5)
+        require(rates.vsyncHz == 120 && rates.contentFps == 60,
+                "Display rates must use callback counts over measured elapsed time")
+        let invalid = MeasuredDisplayRates(vsyncCallbacks: 10, presentedFrames: 5, elapsed: 0)
+        require(invalid.vsyncHz == 0 && invalid.contentFps == 0,
+                "A zero-length sample must not report an invented rate")
     }
 
     private static func testAnnexBPadding() {

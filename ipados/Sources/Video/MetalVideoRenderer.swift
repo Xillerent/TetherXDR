@@ -36,6 +36,7 @@ final class MetalVideoRenderer {
 
     // Telemetry callback (render duration us)
     var onFramePresented: ((UInt32, UInt16, UInt16, UInt16) -> Void)?
+    var onFrameSubmitted: (() -> Void)?
 
     init?() {
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -70,7 +71,9 @@ final class MetalVideoRenderer {
         layer.pixelFormat = .rgba16Float
         layer.framebufferOnly = true
         layer.presentsWithTransaction = false
-        layer.maximumDrawableCount = 2 // Minimum presentation queue latency at 120Hz
+        // Three drawables tolerate a brief ~16 ms acquisition/presentation stall
+        // without starving the next 8.33 ms 120 Hz content update.
+        layer.maximumDrawableCount = 3
         layer.wantsExtendedDynamicRangeContent = true
         if let cs = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) {
             layer.colorspace = cs
@@ -89,8 +92,20 @@ final class MetalVideoRenderer {
 
     func setOledBlack(_ enabled: Bool) {
         frameLock.lock()
+        guard oledBlackMode != enabled else {
+            frameLock.unlock()
+            return
+        }
         oledBlackMode = enabled
-        _ = renderSubmissionGate.markPending()
+        _ = renderSubmissionGate.markPending(invalidatesInFlight: true)
+        frameLock.unlock()
+    }
+
+    func reset() {
+        frameLock.lock()
+        latestBaseBuffer = nil
+        latestChromaBuffer = nil
+        renderSubmissionGate.reset()
         frameLock.unlock()
     }
 
@@ -123,6 +138,7 @@ final class MetalVideoRenderer {
         frameLock.lock()
         let generation = renderSubmissionGate.pendingGeneration
         let shouldRender = generation.map { !inFlightGenerations.contains($0) } ?? false
+        let presentationRevision = renderSubmissionGate.presentationRevision
         let baseBuf = latestBaseBuffer
         let chromaBuf = latestChromaBuffer
         let cs = latestColorSpace
@@ -196,16 +212,6 @@ final class MetalVideoRenderer {
             }
             enc.endEncoding()
 
-            if let generation {
-                frameLock.lock()
-                guard renderSubmissionGate.pendingGeneration == generation else {
-                    frameLock.unlock()
-                    return
-                }
-                inFlightGenerations.insert(generation)
-                frameLock.unlock()
-            }
-
             if !isBlack {
                 var presentedOutputFlags: UInt16 = 0
                 let presentedWidth = baseBuf.map { UInt16(clamping: CVPixelBufferGetWidth($0)) } ?? 0
@@ -217,8 +223,12 @@ final class MetalVideoRenderer {
                         presentedOutputFlags |= 1 << 0
                     }
                     if let primaries = CVBufferGetAttachment(base, kCVImageBufferColorPrimariesKey, nil)?.takeUnretainedValue() {
-                        if CFEqual(primaries, kCVImageBufferColorPrimaries_P3_D65) ||
-                           CFEqual(primaries, kCVImageBufferColorPrimaries_ITU_R_2020) {
+                        let p3 = cs == .displayP3Sdr && CFEqual(primaries, kCVImageBufferColorPrimaries_P3_D65)
+                        let transfer = CVBufferGetAttachment(base, kCVImageBufferTransferFunctionKey, nil)?.takeUnretainedValue()
+                        let bt2020Pq = cs == .bt2020PqHdr10 &&
+                            CFEqual(primaries, kCVImageBufferColorPrimaries_ITU_R_2020) &&
+                            transfer.map { CFEqual($0, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) } == true
+                        if p3 || bt2020Pq {
                             presentedOutputFlags |= 1 << 1
                         }
                     }
@@ -246,7 +256,25 @@ final class MetalVideoRenderer {
                 self.frameLock.unlock()
 
             }
-            cmdBuf.commit()
+            if let generation {
+                frameLock.lock()
+                // Decoded content may advance while nextDrawable()/encoding runs.
+                // Submit this valid snapshot; completion only clears it if it is
+                // still the pending generation, leaving newer content queued.
+                // OLED mode changes and reset invalidate stale snapshots explicitly.
+                guard renderSubmissionGate.canCommit(snapshotRevision: presentationRevision) else {
+                    frameLock.unlock()
+                    return
+                }
+                inFlightGenerations.insert(generation)
+                cmdBuf.commit()
+                frameLock.unlock()
+            } else {
+                cmdBuf.commit()
+            }
+            if !isBlack, generation != nil {
+                onFrameSubmitted?()
+            }
         }
     }
 

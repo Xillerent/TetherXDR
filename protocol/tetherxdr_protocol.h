@@ -87,9 +87,9 @@ enum PenButtonFlags : uint16_t {
 };
 
 enum ClientOutputFlags : uint16_t {
-    kClientOutputDecoded10Bit = 1u << 0,
-    kClientOutputP3Metadata   = 1u << 1,
-    kClientOutputChroma444    = 1u << 2,
+    kClientOutputDecoded10Bit = 1u << 0, // Presented decoded pixel buffer uses 10-bit format
+    kClientOutputP3Metadata   = 1u << 1, // Presented pixel buffer carries P3/PQ wide-gamut primaries
+    kClientOutputChroma444    = 1u << 2, // Presented shader used the paired dual-stream chroma plane
 };
 
 enum class OutputVerdictState : uint8_t { Insufficient = 0, Limited = 1, Full = 2 };
@@ -244,11 +244,20 @@ struct ClientStatsPayload {
     uint32_t dropped_frames;
     uint8_t  decoder_is_hw;      // 1=VideoToolbox Hardware, 0=Software fallback
     uint8_t  thermal_state;      // ProcessInfo.ThermalState 0..3
-    uint16_t output_flags;       // ClientOutputFlags: decoded format and received stream metadata
+    uint16_t output_flags;       // ClientOutputFlags: evidence from actually presented pixel buffers
     uint16_t output_width;       // Decoded pixel buffer width; 0 means not reported (legacy peer)
     uint16_t output_height;      // Decoded pixel buffer height; 0 means not reported
 };
 static_assert(sizeof(ClientStatsPayload) == 28, "ClientStatsPayload must be 28 bytes");
+
+// Optional build 7 tail following the 28-byte ClientStatsPayload.
+struct ClientCadenceStats {
+    float vsync_hz;
+    float decoded_fps;       // Complete single frames or matched dual pairs
+    float submitted_fps;     // Video drawables committed for presentation
+    uint8_t low_power_mode;
+};
+static_assert(sizeof(ClientCadenceStats) == 13);
 
 struct SetupStatusPayload { uint32_t stage; uint32_t windows_problem_code; };
 static_assert(sizeof(SetupStatusPayload) == 8);

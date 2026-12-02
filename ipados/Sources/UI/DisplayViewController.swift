@@ -16,6 +16,8 @@ final class TelemetryState {
     var decodedFormat: String = ""
     var fps: Double = 0
     var vsyncHz: Double = 0
+    var decodedFps: Double = 0
+    var submittedFps: Double = 0
     var bitrateMbps: Double = 0
     var captureMs: Double = 0
     var convertMs: Double = 0
@@ -58,6 +60,8 @@ final class DisplayViewController: UIViewController {
     private let statsLock = NSLock()
     private var lastPixelFormat: OSType = 0
     private var presentedFramesInWindow: Int = 0
+    private var decodedFramesInWindow: Int = 0
+    private var submittedFramesInWindow: Int = 0
     private var vsyncCallbacksInWindow: Int = 0
     private var lastHudSampleTime: CFTimeInterval = CACurrentMediaTime()
     private var lastRenderUs: UInt32 = 0
@@ -348,6 +352,13 @@ final class DisplayViewController: UIViewController {
             self.statsLock.unlock()
         }
 
+        renderer?.onFrameSubmitted = { [weak self] in
+            guard let self else { return }
+            self.statsLock.lock()
+            self.submittedFramesInWindow += 1
+            self.statsLock.unlock()
+        }
+
         server.onConnectionStateChanged = { [weak self] connected, msg in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -358,6 +369,7 @@ final class DisplayViewController: UIViewController {
                     // Keep VideoToolbox session teardown ordered with packet decoding.
                     self.decodeQueue.async { [weak self] in
                         self?.decoder.reset()
+                        self?.renderer?.reset()
                     }
                     self.audioPlayer.stop()
                     self.isOledBlackActive = false
@@ -435,6 +447,9 @@ final class DisplayViewController: UIViewController {
             self.decodeQueue.async {
                 defer { completion() }
                 self.decoder.processVideoPacket(meta: meta, payload: payload) { baseBuf, chromaBuf, frameMeta, decodeUs in
+                    self.statsLock.lock()
+                    self.decodedFramesInWindow += 1
+                    self.statsLock.unlock()
                     self.lastVideoFrameTime = CACurrentMediaTime()
                     if self.isOledBlackActive {
                         self.isOledBlackActive = false
@@ -518,11 +533,15 @@ final class DisplayViewController: UIViewController {
             let elapsed = now - self.lastHudSampleTime
             let rates = MeasuredDisplayRates(
                 vsyncCallbacks: self.vsyncCallbacksInWindow,
+                decodedFrames: self.decodedFramesInWindow,
+                submittedFrames: self.submittedFramesInWindow,
                 presentedFrames: self.presentedFramesInWindow,
                 elapsed: elapsed
             )
             let fps = rates.contentFps
             self.presentedFramesInWindow = 0
+            self.decodedFramesInWindow = 0
+            self.submittedFramesInWindow = 0
             self.vsyncCallbacksInWindow = 0
             self.lastHudSampleTime = now
             let renderUs = self.lastRenderUs
@@ -531,6 +550,8 @@ final class DisplayViewController: UIViewController {
             let transferUs = self.lastTransferUs
             self.telemetry.fps = fps
             self.telemetry.vsyncHz = rates.vsyncHz
+            self.telemetry.decodedFps = rates.decodedFps
+            self.telemetry.submittedFps = rates.submittedFps
             self.telemetry.renderMs = Double(renderUs) / 1000.0
             let isHw = self.telemetry.isHardwareDecode
             let outputWidth = self.telemetry.presentedWidth
@@ -554,7 +575,11 @@ final class DisplayViewController: UIViewController {
                     thermalState: UInt8(ProcessInfo.processInfo.thermalState.rawValue),
                     outputFlags: outputFlags,
                     outputWidth: outputWidth,
-                    outputHeight: outputHeight
+                    outputHeight: outputHeight,
+                    vsyncHz: Float(rates.vsyncHz),
+                    decodedFps: Float(rates.decodedFps),
+                    submittedFps: Float(rates.submittedFps),
+                    lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
                 )
                 self.server.sendClientStats(stats)
 

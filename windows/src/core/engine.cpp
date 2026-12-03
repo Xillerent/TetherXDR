@@ -177,6 +177,10 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         break;
     }
 
+    case PacketType::ClientBackground:
+        if (payload.empty()) client_backgrounded_.store(true);
+        break;
+
     case PacketType::KeyframeReq:
         idr_requested_.store(true);
         break;
@@ -251,7 +255,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
 }
 
 void TetherEngine::HandleClientDisconnected() {
-    TXDR_LOG_WARN("iPad disconnected -> tearing down stream and restoring display topology.");
+    TXDR_LOG_INFO("iPad stream disconnected.");
     input_.ResetActivePointers();
     std::lock_guard<std::mutex> lk(tel_mu_);
     telemetry_.connected = false;
@@ -270,15 +274,21 @@ void TetherEngine::HandleClientDisconnected() {
     telemetry_.bitrate_mbps = 0.0f;
 }
 
-TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& cfg) {
+TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& cfg, bool reuseDisplay) {
     StopStreamingPipeline();
 
-    if (cfg.auto_vdd_manage) {
+    active_monitor_ = reuseDisplay ? vdd_.FindVirtualMonitor() : MonitorTargetInfo{};
+    if (active_monitor_.found && !cfg.mirror_mode &&
+        (active_monitor_.width != cfg.width || active_monitor_.height != cfg.height ||
+         active_monitor_.refresh_hz != cfg.refresh_hz)) {
+        active_monitor_ = {};
+    }
+    if (!active_monitor_.found && cfg.auto_vdd_manage) {
         if (!vdd_.ActivateVirtualDisplay(cfg, active_monitor_)) {
             TXDR_LOG_ERR("Failed to locate/activate display target.");
             return SetupResult::Display;
         }
-    } else {
+    } else if (!active_monitor_.found) {
         active_monitor_ = vdd_.FindVirtualMonitor();
         if (!active_monitor_.found) {
             TXDR_LOG_ERR("No active TetherXDR virtual monitor.");
@@ -349,24 +359,54 @@ void TetherEngine::MainLoop() {
     uint64_t bwWindowStartUs = MonotonicClock::NowMicros();
     const bool tracePerformance = GetEnvironmentVariableW(L"TETHERXDR_PERF_TRACE", nullptr, 0) != 0;
     uint64_t framesWindow = 0, encodeUsWindow = 0, sendUsWindow = 0;
+    DualEncodedResult enc{}; // Reuse bitstream storage across frames.
     CapturedGpuFrame lastFrame{}; // Textures belong to the current capture pipeline.
     AppConfig streamConfig;
     bool firstFrameSent = false;
     FrameDeadlineWaiter frameWaiter;
     SteadyClock::time_point nextCaptureDeadline{};
     SteadyClock::duration framePeriod{};
+    int32_t connectedUsbId = 0;
+    int32_t retainedUsbId = 0;
+    bool displayHeld = false;
+    uint64_t displayReleaseUs = 0;
+    const auto releaseDisplay = [&] {
+        vdd_.DeactivateVirtualDisplay();
+        displayHeld = false;
+        retainedUsbId = 0;
+        displayReleaseUs = 0;
+        std::lock_guard<std::mutex> lk(tel_mu_);
+        telemetry_.vdd_active = false;
+    };
 
     while (running_.load()) {
-        if (reconnect_requested_.exchange(false) || !transport_.IsConnected()) {
+        const bool forcedReconnect = reconnect_requested_.exchange(false);
+        if (forcedReconnect || !transport_.IsConnected() || client_backgrounded_.load()) {
+            transport_.Disconnect(); // Join the receiver before consuming its last lifecycle packet.
+            const bool backgrounded = client_backgrounded_.exchange(false);
+            const uint64_t nowUs = MonotonicClock::NowMicros();
             if (streaming_active_.load() || nextSetupAttemptUs != 0) {
+                const bool wasStreaming = streaming_active_.load();
                 nextSetupAttemptUs = 0;
+                lastFrame = {};
                 StopStreamingPipeline();
-                vdd_.DeactivateVirtualDisplay();
                 HandleClientDisconnected();
+                if (!forcedReconnect && wasStreaming && (backgrounded || connectedUsbId != 0)) {
+                    displayHeld = true;
+                    retainedUsbId = connectedUsbId;
+                    // A deliberate iPad pause holds its display while this USB device stays attached.
+                    // An unexpected USB drop or direct-TCP pause gets a bounded recovery window.
+                    displayReleaseUs = backgrounded && retainedUsbId != 0 ? 0
+                        : nowUs + (backgrounded ? 60000000ULL : 8000000ULL);
+                    TXDR_LOG_INFO(backgrounded ? "iPad backgrounded; holding display topology."
+                                               : "USB stream interrupted; holding display for reconnect.");
+                } else if (!displayHeld || forcedReconnect) {
+                    releaseDisplay();
+                }
             }
-            transport_.Disconnect();
-
-            uint64_t nowUs = MonotonicClock::NowMicros();
+            if (displayHeld && (forcedReconnect || (displayReleaseUs != 0 && nowUs >= displayReleaseUs))) {
+                releaseDisplay();
+            }
             if (nowUs - lastProbeUs >= 500000ULL) { // Probe every 500ms
                 lastProbeUs = nowUs;
                 bool muxOk = UsbMuxClient::IsServiceAvailable();
@@ -381,15 +421,18 @@ void TetherEngine::MainLoop() {
                 std::string activeTx;
                 hello_received_.store(false);
                 bool usbDevicePresent = false;
-                if (transport_.Connect(cfg, activeTx, &usbDevicePresent)) {
+                if (transport_.Connect(cfg, activeTx, &usbDevicePresent, &connectedUsbId, retainedUsbId)) {
                     nextSetupAttemptUs = 0;
                     handshakeDeadlineUs = MonotonicClock::NowMicros() + 3000000ULL;
                     std::lock_guard<std::mutex> lk(tel_mu_);
                     telemetry_.active_transport = activeTx;
                     telemetry_.status_text = "Waiting for iPad handshake";
                 } else {
+                    if (displayHeld && retainedUsbId != 0 && !usbDevicePresent) releaseDisplay();
                     std::lock_guard<std::mutex> lk(tel_mu_);
-                    telemetry_.status_text = usbDevicePresent ? "USB device present" : "Waiting for iPad";
+                    telemetry_.vdd_active = displayHeld;
+                    telemetry_.status_text = displayHeld ? "Paused: waiting for iPad to return"
+                        : usbDevicePresent ? "USB device present" : "Waiting for iPad";
                 }
             }
             Sleep(50);
@@ -423,7 +466,7 @@ void TetherEngine::MainLoop() {
             framePeriod = std::chrono::ceil<SteadyClock::duration>(
                 std::chrono::duration<double>(1.0 / targetFps));
             nextCaptureDeadline = SteadyClock::now();
-            const auto setup = StartStreamingPipeline(cfg);
+            const auto setup = StartStreamingPipeline(cfg, displayHeld && !settingsChanged);
             if (setup != SetupResult::Ready) {
                 // The iPad is already reachable. Keep its session while the display driver recovers.
                 StopStreamingPipeline();
@@ -442,6 +485,12 @@ void TetherEngine::MainLoop() {
                 }
                 nextSetupAttemptUs = MonotonicClock::NowMicros() + 3000000ULL;
                 continue;
+            }
+            if (displayHeld) {
+                TXDR_LOG_INFO("iPad stream recovered after holding display topology.");
+                displayHeld = false;
+                retainedUsbId = 0;
+                displayReleaseUs = 0;
             }
             HelloAckPayload ack{};
             ack.stream_width = cfg.width;
@@ -586,7 +635,6 @@ void TetherEngine::MainLoop() {
             gpuFrame.capture_us = 0;
             gpuFrame.convert_us = 0;
         }
-        DualEncodedResult enc{};
         if (!encoder_.EncodeFrame(gpuFrame.base_p010, gpuFrame.chroma_p010, forceIdr, enc)) {
             TXDR_LOG_ERR("NVENC frame failed: " + encoder_.LastError());
             transport_.Disconnect();

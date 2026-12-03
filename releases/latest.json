@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "latest": "v0.1.0-alpha.9",
+  "latestWindows": "v0.1.0-alpha.9",
+  "latestIPadOS": "v0.1.0-alpha.9",
+  "releases": [
+    {
+      "versionTag": "v0.1.0-alpha.9",
+      "windows": true,
+      "ipados": true,
+      "windowsPath": "v0.1.0-alpha.9/binaries/TetherXDR-Windows-x64-v0.1.0-alpha.9.zip",
+      "ipadosPath": "v0.1.0-alpha.9/binaries/TetherXDR-iPadOS-v0.1.0-alpha.9-unsigned.ipa"
+    },
+    {
+      "versionTag": "v0.1.0-alpha.8",
+      "windows": true,
+      "ipados": true,
+      "windowsPath": "v0.1.0-alpha.8/binaries/TetherXDR-Windows-x64-v0.1.0-alpha.8.zip",
+      "ipadosPath": "v0.1.0-alpha.8/binaries/TetherXDR-iPadOS-v0.1.0-alpha.8-unsigned.ipa"
+    },
+    {
+      "versionTag": "v0.1.0-alpha.7",
+      "windows": true,
+      "ipados": true,
+      "windowsPath": "v0.1.0-alpha.7/binaries/TetherXDR-Windows-x64-v0.1.0-alpha.7.zip",
+      "ipadosPath": "v0.1.0-alpha.7/binaries/TetherXDR-iPadOS-v0.1.0-alpha.7-unsigned.ipa"
+    },
+    {
+      "versionTag": "v0.1.0-alpha.6",
+      "windows": true,
+      "ipados": true,
+      "windowsPath": "v0.1.0-alpha.6/binaries/TetherXDR-Windows-x64-v0.1.0-alpha.6.zip",
+      "ipadosPath": "v0.1.0-alpha.6/binaries/TetherXDR-iPadOS-v0.1.0-alpha.6-unsigned.ipa"
+    },
+    {
+      "versionTag": "v0.1.0-alpha.5",
+      "windows": true,
+      "ipados": true,
+      "windowsPath": "v0.1.0-alpha.5/binaries/TetherXDR-Windows-x64-v0.1.0-alpha.5.zip",
+      "ipadosPath": "v0.1.0-alpha.5/binaries/TetherXDR-iPadOS-v0.1.0-alpha.5-unsigned.ipa"
+    },
+    {
+      "versionTag": "v0.1.0-alpha.4",
+      "windows": true,
+      "ipados": true,
+      "windowsPath": "v0.1.0-alpha.4/binaries/TetherXDR-Windows-x64-v0.1.0-alpha.4.zip",
+      "ipadosPath": "v0.1.0-alpha.4/binaries/TetherXDR-iPadOS-v0.1.0-alpha.4-unsigned.ipa"
+    },
+    {
+      "versionTag": "v0.1.0-alpha.3",
+      "windows": true,
+      "ipados": true,
+      "windowsPath": "v0.1.0-alpha.3/binaries/TetherXDR-Windows-x64-v0.1.0-alpha.3.zip",
+      "ipadosPath": "v0.1.0-alpha.3/binaries/TetherXDR-iPadOS-v0.1.0-alpha.3-unsigned.ipa"
+    },
+    {
+      "versionTag": "v0.1.0-alpha.2",
+      "windows": true,
+      "ipados": false,
+      "windowsPath": "v0.1.0-alpha.2/binaries/TetherXDR-Windows-x64-v0.1.0-alpha.2.zip",
+      "ipadosPath": null
+    },
+    {
+      "versionTag": "v0.1.0-alpha",
+      "windows": true,
+      "ipados": true,
+      "windowsPath": "v0.1.0-alpha/binaries/TetherXDR-Windows-x64-v0.1.0-alpha.zip",
+      "ipadosPath": "v0.1.0-alpha/binaries/TetherXDR-iPadOS-v0.1.0-alpha-unsigned.ipa"
+    }
+  ]
+}

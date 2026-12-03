@@ -11,6 +11,7 @@ final class WiredStreamServer {
     private let videoReceiveBudget = VideoReceiveBudget(capacity: 4)
     private var activeGeneration: UInt64 = 0
     private var receivePending = false
+    private var backgrounded = false
     private var sendSeq: UInt64 = 1
 
     // Clock offset estimate: client_us - host_us
@@ -29,6 +30,7 @@ final class WiredStreamServer {
         let serviceName = UIDevice.current.name
         queue.async { [weak self] in
             guard let self else { return }
+            self.backgrounded = false
             self.listenPort = port
             guard self.listener == nil else { return }
             self.createListener(port: port, serviceName: serviceName)
@@ -91,6 +93,30 @@ final class WiredStreamServer {
 
         listener = newListener
         newListener.start(queue: queue)
+    }
+
+    /// Finishes the lifecycle message within UIKit's short transition window.
+    func suspend(completion: @escaping () -> Void) {
+        queue.async { [weak self] in
+            guard let self else { completion(); return }
+            self.backgrounded = true
+            self.listenPort = nil
+            self.retryListen?.cancel()
+            self.retryListen = nil
+            self.listener?.cancel()
+            self.listener = nil
+            guard let conn = self.activeConnection, conn.state == .ready else {
+                self.activeConnection?.cancel()
+                completion()
+                return
+            }
+            let header = TxdrPacketHeader(type: .clientBackground, payloadSize: 0,
+                                          seqId: self.sendSeq,
+                                          timestampUs: MonotonicClock.nowMicros())
+            self.sendSeq &+= 1
+            conn.send(content: header.encode(), contentContext: .finalMessage, isComplete: true,
+                      completion: .contentProcessed { _ in completion() })
+        }
     }
 
     func stop() {
@@ -189,7 +215,7 @@ final class WiredStreamServer {
 
     private func sendPacket(type: TxdrPacketType, payload: Data) {
         queue.async { [weak self] in
-            guard let self, let conn = self.activeConnection, conn.state == .ready else { return }
+            guard let self, !self.backgrounded, let conn = self.activeConnection, conn.state == .ready else { return }
             let seq = self.sendSeq
             self.sendSeq &+= 1
             let header = TxdrPacketHeader(
@@ -292,7 +318,7 @@ final class WiredStreamServer {
             sendPacket(type: .pong, payload: reply)
 
         case .videoFrame:
-            guard payload.count > TxdrProtocol.videoMetaSize,
+            guard !backgrounded, payload.count > TxdrProtocol.videoMetaSize,
                   let meta = TxdrVideoFrameMeta(data: payload),
                   let ticket = videoReceiveBudget.reserve(generation) else { return nil }
             let nalData = payload.subdata(in: TxdrProtocol.videoMetaSize..<payload.count)
@@ -320,7 +346,7 @@ final class WiredStreamServer {
             return ticket
 
         case .audioPacket:
-            guard payload.count > TxdrProtocol.audioMetaSize,
+            guard !backgrounded, payload.count > TxdrProtocol.audioMetaSize,
                   let meta = TxdrAudioMeta(data: payload) else { return nil }
             let audioBytes = payload.subdata(in: TxdrProtocol.audioMetaSize..<payload.count)
             onAudioPacket?(meta, audioBytes)

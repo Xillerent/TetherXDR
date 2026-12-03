@@ -35,7 +35,7 @@ private:
     void HandleIncomingPacket(const PacketHeader& hdr, const std::vector<uint8_t>& payload);
     void HandleClientDisconnected();
     enum class SetupResult : uint32_t { Ready, Display, Capture, Encoder };
-    SetupResult StartStreamingPipeline(const AppConfig& cfg);
+    SetupResult StartStreamingPipeline(const AppConfig& cfg, bool reuseDisplay);
     void StopStreamingPipeline();
 
     std::mutex cfg_mu_;
@@ -53,6 +53,7 @@ private:
 
     std::atomic<bool> running_{false};
     std::atomic<bool> hello_received_{false};
+    std::atomic<bool> client_backgrounded_{false};
     std::atomic<bool> reconnect_requested_{false};
     std::atomic<bool> reconfig_requested_{false};
     std::atomic<bool> idr_requested_{false};

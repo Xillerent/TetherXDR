@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.24)
-project(TetherXDR VERSION 0.1.0 LANGUAGES CXX)
+project(TetherXDR VERSION 0.1.0 LANGUAGES CXX RC)
+
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../release-version.json" TETHERXDR_VERSION_JSON)
+string(JSON TETHERXDR_VERSION_TAG GET "${TETHERXDR_VERSION_JSON}" versionTag)
+string(JSON TETHERXDR_BUILD_NUMBER GET "${TETHERXDR_VERSION_JSON}" buildNumber)
+string(JSON TETHERXDR_VERSION_MAJOR GET "${TETHERXDR_VERSION_JSON}" major)
+string(JSON TETHERXDR_VERSION_MINOR GET "${TETHERXDR_VERSION_JSON}" minor)
+string(JSON TETHERXDR_VERSION_PATCH GET "${TETHERXDR_VERSION_JSON}" patch)
+configure_file(resources/version.rc.in "${CMAKE_CURRENT_BINARY_DIR}/generated_version.rc" @ONLY)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,7 +37,7 @@ set(TETHERXDR_SOURCES
     src/ui/webview_window.cpp
 )
 
-add_executable(TetherXDR WIN32 ${TETHERXDR_SOURCES})
+add_executable(TetherXDR WIN32 ${TETHERXDR_SOURCES} "${CMAKE_CURRENT_BINARY_DIR}/generated_version.rc")
 
 target_include_directories(TetherXDR PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -67,6 +75,8 @@ if(TETHERXDR_BUILD_USB_LINK_DIAGNOSTIC)
 endif()
 
 if(TETHERXDR_BUILD_TESTS)
+    add_executable(tetherxdr_input_injector_mock tests/input_injector_mock.cpp)
+    target_include_directories(tetherxdr_input_injector_mock PRIVATE src ../protocol)
     add_executable(tetherxdr_output_verdict_smoke tests/output_verdict_smoke.cpp)
     target_include_directories(tetherxdr_output_verdict_smoke PRIVATE ../protocol)
     add_executable(tetherxdr_vdd_smoke tests/vdd_smoke.cpp src/vdd/vdd_manager.cpp)
@@ -100,6 +110,7 @@ if(TETHERXDR_BUILD_TESTS)
     enable_testing()
     add_test(NAME transport_loopback COMMAND tetherxdr_transport_loopback)
     add_test(NAME output_verdict_smoke COMMAND tetherxdr_output_verdict_smoke)
+    add_test(NAME input_injector_mock COMMAND tetherxdr_input_injector_mock)
     set_tests_properties(transport_loopback PROPERTIES TIMEOUT 30)
     add_test(NAME usb_device_smoke_noop COMMAND tetherxdr_usb_device_smoke)
     set_tests_properties(usb_device_smoke_noop PROPERTIES TIMEOUT 5)

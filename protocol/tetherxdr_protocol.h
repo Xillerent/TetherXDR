@@ -27,6 +27,7 @@ enum class PacketType : uint16_t {
 
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
     SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
+    ClientBackground = 0x0053, // Client -> Host, empty payload before iPadOS suspends the app
     DisplayState  = 0x0050, // Host -> Client active/sleep/idle-OLED state
     LinkDiagnostics = 0x0051, // Optional v1 extension; older peers may ignore
 };

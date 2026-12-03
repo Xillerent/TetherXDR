@@ -17,6 +17,7 @@
 ## 目录说明
 - [docs/](docs/) — **独立文档与排错知识库**：完整架构原理、编译与自签名教程、避坑排错手册、全周期开发日志。
 - [releases/](releases/) — **独立版本迭代目录**：每个迭代版本均独立封存产物、配置快照与变更说明，随时可回滚对比。
+- [`releases/README.md`](releases/README.md) — 构建、归档、最新版本入口与历史版本选择说明；[`releases/latest.json`](releases/latest.json) 列出实际存在的 Windows/iPadOS 包。
 - [protocol/](protocol/) — Windows 端与 iPadOS 端共享的二进制通信协议规范与头文件。
 - [windows/](windows/) — Windows 端 C++20 核心引擎、WebView2 双语控制面板、VDD 集成与自签名脚本。
 - [ipados/](ipados/) — iPadOS 端 Swift + Metal + VideoToolbox 原生应用及 XcodeGen 配置。

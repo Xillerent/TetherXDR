@@ -273,7 +273,13 @@ void DualNvEncEngine::Shutdown() {
 
 bool DualNvEncEngine::EncodeFrame(ID3D11Texture2D* baseP010, ID3D11Texture2D* chromaP010,
                                  bool forceIdr, DualEncodedResult& result) {
-    result = {};
+    const auto clearResult = [&result] {
+        result.base_bitstream.clear();
+        result.chroma_bitstream.clear();
+        result.is_keyframe = false;
+        result.encode_us = 0;
+    };
+    clearResult();
     if (!base_) { last_error_ = "NVENC encoder has not been initialized."; return false; }
     const auto start = Clock::now();
     bool baseKey = false, chromaKey = false;
@@ -288,7 +294,7 @@ bool DualNvEncEngine::EncodeFrame(ID3D11Texture2D* baseP010, ID3D11Texture2D* ch
             const bool drained = base_->Complete(discarded, discardedKey, drainError);
             last_error_ = chromaError.empty() ? "Chroma NVENC session is unavailable." : chromaError;
             if (!drained) last_error_ += " Base submission cleanup also failed: " + drainError;
-            result = {};
+            clearResult();
             return false;
         }
     }
@@ -299,7 +305,7 @@ bool DualNvEncEngine::EncodeFrame(ID3D11Texture2D* baseP010, ID3D11Texture2D* ch
     if (!baseOk || !chromaOk) {
         last_error_ = !baseOk ? baseError : chromaError;
         if (!baseOk && !chromaOk) last_error_ += " Chroma completion also failed: " + chromaError;
-        result = {};
+        clearResult();
         return false;
     }
     result.is_keyframe = baseKey && (!dual_ || chromaKey);

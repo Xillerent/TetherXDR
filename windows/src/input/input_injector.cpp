@@ -174,37 +174,31 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
 
     if (ev.state > static_cast<uint16_t>(PenEventState::Leave)) return;
     auto state = static_cast<PenEventState>(ev.state);
+    // Keep the local lifecycle in sync with the OS: failed injections must not
+    // make a later UPDATE/UP look like it belongs to a pointer Windows never saw.
     const bool newPointer = !pen_in_range_ && (state == PenEventState::Hover || state == PenEventState::Down);
+    if ((state == PenEventState::Move && !pen_in_contact_) ||
+        (state == PenEventState::Up && !pen_in_contact_) ||
+        (state == PenEventState::Leave && !pen_in_range_)) return;
     POINTER_FLAGS flags = POINTER_FLAG_NONE;
     switch (state) {
     case PenEventState::Hover:
         flags = POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
-        pen_in_range_ = true;
-        pen_in_contact_ = false;
         break;
     case PenEventState::Down:
         flags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
-        pen_in_range_ = true;
-        pen_in_contact_ = true;
         break;
     case PenEventState::Move:
         flags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
-        pen_in_range_ = true;
-        pen_in_contact_ = true;
         break;
     case PenEventState::Up:
         flags = POINTER_FLAG_INRANGE | POINTER_FLAG_UP;
-        pen_in_contact_ = false;
         break;
     case PenEventState::Cancel:
         flags = POINTER_FLAG_CANCELED | POINTER_FLAG_UP;
-        pen_in_contact_ = false;
-        pen_in_range_ = false;
         break;
     case PenEventState::Leave:
         flags = POINTER_FLAG_UPDATE; // Clears INRANGE cleanly
-        pen_in_contact_ = false;
-        pen_in_range_ = false;
         break;
     }
     if (newPointer) flags |= POINTER_FLAG_NEW;
@@ -226,7 +220,6 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
     if (rot < 0) rot += 360;
     pen.rotation = static_cast<UINT32>(rot);
 
-    last_pen_info_ = info;
     if (!InjectSyntheticPointerInput(pen_device_, &info, 1)) {
         const DWORD error = GetLastError();
         const ULONGLONG now = GetTickCount64();
@@ -234,6 +227,17 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
             last_pen_error_log_ms_ = now;
             TXDR_LOG_WARN("InjectSyntheticPointerInput(PT_PEN) failed err=" + std::to_string(error));
         }
+        return;
+    }
+
+    last_pen_info_ = info;
+    switch (state) {
+    case PenEventState::Hover: pen_in_range_ = true; pen_in_contact_ = false; break;
+    case PenEventState::Down:
+    case PenEventState::Move: pen_in_range_ = true; pen_in_contact_ = true; break;
+    case PenEventState::Up: pen_in_range_ = true; pen_in_contact_ = false; break;
+    case PenEventState::Cancel:
+    case PenEventState::Leave: pen_in_range_ = false; pen_in_contact_ = false; break;
     }
 }
 

@@ -21,6 +21,8 @@ windows/vdd/downloaded/*
 
 # Keep archived release metadata & notes tracked; large local binaries ignored by default unless explicitly added
 releases/*/binaries/
+releases/*/build/
+releases/*/runtime/
 
 # macOS / Xcode
 .DS_Store

@@ -14,12 +14,14 @@ namespace mock {
 struct Call { HSYNTHETICPOINTERDEVICE device; std::vector<POINTER_TYPE_INFO> points; };
 inline std::vector<Call> calls;
 inline int created = 0;
+inline bool failNextInject = false;
 inline HSYNTHETICPOINTERDEVICE WINAPI Create(POINTER_INPUT_TYPE type, ULONG, POINTER_FEEDBACK_MODE) {
     ++created;
     return reinterpret_cast<HSYNTHETICPOINTERDEVICE>(static_cast<uintptr_t>(type));
 }
 inline BOOL WINAPI Destroy(HSYNTHETICPOINTERDEVICE) { return TRUE; }
 inline BOOL WINAPI Inject(HSYNTHETICPOINTERDEVICE device, const POINTER_TYPE_INFO* points, UINT32 count) {
+    if (failNextInject) { failNextInject = false; SetLastError(ERROR_ACCESS_DENIED); return FALSE; }
     Call c{device, {}};
     c.points.assign(points, points + count);
     calls.push_back(std::move(c));
@@ -72,6 +74,38 @@ int main() {
     injector.InjectPenEvent(pen);
     check((mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags & POINTER_FLAG_UP) != 0, "pen UP emitted");
 
+    // Hover keeps the pointer in range; Leave exits range. Invalid duplicate
+    // UP/MOVE and Leave outside range must not create phantom strokes.
+    pen.state = static_cast<uint16_t>(PenEventState::Hover);
+    injector.InjectPenEvent(pen);
+    auto flags = mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags;
+    check((flags & (POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE)) == (POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE), "pen hover is in range update");
+    auto callCount = mock::calls.size();
+    pen.state = static_cast<uint16_t>(PenEventState::Move);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.size() == callCount, "hover-only pen move cannot become a contact stroke");
+    pen.state = static_cast<uint16_t>(PenEventState::Leave);
+    injector.InjectPenEvent(pen);
+    check((mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INRANGE) == 0, "pen leave exits range");
+    callCount = mock::calls.size();
+    injector.InjectPenEvent(pen);
+    check(mock::calls.size() == callCount, "duplicate leave outside range ignored");
+
+    // A failed Down is not committed locally: the retry must still be a new
+    // Down, and only its successful API call can start later Move events.
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    mock::failNextInject = true;
+    injector.InjectPenEvent(pen);
+    callCount = mock::calls.size();
+    injector.InjectPenEvent(pen);
+    check(mock::calls.size() == callCount + 1, "failed Down can be retried");
+    flags = mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags;
+    check((flags & (POINTER_FLAG_NEW | POINTER_FLAG_DOWN)) == (POINTER_FLAG_NEW | POINTER_FLAG_DOWN), "retry after failed Down remains NEW/DOWN");
+    pen.state = static_cast<uint16_t>(PenEventState::Cancel);
+    injector.InjectPenEvent(pen);
+    flags = mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags;
+    check((flags & (POINTER_FLAG_UP | POINTER_FLAG_CANCELED)) == (POINTER_FLAG_UP | POINTER_FLAG_CANCELED), "pen cancellation emits canceled UP");
+
     std::vector<TouchPoint> fingers;
     for (uint32_t id = 1; id <= 10; ++id) fingers.push_back(TouchPoint{id, 1, 0, id / 11.0f, .5f, 9, 11, .5f});
     injector.InjectTouchBatch(fingers);
@@ -107,6 +141,6 @@ int main() {
     check(sawUp && sawCancel, "touch UP and CANCEL flags preserved");
     injector.Shutdown();
     check(!injector.IsPenDeviceReady() && !injector.IsTouchDeviceReady(), "shutdown releases devices");
-    std::cout << "PASS: production InputInjector mock API trace: PT_PEN pressure/tilt/rotation + DOWN/MOVE/UP; 10 contacts simultaneous and retained-frame updates. No real pointer API, cursor, keyboard, or app was touched.\n";
+    std::cout << "PASS: production InputInjector mock API trace: PT_PEN pressure/tilt/rotation, DOWN/MOVE/UP, hover/leave, cancel and failed-injection recovery; 10-contact touch retention. No real pointer API, cursor, keyboard, or app was touched.\n";
     return 0;
 }

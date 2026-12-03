@@ -1,10 +1,10 @@
-# TetherXDR 接力记录
+# TetherXDR alpha.9 接力记录
 
-2026-12-03 02:54 UTC+8。工程 D:/BaiduNetdiskDownload/Codex/TetherXDR/TetherXDR。构建 8 已通过用户本次验收标准（iPad 实际内容帧率突破 60 FPS）。本次到此保存，后续性能优化待用户另行发起。
+2026-12-03 14:46 UTC+8。工程 D:/BaiduNetdiskDownload/Codex/TetherXDR/TetherXDR，基线 cfa493f。证据目录 windows/out/verification/alpha9。
 
-- Windows 已验收入口 windows/out/build-promotion8/Release/TetherXDR.exe。Windows 和 iPad 的发布包、快照、字节数和 SHA-256 在 releases/v0.1.0-alpha.8/。可从 Windows ZIP 恢复完整可执行目录。上一版 alpha.7 和更早版本在 releases 各版本目录。
-- 已通过 USB 核验 iPad16,3 / iPadOS 27.0 安装构建 8。Swift 与 Metal 构建源 80c8e8ae68e553dba4a02f27d041e37884f1a658，macOS CI 46944054419 成功，Windows Release、输出判据与传输回环通过。早期一次 CI 测试变量重名已修正。
-- Windows 高刷双流使用 P1 与固定时间步，iPad 使用三重 drawable 缓冲、最多两个待提交解码帧，收集排队时间。短测采用原生 2420×1668、120 Hz、10-bit 双流 4:4:4，18 秒整屏滚动。16 个稳态采样，iPad 呈现中位 117.028、平均 116.166、最低 110.004 FPS；显示回调中位 120.016 Hz，主机发送中位 119.894 FPS，队列等待中位 7.829 ms。实际帧率来自 Metal 已呈现回调，动态采样窗口非逐个对齐；未测面板物理扫描或保证所有场景帧率。
-- 证据目录 windows/out/verification/promotion120/。final8-short.json、final8-short-perf.log、final8-short-motion.txt 和 final8-short-ipad.png（完整 2420×1668 原生无损 PNG，3,833,270 字节，已看图，HUD 显示实测内容 120 FPS）；build8/final8-host.png 为静态桌面时 Windows 应用原图。P3/宽色域元数据仍未确认。旧版对照 baseline6.json、final7-90s.json、baseline7-scroll90.json。重跑入口 measure7.py；设置 TXDR_BENCH_HOST_DIR=windows/out/build-promotion8/Release，运行 final8-short-new --seconds=18 --scroll --require-queue。
-- 测试窗口和本次启动的 Windows 串流程序已正常退出。仅 MAG 外接屏活动，内屏仍断开；见 build8/resting-display.txt。iPad 已安装 build8；无进行中的基准、签名或 CI。
-- 最近用量读数 02:54 UTC+8，五小时剩余86%，每周66%。完整检查点 D:/BaiduNetdiskDownload/Codex/TetherXDR/TetherXDR.checkpoints/20261203-025451-alpha8-ipad-rest-verified.zip。在归档后独立重读其中所有文件的 SHA-256 清单。
+- 双端 0.1.0-alpha.9 / 构建 9 已归档至 releases/v0.1.0-alpha.9/binaries，ZIP、IPA、版本和 artifacts.json 的 SHA-256 已核验。Windows 实测 exe 为 releases/v0.1.0-alpha.9/build/windows/Release/TetherXDR.exe，目录上的运行实例 PID 50456。正式 runtime/windows/TetherXDR.exe 已准备且与实测 exe 哈希相同。双击 releases/Open latest Windows.cmd，旧版通过 releases/select_release.ps1 选择。
+- macOS CI 47051166265 (源 f215f561895023a045ed03c5e60c62693a306d25) 已通过，USB 核验实际 iPad 已安装构建 9。Windows Release、输入回归、传输回环、输出判据、光标合成检查通过。Sideloadly 保持运行。
+- 18 秒画面滚动，原生 2420×1668、120 Hz、10-bit 双流 4:4:4。双端 9 实际呈现中位119.986、平均118.127、最低115.771 FPS。Windows9＋iPad8 中位119.884 FPS，换成 iPad9 后视频排队中位 11.591→9.050 ms。一轮 Windows 进程工作集约198–199 MiB，旧版约201 MiB。CPU 样本很低，本次没有证明总体 CPU/GPU 占用下降。P3/宽色域元数据仍未确认。
+- 真实 USB 切 iPad 到其他 app 约15秒，主屏 MAG 和 MTT 虚拟屏设备路径前后以及后台期间一致；回前台重新打开后握手至第一帧0.266秒。详见 background-trial-verified.log 和 topology-*.txt。iPadOS 后台可能挂起或回收进程，当前解决主屏连带重排问题；已在后台被终止时主机无法区分强制划掉和挂起。拔线或退出 Windows 端可结束保留。
+- Photoshop 2024 旧配置 UseSystemStylus 0，已备份在 Photoshop2024-PSUserConfig-before.txt 并改为 Windows Ink。Photoshop PID 44580，iPad 虚拟屏上的测试文档未标题-1 可见连续笔画与同笔线宽变化，完整窗口验收图 photoshop-pressure.png (2442×1618，308561 字节)。保留测试画布和串流，未关闭用户应用。
+- Windows 完整窗口图 windows-live.png 1060×780、103708 字节；iPad 实际输出图 ipad-live.png 2420×1668、1084478 字节，保留无损原图。近期用量五小时剩余77%、每周55%。无在途构建或安装，准备最终检查点。

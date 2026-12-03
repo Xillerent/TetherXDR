@@ -9,6 +9,8 @@ static constexpr uint32_t kProtocolMagic   = 0x52445854u; // "TXDR" little-endia
 static constexpr uint16_t kProtocolVersion = 0x0001u;
 static constexpr uint16_t kDefaultTcpPort  = 27420u;      // Fixed iPad local listener port for usbmuxd & wired TCP
 static constexpr uint16_t kDefaultUdpPort  = 27421u;      // Optional direct wired NIC UDP port
+static constexpr uint16_t kWirelessTcpPort = 27421u;
+static constexpr uint16_t kRelayTcpPort = 27422u;
 
 enum class PacketType : uint16_t {
     HelloReq      = 0x0001, // Client -> Host
@@ -31,6 +33,7 @@ enum class PacketType : uint16_t {
     ClientBackground = 0x0053, // Client -> Host, empty payload before iPadOS suspends the app
     HostDisconnectReq = 0x0054, // Client -> Host, empty payload; explicitly remove this session's VDD output
     HostDisconnectAck = 0x0055, // Host -> Client, HostDisconnectAckPayload
+    WirelessProfile = 0x0056, // Paired iPad -> Host, WirelessProfilePayload
     DisplayState  = 0x0050, // Host -> Client active/sleep/idle-OLED state
     LinkDiagnostics = 0x0051, // Optional v1 extension; older peers may ignore
 };
@@ -59,6 +62,8 @@ enum class TransportMode : uint8_t {
     UsbMuxOnly = 1, // Force usbmuxd (127.0.0.1:27015)
     WiredNic   = 2, // Force direct wired Ethernet / Thunderbolt Bridge IP
 };
+
+enum class ActiveTransport : uint8_t { None = 0, Usb = 1, WiredNic = 2, WirelessDirect = 3, WirelessRelay = 4 };
 
 enum VideoFrameFlags : uint8_t {
     kVideoFlagKeyframe   = 1u << 0,
@@ -169,12 +174,28 @@ struct HelloAckPayload {
     uint8_t  chroma_mode;        // 0=420, 1=Dual444, 3=Single444
     uint8_t  color_space;        // ColorSpace
     uint8_t  audio_enabled;      // 0 or 1
-    uint8_t  transport_active;   // 1=usbmuxd, 2=wired_nic
+    uint8_t  transport_active;   // ActiveTransport
     uint8_t  reserved0;
     uint32_t target_bitrate_kbps;
     uint64_t host_time_us;       // Host monotonic baseline for clock sync
 };
 static_assert(sizeof(HelloAckPayload) == 24, "HelloAckPayload must be 24 bytes");
+
+struct WirelessProfilePayload {
+    uint16_t width = 1920;
+    uint16_t height = 1080;
+    uint16_t fps = 60;
+    uint16_t bitrate_mbps = 10;
+    bool operator==(const WirelessProfilePayload&) const = default;
+};
+static_assert(sizeof(WirelessProfilePayload) == 8);
+
+constexpr bool IsValidWirelessProfile(const WirelessProfilePayload& profile) {
+    const bool validSize = (profile.width == 1920 && profile.height == 1080) ||
+                           (profile.width == 2560 && profile.height == 1440);
+    const bool validFps = profile.fps == 30 || profile.fps == 60 || profile.fps == 90 || profile.fps == 120;
+    return validSize && validFps && profile.bitrate_mbps >= 3 && profile.bitrate_mbps <= 80;
+}
 
 struct HostDisconnectAckPayload {
     uint16_t status;             // 0=VDD session teardown succeeded, 1=VDD removal/restore failed

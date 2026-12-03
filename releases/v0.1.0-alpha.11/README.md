@@ -1,6 +1,6 @@
 # alpha.11 压感候选
 
-Windows 和 iPadOS 候选包在 candidate/。本轮没有更新设备上的 alpha.10，最新正式入口仍指向 alpha.10。本候选还需要在 Apple Pencil Pro 和 ZBrush 2024 上验收。
+Windows 和 iPadOS 候选包在 candidate/。双击 [Open alpha.11 Windows.cmd](<Open alpha.11 Windows.cmd>) 可直接打开已测试的 Windows 候选，不会打开 alpha.10。最新正式入口仍指向 alpha.10。
 
 iPadOS 现在会利用 UIKit 对估算笔压的补正。队首最多给补正额外留 8 ms；到期使用原始采样值，已经发送的位置不会重放。Windows 调试日志单独记录移动样本的压力范围，避免起笔的初始估算值干扰判断。按以下方式打开候选诊断，以便区分两端的压力问题：
 

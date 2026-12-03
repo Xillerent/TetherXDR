@@ -12,6 +12,13 @@ final class WiredStreamServer {
     private var listenPort: UInt16?
     private var retryListen: DispatchWorkItem?
     private var activeConnection: NWConnection?
+    private var wirelessDestination: WirelessDestination?
+    private var wirelessProfile = WirelessStreamProfile()
+    private var wirelessCrypto: WirelessCrypto?
+    private var wirelessRetry: DispatchWorkItem?
+    private var wirelessDeadline: DispatchWorkItem?
+    private var lastWirelessPacketUs: UInt64 = 0
+    private var canSendPackets = false
     private let videoReceiveBudget = VideoReceiveBudget(capacity: 4)
     private var activeGeneration: UInt64 = 0
     private var receivePending = false
@@ -20,6 +27,9 @@ final class WiredStreamServer {
     private var pendingDisconnect: ((DisconnectResult) -> Void)?
     private var disconnectTimeout: DispatchWorkItem?
     private var hostSupportsManualDisconnect: Bool?
+    private var usbPairingCallback: ((WirelessPairingDetails?) -> Void)?
+    private var usbPairingTimeout: DispatchWorkItem?
+    private var isUsbSession = false
 
     // Clock offset estimate: client_us - host_us
     private var clockOffsetUs: Int64 = 0
@@ -38,10 +48,101 @@ final class WiredStreamServer {
         queue.async { [weak self] in
             guard let self, self.pendingDisconnect == nil else { return }
             self.backgrounded = false
+            if self.wirelessDestination != nil || self.wirelessCrypto != nil {
+                self.stopWirelessAttempts()
+                self.closeActiveConnection()
+            }
             self.listenPort = port
             guard self.listener == nil else { return }
             self.createListener(port: port, serviceName: serviceName)
         }
+    }
+
+    func startWireless(_ destination: WirelessDestination, profile: WirelessStreamProfile) {
+        queue.async { [weak self] in
+            guard let self, self.pendingDisconnect == nil else { return }
+            self.backgrounded = false
+            self.closeListener()
+            self.wirelessProfile = profile
+            if self.wirelessDestination == destination, self.activeConnection != nil { return }
+            self.stopWirelessAttempts()
+            self.closeActiveConnection()
+            self.wirelessDestination = destination
+            self.dialWireless(destination)
+        }
+    }
+
+    func updateWirelessProfile(_ profile: WirelessStreamProfile) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.wirelessProfile = profile
+            if self.wirelessDestination != nil, self.canSendPackets, self.pendingDisconnect == nil,
+               let conn = self.activeConnection {
+                self.sendWirePacket(type: .wirelessProfile, payload: profile.encode(), on: conn)
+            }
+        }
+    }
+
+    func requestUsbPairing(_ completion: @escaping (WirelessPairingDetails?) -> Void) {
+        queue.async { [weak self] in
+            guard let self, self.isUsbSession, self.canSendPackets, let conn = self.activeConnection else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            self.finishUsbPairing(nil)
+            self.usbPairingCallback = completion
+            let deadline = DispatchWorkItem { [weak self] in self?.finishUsbPairing(nil) }
+            self.usbPairingTimeout = deadline
+            self.queue.asyncAfter(deadline: .now() + 3, execute: deadline)
+            self.sendWirePacket(type: .wirelessPairingReq, payload: Data(), on: conn)
+        }
+    }
+
+    private func finishUsbPairing(_ details: WirelessPairingDetails?) {
+        usbPairingTimeout?.cancel()
+        usbPairingTimeout = nil
+        if let callback = usbPairingCallback { DispatchQueue.main.async { callback(details) } }
+        usbPairingCallback = nil
+    }
+
+    private func dialWireless(_ destination: WirelessDestination) {
+        guard !backgrounded, activeConnection == nil, wirelessDestination == destination,
+              let port = NWEndpoint.Port(rawValue: destination.port),
+              let crypto = WirelessCrypto(pairingKey: destination.key) else { return }
+        let options = NWProtocolTCP.Options()
+        options.noDelay = true
+        options.connectionTimeout = 5
+        let parameters = NWParameters(tls: nil, tcp: options)
+        parameters.serviceClass = .interactiveVideo
+        let conn = NWConnection(host: NWEndpoint.Host(destination.host), port: port, using: parameters)
+        onConnectionStateChanged?(false, "Connecting to Windows…")
+        let deadline = DispatchWorkItem { [weak self, weak conn] in
+            guard let self, let conn, self.activeConnection === conn, !self.canSendPackets else { return }
+            conn.cancel()
+        }
+        wirelessDeadline = deadline
+        queue.asyncAfter(deadline: .now() + (destination.viaRelay ? 12 : 6), execute: deadline)
+        acceptConnection(conn, crypto: crypto, viaRelay: destination.viaRelay)
+    }
+
+    private func stopWirelessAttempts() {
+        wirelessDestination = nil
+        wirelessRetry?.cancel()
+        wirelessRetry = nil
+        wirelessDeadline?.cancel()
+        wirelessDeadline = nil
+    }
+
+    private func closeActiveConnection() {
+        finishUsbPairing(nil)
+        isUsbSession = false
+        videoReceiveBudget.endConnection(activeGeneration)
+        canSendPackets = false
+        wirelessCrypto = nil
+        receivePending = false
+        let conn = activeConnection
+        activeConnection = nil
+        conn?.cancel()
     }
 
     private func retryListener(port: UInt16, serviceName: String) {
@@ -108,29 +209,23 @@ final class WiredStreamServer {
             guard let self else { completion(); return }
             self.backgrounded = true
             self.closeListener()
-            guard let conn = self.activeConnection, conn.state == .ready else {
+            self.stopWirelessAttempts()
+            guard let conn = self.activeConnection, self.canSendPackets else {
                 self.activeConnection?.cancel()
                 completion()
                 return
             }
-            let header = TxdrPacketHeader(type: .clientBackground, payloadSize: 0,
-                                          seqId: self.sendSeq,
-                                          timestampUs: MonotonicClock.nowMicros())
-            self.sendSeq &+= 1
-            conn.send(content: header.encode(), contentContext: .finalMessage, isComplete: true,
-                      completion: .contentProcessed { _ in completion() })
+            self.sendWirePacket(type: .clientBackground, payload: Data(), on: conn, final: true) { _ in completion() }
         }
     }
 
     func stop() {
         queue.sync {
             closeListener()
+            stopWirelessAttempts()
             disconnectTimeout?.cancel()
             pendingDisconnect = nil
-            videoReceiveBudget.endConnection(activeGeneration)
-            activeConnection?.cancel()
-            activeConnection = nil
-            receivePending = false
+            closeActiveConnection()
         }
     }
 
@@ -146,8 +241,9 @@ final class WiredStreamServer {
         queue.async { [weak self] in
             guard let self else { completion(.unconfirmed); return }
             self.closeListener()
+            self.stopWirelessAttempts()
             self.pendingDisconnect = completion
-            guard let conn = self.activeConnection, conn.state == .ready,
+            guard let conn = self.activeConnection, self.canSendPackets,
                   self.hostSupportsManualDisconnect != false else {
                 self.finishDisconnect(.unconfirmed)
                 return
@@ -155,13 +251,10 @@ final class WiredStreamServer {
             let deadline = DispatchWorkItem { [weak self] in self?.finishDisconnect(.unconfirmed) }
             self.disconnectTimeout = deadline
             self.queue.asyncAfter(deadline: .now() + 8, execute: deadline)
-            let header = TxdrPacketHeader(type: .hostDisconnectReq, payloadSize: 0,
-                                          seqId: self.sendSeq, timestampUs: MonotonicClock.nowMicros())
-            self.sendSeq &+= 1
-            conn.send(content: header.encode(), completion: .contentProcessed { [weak self] error in
-                guard let self, self.activeConnection === conn, error != nil else { return }
+            self.sendWirePacket(type: .hostDisconnectReq, payload: Data(), on: conn) { [weak self] sent in
+                guard let self, self.activeConnection === conn, !sent else { return }
                 self.finishDisconnect(.unconfirmed)
-            })
+            }
             self.receiveHeader(on: conn, generation: self.activeGeneration)
         }
     }
@@ -171,48 +264,39 @@ final class WiredStreamServer {
         pendingDisconnect = nil
         disconnectTimeout?.cancel()
         disconnectTimeout = nil
-        videoReceiveBudget.endConnection(activeGeneration)
-        let conn = activeConnection
-        activeConnection = nil
-        receivePending = false
-        conn?.cancel()
+        closeActiveConnection()
         completion(result)
     }
 
-    private func acceptConnection(_ conn: NWConnection) {
-        activeConnection?.cancel()
+    private func acceptConnection(_ conn: NWConnection, crypto: WirelessCrypto? = nil, viaRelay: Bool = false) {
+        closeActiveConnection()
         activeConnection = conn
+        wirelessCrypto = crypto
         receivePending = false
         let generation = videoReceiveBudget.beginConnection()
         activeGeneration = generation
         hasClockSync = false
         hostSupportsManualDisconnect = nil
 
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self, self.activeConnection === conn, self.activeGeneration == generation else { return }
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self, let conn, self.activeConnection === conn, self.activeGeneration == generation else { return }
             switch state {
             case .ready:
-                self.onConnectionStateChanged?(false, "Windows · preparing display")
-                self.sendHelloReq()
-                self.receiveHeader(on: conn, generation: generation)
+                if let crypto {
+                    crypto.authenticate(on: conn, viaRelay: viaRelay) { [weak self] authenticated in
+                        guard let self, self.activeConnection === conn else { return }
+                        guard authenticated else { conn.cancel(); return }
+                        self.wirelessDeadline?.cancel()
+                        self.wirelessDeadline = nil
+                        self.beginProtocol(on: conn, generation: generation)
+                    }
+                } else {
+                    self.beginProtocol(on: conn, generation: generation)
+                }
             case .failed(let err):
-                if self.pendingDisconnect != nil {
-                    self.finishDisconnect(.unconfirmed)
-                    return
-                }
-                if self.activeConnection === conn {
-                    self.activeConnection = nil
-                    self.onConnectionStateChanged?(false, "Disconnected: \(err.localizedDescription)")
-                }
+                self.connectionEnded("Disconnected: \(err.localizedDescription)")
             case .cancelled:
-                if self.pendingDisconnect != nil {
-                    self.finishDisconnect(.unconfirmed)
-                    return
-                }
-                if self.activeConnection === conn {
-                    self.activeConnection = nil
-                    self.onConnectionStateChanged?(false, "Waiting for USB / Wired Host")
-                }
+                self.connectionEnded("Waiting for USB / Wired Host")
             default:
                 break
             }
@@ -220,7 +304,50 @@ final class WiredStreamServer {
         conn.start(queue: queue)
     }
 
-    private func sendHelloReq() {
+    private func connectionEnded(_ message: String) {
+        if pendingDisconnect != nil {
+            finishDisconnect(.unconfirmed)
+            return
+        }
+        wirelessDeadline?.cancel()
+        wirelessDeadline = nil
+        closeActiveConnection()
+        if let destination = wirelessDestination, !backgrounded {
+            onConnectionStateChanged?(false, "Wireless disconnected · retrying")
+            let retry = DispatchWorkItem { [weak self] in self?.dialWireless(destination) }
+            wirelessRetry?.cancel()
+            wirelessRetry = retry
+            queue.asyncAfter(deadline: .now() + 1, execute: retry)
+        } else {
+            onConnectionStateChanged?(false, message)
+        }
+    }
+
+    private func beginProtocol(on conn: NWConnection, generation: UInt64) {
+        guard !backgrounded, !canSendPackets else { return }
+        canSendPackets = true
+        if wirelessCrypto != nil {
+            lastWirelessPacketUs = MonotonicClock.nowMicros()
+            watchWirelessTraffic(on: conn, generation: generation)
+        }
+        onConnectionStateChanged?(false, "Windows · preparing display")
+        sendHelloReq(on: conn, generation: generation)
+        receiveHeader(on: conn, generation: generation)
+    }
+
+    private func watchWirelessTraffic(on conn: NWConnection, generation: UInt64) {
+        queue.asyncAfter(deadline: .now() + 4) { [weak self, weak conn] in
+            guard let self, let conn, self.activeConnection === conn,
+                  self.activeGeneration == generation, !self.backgrounded else { return }
+            if MonotonicClock.nowMicros() - self.lastWirelessPacketUs >= 8_000_000 {
+                conn.cancel()
+            } else {
+                self.watchWirelessTraffic(on: conn, generation: generation)
+            }
+        }
+    }
+
+    private func sendHelloReq(on conn: NWConnection, generation: UInt64) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let screen = UIScreen.main
@@ -241,7 +368,15 @@ final class WiredStreamServer {
                 edrHeadroomX100: edr,
                 deviceName: UIDevice.current.name
             )
-            self.sendPacket(type: .helloReq, payload: req.encode())
+            let payload = req.encode()
+            self.queue.async { [weak self] in
+                guard let self, self.activeConnection === conn, self.activeGeneration == generation,
+                      self.canSendPackets, !self.backgrounded, self.pendingDisconnect == nil else { return }
+                if self.wirelessCrypto != nil {
+                    self.sendWirePacket(type: .wirelessProfile, payload: self.wirelessProfile.encode(), on: conn)
+                }
+                self.sendWirePacket(type: .helloReq, payload: payload, on: conn)
+            }
         }
     }
 
@@ -275,25 +410,50 @@ final class WiredStreamServer {
     private func sendPacket(type: TxdrPacketType, payload: Data) {
         queue.async { [weak self] in
             guard let self, !self.backgrounded, self.pendingDisconnect == nil,
-                  let conn = self.activeConnection, conn.state == .ready else { return }
-            let seq = self.sendSeq
-            self.sendSeq &+= 1
-            let header = TxdrPacketHeader(
-                type: type,
-                payloadSize: UInt32(payload.count),
-                seqId: seq,
-                timestampUs: MonotonicClock.nowMicros()
-            )
-            var packet = header.encode()
-            if !payload.isEmpty { packet.append(payload) }
-            conn.send(content: packet, completion: .contentProcessed { _ in })
+                  self.canSendPackets, let conn = self.activeConnection else { return }
+            self.sendWirePacket(type: type, payload: payload, on: conn)
         }
+    }
+
+    private func sendWirePacket(type: TxdrPacketType, payload: Data, on conn: NWConnection,
+                                final: Bool = false, completion: ((Bool) -> Void)? = nil) {
+        let header = TxdrPacketHeader(type: type, payloadSize: UInt32(payload.count), seqId: sendSeq,
+                                      timestampUs: MonotonicClock.nowMicros())
+        sendSeq &+= 1
+        var packet = header.encode()
+        packet.append(payload)
+        if let wirelessCrypto {
+            guard let encrypted = wirelessCrypto.seal(packet) else {
+                completion?(false)
+                conn.cancel()
+                return
+            }
+            packet = encrypted
+        }
+        conn.send(content: packet, contentContext: final ? .finalMessage : .defaultMessage, isComplete: true,
+                  completion: .contentProcessed { error in
+            completion?(error == nil)
+            if error != nil { conn.cancel() }
+        })
     }
 
     private func receiveHeader(on conn: NWConnection, generation: UInt64) {
         guard activeConnection === conn, activeGeneration == generation,
               !receivePending, pendingDisconnect != nil || videoReceiveBudget.canReceive(generation) else { return }
         receivePending = true
+        if let wirelessCrypto {
+            wirelessCrypto.receive(on: conn) { [weak self] record in
+                guard let self, self.activeConnection === conn, self.activeGeneration == generation else { return }
+                self.receivePending = false
+                guard let record, record.count >= TxdrProtocol.headerSize,
+                      let header = TxdrPacketHeader(data: Data(record.prefix(TxdrProtocol.headerSize))),
+                      Int(header.payloadSize) == record.count - TxdrProtocol.headerSize else { conn.cancel(); return }
+                self.lastWirelessPacketUs = MonotonicClock.nowMicros()
+                self.handlePacket(header: header, payload: Data(record.dropFirst(TxdrProtocol.headerSize)), generation: generation)
+                self.receiveHeader(on: conn, generation: generation)
+            }
+            return
+        }
         conn.receive(minimumIncompleteLength: TxdrProtocol.headerSize, maximumLength: TxdrProtocol.headerSize) { [weak self] content, _, _, error in
             guard let self else { return }
             guard self.activeConnection === conn, self.activeGeneration == generation else { return }
@@ -359,12 +519,16 @@ final class WiredStreamServer {
 
         case .helloAck:
             if let ack = TxdrHelloAck(data: payload) {
+                isUsbSession = ack.transportActive == 1 && wirelessCrypto == nil
                 hostSupportsManualDisconnect = ack.supportsManualDisconnect
                 clockOffsetUs = Int64(recvUs) - Int64(ack.hostTimeUs)
                 hasClockSync = true
                 onConnectionStateChanged?(true, "Connected")
                 onHelloAck?(ack)
             }
+
+        case .wirelessPairingInfo:
+            if isUsbSession, usbPairingCallback != nil { finishUsbPairing(WirelessPairingDetails(payload: payload)) }
 
         case .ping:
             guard payload.count >= TxdrProtocol.pingPongSize else { return nil }

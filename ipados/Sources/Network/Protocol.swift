@@ -6,6 +6,8 @@ enum TxdrProtocol {
     static let version: UInt16 = 0x0001
     static let defaultTcpPort: UInt16 = 27420
     static let defaultUdpPort: UInt16 = 27421
+    static let wirelessTcpPort: UInt16 = 27421
+    static let relayTcpPort: UInt16 = 27422
 
     static let headerSize = 32
     static let videoMetaSize = 48
@@ -39,6 +41,9 @@ enum TxdrPacketType: UInt16 {
     case clientBackground = 0x0053
     case hostDisconnectReq = 0x0054
     case hostDisconnectAck = 0x0055
+    case wirelessProfile = 0x0056
+    case wirelessPairingReq = 0x0057
+    case wirelessPairingInfo = 0x0058
     case displayState = 0x0050
     case linkDiagnostics = 0x0051
 }

@@ -89,6 +89,9 @@ final class DisplayViewController: UIViewController {
             ? saved : TxdrPenModifierFlags.defaultZBrushPressurePercent
     }()
     private var manuallyDisconnected = UserDefaults.standard.bool(forKey: "TetherXDR.manuallyDisconnected")
+    private var connectionPreferences = ConnectionPreferences.load()
+    private var wirelessContentSize: CGSize?
+    private var activeTransport: UInt8 = 0
     private var awaitingDisconnect = false
     private var disconnectMessage: String?
     private var oledIdleTimeoutSec: TimeInterval = 300 // 5 minutes idle -> pure black OLED protect
@@ -141,7 +144,7 @@ final class DisplayViewController: UIViewController {
         updateInputForwarding()
         displayLink?.isPaused = false
         lastHudSampleTime = CACurrentMediaTime()
-        if !manuallyDisconnected { server.startListening() }
+        if !manuallyDisconnected { startSelectedConnection() }
     }
 
     func suspendListener() {
@@ -151,7 +154,7 @@ final class DisplayViewController: UIViewController {
         finishBackgroundTransition(generation: backgroundGeneration)
         backgroundGeneration &+= 1
         let generation = backgroundGeneration
-        backgroundTransition = UIApplication.shared.beginBackgroundTask(withName: "Pause wired display") { [weak self] in
+        backgroundTransition = UIApplication.shared.beginBackgroundTask(withName: "Pause TetherXDR display") { [weak self] in
             self?.finishBackgroundTransition(generation: generation)
         }
         guard !manuallyDisconnected else { return }
@@ -170,9 +173,18 @@ final class DisplayViewController: UIViewController {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        metalTouchView.frame = view.bounds
+        let bounds = view.bounds
+        if let size = wirelessContentSize, bounds.width > 0, bounds.height > 0 {
+            let fit = min(bounds.width / size.width, bounds.height / size.height)
+            let width = size.width * fit
+            let height = size.height * fit
+            metalTouchView.frame = CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2,
+                                          width: width, height: height)
+        } else {
+            metalTouchView.frame = bounds
+        }
         let scale = view.window?.screen.nativeScale ?? UIScreen.main.nativeScale
-        renderer?.updateDrawableSize(bounds: view.bounds, scale: scale)
+        renderer?.updateDrawableSize(bounds: metalTouchView.bounds, scale: scale)
         layoutFloatingOverlays()
     }
 
@@ -505,13 +517,54 @@ final class DisplayViewController: UIViewController {
         let settings = Item(title: isChinese ? "设置" : "Settings", icon: "gearshape", opensPage: true) { [weak self] in
             self?.showSettings()
         }
+        let connection = Item(title: isChinese ? "连接与画质" : "Connection and Quality",
+                              icon: "wifi", enabled: !awaitingDisconnect, opensPage: true) { [weak self] in
+            self?.showConnectionPreferences()
+        }
         let recoverInput = Item(title: isChinese ? "恢复笔和触控" : "Recover Pen and Touch", icon: "pencil") { [weak self] in
             self?.resetInputForwarding()
         }
-        let menu = XDRMenuController(items: [appInfo, settings, recoverInput, connectionAction()])
+        let menu = XDRMenuController(items: [connection, appInfo, settings, recoverInput, connectionAction()])
         menu.popoverPresentationController?.sourceView = pillButton
         menu.popoverPresentationController?.sourceRect = pillButton.bounds
         present(menu, animated: true)
+    }
+
+    private func showConnectionPreferences() {
+        let requestPairing: ((@escaping (WirelessPairingDetails?) -> Void) -> Void)? = telemetry.connected && activeTransport == 1
+            ? { [server] completion in server.requestUsbPairing(completion) } : nil
+        let form = XDRConnectionView(chinese: isChinese, fpsLimit: min(120, UIScreen.main.maximumFramesPerSecond),
+                                     preferences: connectionPreferences, requestPairing: requestPairing, apply: { [weak self] next in
+            guard let self, next.save() else { return false }
+            let previous = self.connectionPreferences
+            self.connectionPreferences = next
+            if self.manuallyDisconnected {
+                self.reconnectDisplay()
+            } else if previous.wireless != next.wireless || previous.destination != next.destination {
+                self.endStream()
+                self.startSelectedConnection()
+            } else if next.wireless && previous.profile != next.profile {
+                self.server.updateWirelessProfile(next.profile)
+            }
+            self.refreshLocalizedTexts()
+            self.dismiss(animated: true)
+            return true
+        }, cancel: { [weak self] in self?.dismiss(animated: true) })
+        let sheet = UIHostingController(rootView: form)
+        sheet.modalPresentationStyle = .formSheet
+        sheet.preferredContentSize = CGSize(width: 580, height: 720)
+        present(sheet, animated: true)
+    }
+
+    private func startSelectedConnection() {
+        if !connectionPreferences.wireless {
+            server.startListening()
+        } else if let destination = connectionPreferences.destination {
+            server.startWireless(destination, profile: connectionPreferences.profile)
+        } else {
+            server.stop()
+            telemetry.statusText = isChinese ? "请在 XDR → 连接与画质中填写配对信息。" : "Enter pairing details in Connection and Quality."
+        }
     }
 
     private func showAppInformation() {
@@ -522,8 +575,8 @@ final class DisplayViewController: UIViewController {
         let osVersion = UIDevice.current.systemVersion
         let protocolVersion = TxdrProtocol.version
         let message = isChinese
-            ? "TetherXDR · Windows 有线扩展显示\n版本 \(version) · 构建 \(build)\niPadOS \(osVersion) · TXDR 协议 v\(protocolVersion)\n连接方式：USB-C 或有线网卡直连"
-            : "TetherXDR · Wired Windows display extension\nVersion \(version) · Build \(build)\niPadOS \(osVersion) · TXDR protocol v\(protocolVersion)\nConnect via USB-C or wired Ethernet"
+            ? "TetherXDR · Windows 扩展显示\n版本 \(version) · 构建 \(build)\niPadOS \(osVersion) · TXDR 协议 v\(protocolVersion)\nUSB-C、有线网卡、无线直连或跨网中继"
+            : "TetherXDR · Windows display extension\nVersion \(version) · Build \(build)\niPadOS \(osVersion) · TXDR protocol v\(protocolVersion)\nUSB-C, wired Ethernet, wireless direct or internet relay"
         let alert = UIAlertController(title: isChinese ? "软件信息" : "About TetherXDR",
                                       message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: isChinese ? "完成" : "Done", style: .cancel))
@@ -582,11 +635,13 @@ final class DisplayViewController: UIViewController {
         UserDefaults.standard.set(false, forKey: "TetherXDR.manuallyDisconnected")
         telemetry.statusText = isChinese ? "正在等待 Windows" : "Waiting for Windows"
         refreshLocalizedTexts()
-        server.startListening()
+        startSelectedConnection()
     }
 
     private func endStream() {
         telemetry.connected = false
+        wirelessContentSize = nil
+        view.setNeedsLayout()
         idleCard.isHidden = false
         updateInputForwarding()
         // Keep VideoToolbox teardown ordered with packet decoding.
@@ -679,7 +734,17 @@ final class DisplayViewController: UIViewController {
                 self.telemetry.negotiatedRateState = 0
                 self.telemetry.chromaMode = ack.chromaMode
                 self.telemetry.colorSpace = ack.colorSpace
-                self.telemetry.transportLabel = (ack.transportActive == 2) ? "Wired NIC" : "USB usbmuxd"
+                self.telemetry.transportLabel = self.transportLabel(ack.transportActive)
+                self.activeTransport = ack.transportActive
+                if ack.transportActive >= 3 && ack.streamWidth > 0 && ack.streamHeight > 0 {
+                    self.wirelessContentSize = CGSize(width: CGFloat(ack.streamWidth), height: CGFloat(ack.streamHeight))
+                } else {
+                    self.wirelessContentSize = nil
+                }
+                self.view.setNeedsLayout()
+                let limit = Float(min(120, UIScreen.main.maximumFramesPerSecond))
+                let maxFps = ack.transportActive >= 3 ? min(limit, Float(ack.refreshHz)) : limit
+                self.displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: maxFps, maximum: maxFps, preferred: maxFps)
                 self.telemetry.targetBitrateMbps = Double(ack.targetBitrateKbps) / 1000.0
             }
         }
@@ -687,7 +752,7 @@ final class DisplayViewController: UIViewController {
         server.onLinkDiagnostics = { [weak self] diagnostic in
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.telemetry.transportLabel = diagnostic.transportActive == 2 ? "Wired NIC / TXDR TCP" : "USB usbmuxd / TXDR TCP"
+                self.telemetry.transportLabel = self.transportLabel(diagnostic.transportActive) + " / TXDR TCP"
                 self.telemetry.width = diagnostic.streamWidth
                 self.telemetry.height = diagnostic.streamHeight
                 self.telemetry.refreshHz = diagnostic.refreshHz
@@ -876,12 +941,17 @@ final class DisplayViewController: UIViewController {
         let hz = UIScreen.main.maximumFramesPerSecond
         if manuallyDisconnected {
             idleTitleLabel.text = awaitingDisconnect
-                ? (isChinese ? "正在断开有线连接" : "Disconnecting Wired Display")
+                ? (isChinese ? "正在断开连接" : "Disconnecting Display")
                 : (isChinese ? "TetherXDR · 已手动断开" : "TetherXDR · Disconnected")
             idleSubLabel.text = awaitingDisconnect
                 ? (isChinese ? "正在等待 Windows 撤除扩展显示屏。" : "Waiting for Windows to remove the extended display.")
                 : (disconnectMessage.map { $0 + "\n" } ?? "") +
                     (isChinese ? "需要恢复时，选择 XDR → 重新连接。" : "Choose Reconnect in the XDR menu to resume.")
+        } else if connectionPreferences.wireless {
+            idleTitleLabel.text = isChinese ? "TetherXDR · 无线连接" : "TetherXDR · Wireless"
+            idleSubLabel.text = isChinese
+                ? "\(connectionPreferences.viaRelay ? "跨网中继" : "直连") · \(connectionPreferences.address)\n状态：\(telemetry.statusText)"
+                : "\(connectionPreferences.viaRelay ? "Internet relay" : "Direct") · \(connectionPreferences.address)\nStatus: \(telemetry.statusText)"
         } else if isChinese {
             idleTitleLabel.text = "TetherXDR · 等待有线连接"
             idleSubLabel.text = """
@@ -902,6 +972,15 @@ final class DisplayViewController: UIViewController {
         refreshOverlayLabels()
         updateGlassAppearance()
         updateHudLabel()
+    }
+
+    private func transportLabel(_ active: UInt8) -> String {
+        switch active {
+        case 2: return "Wired NIC"
+        case 3: return isChinese ? "无线直连" : "Wireless Direct"
+        case 4: return isChinese ? "跨网中继" : "Wireless Relay"
+        default: return "USB usbmuxd"
+        }
     }
 
     private func updateHudLabel() {

@@ -62,7 +62,7 @@
         <string>UIInterfaceOrientationPortraitUpsideDown</string>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>TetherXDR 需要本地网络权限，用于通过 USB 隧道或有线直连网卡接收来自 Windows 电脑的 120Hz 高画质扩展画面与音频。</string>
+    <string>TetherXDR 需要本地网络权限，以便通过有线连接或局域网从已配对的 Windows 电脑接收扩展画面和音频。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_tetherxdr._tcp</string>

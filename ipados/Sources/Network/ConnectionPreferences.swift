@@ -9,14 +9,21 @@ struct WirelessStreamProfile: Equatable {
 
     var bitrate: Int {
         if custom { return customMbps }
-        let at60 = [5, 10, 20][quality]
+        let at60 = [5, 10, 20, 27][min(3, max(0, quality))]
         return max(3, (at60 * fps + 30) / 60)
     }
 
-    func encode() -> Data {
+    // Native dimensions are supplied by the active device/session in landscape order.
+    func encode(nativeWidth: UInt16, nativeHeight: UInt16) -> Data {
         var payload = Data(capacity: 8)
-        payload.appendLE(UInt16(quality == 2 ? 2560 : 1920))
-        payload.appendLE(UInt16(quality == 2 ? 1440 : 1080))
+        let dimensions: (UInt16, UInt16)
+        switch quality {
+        case 0, 1: dimensions = (1920, 1080)
+        case 2: dimensions = (2560, 1440)
+        default: dimensions = (nativeWidth, nativeHeight)
+        }
+        payload.appendLE(dimensions.0)
+        payload.appendLE(dimensions.1)
         payload.appendLE(UInt16(fps))
         payload.appendLE(UInt16(bitrate))
         return payload
@@ -86,7 +93,7 @@ struct ConnectionPreferences {
         if SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess, let bytes = result as? Data {
             prefs.key = String(decoding: bytes, as: UTF8.self)
         }
-        prefs.profile.quality = min(2, max(0, d.object(forKey: "TetherXDR.remote.quality") as? Int ?? 1))
+        prefs.profile.quality = min(3, max(0, d.object(forKey: "TetherXDR.remote.quality") as? Int ?? 1))
         let fps = d.integer(forKey: "TetherXDR.remote.fps")
         prefs.profile.fps = [30, 60, 90, 120].contains(fps) ? fps : 60
         prefs.profile.custom = d.bool(forKey: "TetherXDR.remote.custom")

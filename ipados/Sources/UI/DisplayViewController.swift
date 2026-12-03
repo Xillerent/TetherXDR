@@ -542,9 +542,11 @@ final class DisplayViewController: UIViewController {
                 self.reconnectDisplay()
             } else if previous.wireless != next.wireless || previous.destination != next.destination {
                 self.endStream()
-                self.startSelectedConnection()
+                self.startSelectedConnection(rebindWired: true)
             } else if next.wireless && previous.profile != next.profile {
                 self.server.updateWirelessProfile(next.profile)
+            } else if !next.wireless && !self.telemetry.connected {
+                self.server.startListening(rebind: true)
             }
             self.refreshLocalizedTexts()
             self.dismiss(animated: true)
@@ -556,9 +558,9 @@ final class DisplayViewController: UIViewController {
         present(sheet, animated: true)
     }
 
-    private func startSelectedConnection() {
+    private func startSelectedConnection(rebindWired: Bool = false) {
         if !connectionPreferences.wireless {
-            server.startListening()
+            server.startListening(rebind: rebindWired)
         } else if let destination = connectionPreferences.destination {
             server.startWireless(destination, profile: connectionPreferences.profile)
         } else {

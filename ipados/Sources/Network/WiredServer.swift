@@ -14,6 +14,7 @@ final class WiredStreamServer {
     private var activeConnection: NWConnection?
     private var wirelessDestination: WirelessDestination?
     private var wirelessProfile = WirelessStreamProfile()
+    private var nativeSize: (width: UInt16, height: UInt16)?
     private var wirelessCrypto: WirelessCrypto?
     private var wirelessRetry: DispatchWorkItem?
     private var wirelessDeadline: DispatchWorkItem?
@@ -43,18 +44,25 @@ final class WiredStreamServer {
     var onAudioPacket: ((TxdrAudioMeta, Data) -> Void)?
     var onDisplayState: ((TxdrDisplayPowerState) -> Void)?
 
-    func startListening(port: UInt16 = TxdrProtocol.defaultTcpPort) {
-        let serviceName = UIDevice.current.name
+    func startListening(port: UInt16 = TxdrProtocol.defaultTcpPort, rebind: Bool = false) {
         queue.async { [weak self] in
             guard let self, self.pendingDisconnect == nil else { return }
             self.backgrounded = false
             if self.wirelessDestination != nil || self.wirelessCrypto != nil {
+                if let conn = self.activeConnection, self.canSendPackets, self.wirelessCrypto != nil {
+                    self.sendWirePacket(type: .clientBackground, payload: Data(), on: conn, final: true) { _ in conn.cancel() }
+                    self.queue.asyncAfter(deadline: .now() + 0.25) { conn.cancel() }
+                    self.activeConnection = nil
+                }
                 self.stopWirelessAttempts()
                 self.closeActiveConnection()
             }
+            if rebind && self.activeConnection == nil { self.closeListener() }
             self.listenPort = port
             guard self.listener == nil else { return }
-            self.createListener(port: port, serviceName: serviceName)
+            self.retryListen?.cancel()
+            self.retryListen = nil
+            self.createListener(port: port)
         }
     }
 
@@ -77,8 +85,9 @@ final class WiredStreamServer {
             guard let self else { return }
             self.wirelessProfile = profile
             if self.wirelessDestination != nil, self.canSendPackets, self.pendingDisconnect == nil,
-               let conn = self.activeConnection {
-                self.sendWirePacket(type: .wirelessProfile, payload: profile.encode(), on: conn)
+               let conn = self.activeConnection, let size = self.nativeSize {
+                self.sendWirePacket(type: .wirelessProfile,
+                                    payload: profile.encode(nativeWidth: size.width, nativeHeight: size.height), on: conn)
             }
         }
     }
@@ -138,6 +147,7 @@ final class WiredStreamServer {
         isUsbSession = false
         videoReceiveBudget.endConnection(activeGeneration)
         canSendPackets = false
+        nativeSize = nil
         wirelessCrypto = nil
         receivePending = false
         let conn = activeConnection
@@ -145,20 +155,19 @@ final class WiredStreamServer {
         conn?.cancel()
     }
 
-    private func retryListener(port: UInt16, serviceName: String) {
+    private func retryListener(port: UInt16) {
         retryListen?.cancel()
         let retry = DispatchWorkItem { [weak self] in
-            guard let self, self.listenPort == port, self.listener == nil else { return }
-            self.createListener(port: port, serviceName: serviceName)
+            guard let self, !self.backgrounded, self.listenPort == port, self.listener == nil else { return }
+            self.createListener(port: port)
         }
         retryListen = retry
         queue.asyncAfter(deadline: .now() + 1, execute: retry)
     }
 
-    private func createListener(port: UInt16, serviceName: String) {
+    private func createListener(port: UInt16) {
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
-        tcpOptions.enableFastOpen = true
         tcpOptions.connectionTimeout = 5
 
         let params = NWParameters(tls: nil, tcp: tcpOptions)
@@ -168,12 +177,9 @@ final class WiredStreamServer {
         guard let nwPort = NWEndpoint.Port(rawValue: port),
               let newListener = try? NWListener(using: params, on: nwPort) else {
             onConnectionStateChanged?(false, "Listener init failed · retrying")
-            retryListener(port: port, serviceName: serviceName)
+            retryListener(port: port)
             return
         }
-
-        // Advertise Bonjour so direct wired NIC auto-mode can discover iPad automatically too
-        newListener.service = NWListener.Service(name: serviceName, type: "_tetherxdr._tcp")
 
         newListener.stateUpdateHandler = { [weak self, weak newListener] state in
             guard let self, let newListener, self.listener === newListener else { return }
@@ -182,20 +188,24 @@ final class WiredStreamServer {
                 if self.activeConnection == nil {
                     self.onConnectionStateChanged?(false, "Listening :\(port)")
                 }
-            case .failed(let err):
+            case .failed(let err), .waiting(let err):
                 newListener.cancel()
                 self.listener = nil
                 if self.activeConnection == nil {
                     self.onConnectionStateChanged?(false, "Listener failed · \(err.localizedDescription) · retrying")
                 }
-                self.retryListener(port: port, serviceName: serviceName)
+                self.retryListener(port: port)
+            case .cancelled:
+                self.listener = nil
+                self.retryListener(port: port)
             default:
                 break
             }
         }
 
         newListener.newConnectionHandler = { [weak self, weak newListener] conn in
-            guard let self, let newListener, self.listener === newListener else { conn.cancel(); return }
+            guard let self, let newListener, self.listener === newListener,
+                  self.activeConnection == nil else { conn.cancel(); return }
             self.acceptConnection(conn)
         }
 
@@ -372,8 +382,10 @@ final class WiredStreamServer {
             self.queue.async { [weak self] in
                 guard let self, self.activeConnection === conn, self.activeGeneration == generation,
                       self.canSendPackets, !self.backgrounded, self.pendingDisconnect == nil else { return }
+                self.nativeSize = (w, h)
                 if self.wirelessCrypto != nil {
-                    self.sendWirePacket(type: .wirelessProfile, payload: self.wirelessProfile.encode(), on: conn)
+                    self.sendWirePacket(type: .wirelessProfile,
+                                        payload: self.wirelessProfile.encode(nativeWidth: w, nativeHeight: h), on: conn)
                 }
                 self.sendWirePacket(type: .helloReq, payload: payload, on: conn)
             }

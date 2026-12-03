@@ -200,8 +200,14 @@ struct WirelessPairingInfoPayload {
 static_assert(sizeof(WirelessPairingInfoPayload) == 340);
 
 constexpr bool IsValidWirelessProfile(const WirelessProfilePayload& profile) {
-    const bool validSize = (profile.width == 1920 && profile.height == 1080) ||
+    const bool fixedSize = (profile.width == 1920 && profile.height == 1080) ||
                            (profile.width == 2560 && profile.height == 1440);
+    // Other dimensions are bounded even requests; the host must separately match
+    // native-mode requests to this authenticated client's HelloReq dimensions.
+    const bool boundedEvenSize = profile.width >= 2 && profile.height >= 2 &&
+                                 profile.width <= 8192 && profile.height <= 8192 &&
+                                 (profile.width % 2) == 0 && (profile.height % 2) == 0;
+    const bool validSize = fixedSize || boundedEvenSize;
     const bool validFps = profile.fps == 30 || profile.fps == 60 || profile.fps == 90 || profile.fps == 120;
     return validSize && validFps && profile.bitrate_mbps >= 3 && profile.bitrate_mbps <= 80;
 }

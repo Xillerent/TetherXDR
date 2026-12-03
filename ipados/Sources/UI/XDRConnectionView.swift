@@ -74,6 +74,7 @@ struct XDRConnectionView: View {
                             Text(text("省流 · 1080p", "Data saver · 1080p")).tag(0)
                             Text(text("高清 · 1080p", "HD · 1080p")).tag(1)
                             Text(text("超清 · 1440p", "Ultra · 1440p")).tag(2)
+                            Text(text("原画", "Native resolution")).tag(3)
                         }
                         Picker(text("帧率", "Frame rate"), selection: $preferences.profile.fps) {
                             ForEach([30, 60, 90, 120].filter { $0 <= fpsLimit }, id: \.self) { fps in

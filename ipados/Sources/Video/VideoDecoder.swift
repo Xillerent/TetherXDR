@@ -279,51 +279,62 @@ final class HevcStreamDecoder {
 final class DualVideoDecoderCoordinator {
     private let baseDecoder = HevcStreamDecoder()
     private let chromaDecoder = HevcStreamDecoder()
+    // The caller serializes packets. Only the paired base layer may run in parallel
+    // with chroma, and its lane owns the base VideoToolbox session and frame pairs.
+    private let baseQueue = DispatchQueue(label: "com.tetherxdr.decode.base", qos: .userInteractive)
 
     private var framePairer = DualStreamFramePairer<CVPixelBuffer, TxdrVideoFrameMeta>()
 
     var isHardwareAccelerated: Bool {
-        baseDecoder.isHardwareAccelerated && chromaDecoder.isHardwareAccelerated
+        baseQueue.sync { baseDecoder.isHardwareAccelerated } && chromaDecoder.isHardwareAccelerated
     }
 
     func reset() {
-        baseDecoder.reset()
+        baseQueue.sync {
+            baseDecoder.reset()
+            framePairer.reset()
+        }
         chromaDecoder.reset()
-        framePairer.reset()
     }
 
     func processVideoPacket(
         meta: TxdrVideoFrameMeta,
         payload: Data,
+        completion: @escaping () -> Void,
         onReady: (_ base: CVPixelBuffer, _ chroma: CVPixelBuffer?, _ meta: TxdrVideoFrameMeta, _ decodeUs: UInt32) -> Void
     ) {
         let outputPixelFormat = decodedPixelFormat(for: meta)
-        switch meta.chromaMode {
-        case .yuv420, .singleStream444:
-            if let buf = baseDecoder.decodeAnnexB(payload, width: meta.width, height: meta.height,
-                                                  outputPixelFormat: outputPixelFormat) {
-                onReady(buf, nil, meta, baseDecoder.lastDecodeUs)
-            }
-
-        case .dualHw444BaseY:
-            if let buf = baseDecoder.decodeAnnexB(payload, width: meta.width, height: meta.height,
-                                                  outputPixelFormat: outputPixelFormat) {
-                if meta.flags.contains(.pairEnd) {
-                    onReady(buf, nil, meta, baseDecoder.lastDecodeUs)
-                    framePairer.reset()
-                } else {
-                    framePairer.storeBase(frameId: meta.frameId, frame: buf, metadata: meta)
+        if meta.chromaMode == .dualHw444BaseY && !meta.flags.contains(.pairEnd) {
+            baseQueue.async {
+                defer { completion() }
+                if let decoded = self.baseDecoder.decodeAnnexB(payload, width: meta.width, height: meta.height,
+                                                                 outputPixelFormat: outputPixelFormat) {
+                    self.framePairer.storeBase(frameId: meta.frameId, frame: decoded, metadata: meta)
                 }
             }
+            return
+        }
 
-        case .dualHw444ChromaUV:
-            if let chromaBuf = chromaDecoder.decodeAnnexB(payload, width: meta.width, height: meta.height,
-                                                          outputPixelFormat: outputPixelFormat) {
-                if let pair = framePairer.takePair(frameId: meta.frameId, chroma: chromaBuf) {
-                    let combinedDecodeUs = max(baseDecoder.lastDecodeUs, chromaDecoder.lastDecodeUs)
-                    onReady(pair.base, pair.chroma, pair.metadata, combinedDecodeUs)
+        defer { completion() }
+        if meta.chromaMode == .dualHw444ChromaUV {
+            let chroma = chromaDecoder.decodeAnnexB(payload, width: meta.width, height: meta.height,
+                                                    outputPixelFormat: outputPixelFormat)
+            if let chroma {
+                let result = baseQueue.sync {
+                    (framePairer.takePair(frameId: meta.frameId, chroma: chroma), baseDecoder.lastDecodeUs)
+                }
+                if let pair = result.0 {
+                    onReady(pair.base, pair.chroma, pair.metadata, max(result.1, chromaDecoder.lastDecodeUs))
                 }
             }
+        } else {
+            let result = baseQueue.sync {
+                let buffer = baseDecoder.decodeAnnexB(payload, width: meta.width, height: meta.height,
+                                                       outputPixelFormat: outputPixelFormat)
+                if meta.chromaMode == .dualHw444BaseY { framePairer.reset() }
+                return (buffer, baseDecoder.lastDecodeUs)
+            }
+            if let buffer = result.0 { onReady(buffer, nil, meta, result.1) }
         }
     }
 

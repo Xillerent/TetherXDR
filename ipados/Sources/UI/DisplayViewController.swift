@@ -57,6 +57,8 @@ final class DisplayViewController: UIViewController {
 
     private var displayLink: CADisplayLink?
     private var hudTimer: Timer?
+    private var backgroundTransition: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundGeneration: UInt64 = 0
     private let telemetry = TelemetryState()
     private let statsLock = NSLock()
     private var lastPixelFormat: OSType = 0
@@ -112,11 +114,34 @@ final class DisplayViewController: UIViewController {
         center.addObserver(self, selector: #selector(suspendListener), name: UIApplication.didEnterBackgroundNotification, object: nil)
     }
 
-    @objc private func resumeListener() { server.startListening() }
+    @objc private func resumeListener() {
+        finishBackgroundTransition(generation: backgroundGeneration)
+        metalTouchView.setInputCaptureEnabled(inputCaptureEnabled)
+        displayLink?.isPaused = false
+        lastHudSampleTime = CACurrentMediaTime()
+        server.startListening()
+    }
 
     @objc private func suspendListener() {
-        server.stop()
+        metalTouchView.setInputCaptureEnabled(false)
+        displayLink?.isPaused = true
+        finishBackgroundTransition(generation: backgroundGeneration)
+        backgroundGeneration &+= 1
+        let generation = backgroundGeneration
+        backgroundTransition = UIApplication.shared.beginBackgroundTask(withName: "Pause wired display") { [weak self] in
+            self?.finishBackgroundTransition(generation: generation)
+        }
+        server.suspend { [weak self] in
+            DispatchQueue.main.async { self?.finishBackgroundTransition(generation: generation) }
+        }
         server.onConnectionStateChanged?(false, "Waiting for Windows")
+    }
+
+    private func finishBackgroundTransition(generation: UInt64) {
+        guard generation == backgroundGeneration, backgroundTransition != .invalid else { return }
+        let previous = backgroundTransition
+        backgroundTransition = .invalid
+        UIApplication.shared.endBackgroundTask(previous)
     }
 
     override func viewDidLayoutSubviews() {
@@ -448,8 +473,7 @@ final class DisplayViewController: UIViewController {
                 return
             }
             self.decodeQueue.async {
-                defer { completion() }
-                self.decoder.processVideoPacket(meta: meta, payload: payload) { baseBuf, chromaBuf, frameMeta, decodeUs in
+                self.decoder.processVideoPacket(meta: meta, payload: payload, completion: completion) { baseBuf, chromaBuf, frameMeta, decodeUs in
                     self.statsLock.lock()
                     self.decodedFramesInWindow += 1
                     self.statsLock.unlock()

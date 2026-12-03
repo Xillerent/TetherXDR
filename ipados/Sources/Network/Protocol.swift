@@ -35,6 +35,7 @@ enum TxdrPacketType: UInt16 {
     case inputTouch   = 0x0031
     case clientStats  = 0x0040
     case setupStatus = 0x0052
+    case clientBackground = 0x0053
     case displayState = 0x0050
     case linkDiagnostics = 0x0051
 }

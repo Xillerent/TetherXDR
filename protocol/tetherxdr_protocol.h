@@ -27,6 +27,7 @@ enum class PacketType : uint16_t {
 
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
     SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
+    ClientBackground = 0x0053, // Client -> Host, empty payload before iPadOS suspends the app
     DisplayState  = 0x0050, // Host -> Client active/sleep/idle-OLED state
     LinkDiagnostics = 0x0051, // Optional v1 extension; older peers may ignore
 };
@@ -258,6 +259,12 @@ struct ClientCadenceStats {
     uint8_t low_power_mode;
 };
 static_assert(sizeof(ClientCadenceStats) == 13);
+
+// Optional build 8 tail following ClientCadenceStats (41-byte ClientStats).
+struct ClientDecodeQueueStats {
+    uint32_t mean_wait_us; // Mean decode-enqueue to render-start wait for committed video in the HUD window
+};
+static_assert(sizeof(ClientDecodeQueueStats) == 4, "ClientDecodeQueueStats must be 4 bytes");
 
 struct SetupStatusPayload { uint32_t stage; uint32_t windows_problem_code; };
 static_assert(sizeof(SetupStatusPayload) == 8);

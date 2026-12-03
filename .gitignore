@@ -23,6 +23,7 @@ windows/vdd/downloaded/*
 releases/*/binaries/
 releases/*/build/
 releases/*/runtime/
+releases/*/candidate/*.zip
 
 # macOS / Xcode
 .DS_Store

@@ -207,7 +207,8 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             if (traceInput && std::isfinite(ev.pressure)) {
                 const auto state = static_cast<PenEventState>(ev.state);
                 if (state == PenEventState::Down) {
-                    trace_pen_min_ = trace_pen_max_ = ev.pressure;
+                    trace_pen_min_ = 1.0f;
+                    trace_pen_max_ = 0.0f;
                     trace_pen_moves_ = 0;
                     TXDR_LOG_INFO("[input] Pen down pressure=" + std::to_string(ev.pressure));
                 } else if (state == PenEventState::Move) {
@@ -216,8 +217,9 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
                     ++trace_pen_moves_;
                 } else if (state == PenEventState::Up) {
                     TXDR_LOG_INFO("[input] Pen up moves=" + std::to_string(trace_pen_moves_) +
-                                  " pressure_min=" + std::to_string(trace_pen_min_) +
-                                  " pressure_max=" + std::to_string(trace_pen_max_));
+                                  " move_pressure_min=" +
+                                  std::to_string(trace_pen_moves_ ? trace_pen_min_ : 0.0f) +
+                                  " move_pressure_max=" + std::to_string(trace_pen_max_));
                 }
             }
             input_.InjectPenEvent(ev);

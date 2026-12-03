@@ -263,6 +263,7 @@ final class DisplayViewController: UIViewController {
         stack.addArrangedSubview(makeActionButton(tag: 4, title: "请求刷新关键帧 (IDR)"))
         stack.addArrangedSubview(makeActionButton(tag: 5, title: "语言切换：中文 / English"))
         stack.addArrangedSubview(makeActionButton(tag: 6, title: "Windows 输入转发"))
+        stack.addArrangedSubview(makeActionButton(tag: 7, title: "恢复笔和触控"))
 
         NSLayoutConstraint.activate([
             settingsPanel.topAnchor.constraint(equalTo: pillButton.bottomAnchor, constant: 8),
@@ -327,9 +328,18 @@ final class DisplayViewController: UIViewController {
             UserDefaults.standard.set(inputCaptureEnabled, forKey: "TetherXDR.inputCaptureEnabled")
             metalTouchView.setInputCaptureEnabled(inputCaptureEnabled)
             refreshBooleanToggleButtons()
+        case 7:
+            resetInputForwarding()
+            toggleSettingsPanel()
         default:
             break
         }
+    }
+
+    private func resetInputForwarding() {
+        metalTouchView.setInputCaptureEnabled(false)
+        server.sendInputReset()
+        metalTouchView.setInputCaptureEnabled(inputCaptureEnabled)
     }
 
     private func refreshBooleanToggleButtons() {
@@ -347,6 +357,7 @@ final class DisplayViewController: UIViewController {
         update(2, enabled: metalTouchView.palmRejectionEnabled, chinese: "掌拒防误触", english: "Palm rejection")
         update(3, enabled: oledProtectEnabled, chinese: "OLED 护屏", english: "OLED care")
         update(6, enabled: inputCaptureEnabled, chinese: "输入转发", english: "Windows Input")
+        settingButtons[7]?.setTitle(isChinese ? "恢复笔和触控" : "Recover pen and touch", for: .normal)
     }
 
     private func setupBindings() {
@@ -394,6 +405,7 @@ final class DisplayViewController: UIViewController {
                 self.telemetry.statusText = msg
                 self.idleCard.isHidden = connected
                 if !connected {
+                    self.metalTouchView.setInputCaptureEnabled(false)
                     // Keep VideoToolbox session teardown ordered with packet decoding.
                     self.decodeQueue.async { [weak self] in
                         self?.decoder.reset()
@@ -402,6 +414,8 @@ final class DisplayViewController: UIViewController {
                     self.audioPlayer.stop()
                     self.isOledBlackActive = false
                     self.renderer?.setOledBlack(false)
+                } else {
+                    self.metalTouchView.setInputCaptureEnabled(self.inputCaptureEnabled)
                 }
                 self.refreshLocalizedTexts()
             }

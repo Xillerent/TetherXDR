@@ -33,6 +33,7 @@ enum TxdrPacketType: UInt16 {
     case audioPacket  = 0x0020
     case inputPen     = 0x0030
     case inputTouch   = 0x0031
+    case inputReset   = 0x0032
     case clientStats  = 0x0040
     case setupStatus = 0x0052
     case clientBackground = 0x0053

@@ -194,6 +194,10 @@ final class WiredStreamServer {
         sendPacket(type: .keyframeReq, payload: Data())
     }
 
+    func sendInputReset() {
+        sendPacket(type: .inputReset, payload: Data())
+    }
+
     func sendPenEvent(_ ev: TxdrPenEvent) {
         sendPacket(type: .inputPen, payload: ev.encode())
     }

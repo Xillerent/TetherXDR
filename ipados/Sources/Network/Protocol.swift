@@ -37,6 +37,8 @@ enum TxdrPacketType: UInt16 {
     case clientStats  = 0x0040
     case setupStatus = 0x0052
     case clientBackground = 0x0053
+    case hostDisconnectReq = 0x0054
+    case hostDisconnectAck = 0x0055
     case displayState = 0x0050
     case linkDiagnostics = 0x0051
 }
@@ -152,6 +154,7 @@ struct TxdrHelloAck {
     var colorSpace: TxdrColorSpace
     var audioEnabled: Bool
     var transportActive: UInt8
+    var supportsManualDisconnect: Bool
     var targetBitrateKbps: UInt32
     var hostTimeUs: UInt64
 
@@ -165,6 +168,7 @@ struct TxdrHelloAck {
         self.colorSpace = TxdrColorSpace(rawValue: data[data.startIndex + 8]) ?? .displayP3Sdr
         self.audioEnabled = data[data.startIndex + 9] != 0
         self.transportActive = data[data.startIndex + 10]
+        self.supportsManualDisconnect = data[data.startIndex + 11] & 1 != 0
         self.targetBitrateKbps = data.readLE(UInt32.self, at: 12)
         self.hostTimeUs = data.readLE(UInt64.self, at: 16)
     }

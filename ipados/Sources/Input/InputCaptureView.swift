@@ -21,6 +21,11 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     private var isEraserToggled: Bool = false
     private var lastPenEvent: TxdrPenEvent?
     private var penInContact: Bool = false
+    private var forwardedPenInContact = false
+    private var pressureBuffer = PencilPressureBuffer()
+    private var pressureFlush: DispatchWorkItem?
+    private var pressureDeadline: TimeInterval?
+    private let tracePencilPressure = UserDefaults.standard.bool(forKey: "TetherXDR.tracePencilPressure")
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -65,11 +70,9 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
     func setInputCaptureEnabled(_ enabled: Bool) {
         if !enabled {
-            if penInContact, let lastPenEvent {
-                var cancel = lastPenEvent
-                cancel.state = 4 // Cancel
-                cancel.pressure = 0
-                onPenEvent?(cancel)
+            discardQueuedPressure()
+            if forwardedPenInContact {
+                cancelForwardedPencil()
             } else if let lastPenEvent, lastPenEvent.state == 0 || lastPenEvent.state == 3 {
                 var leave = lastPenEvent
                 leave.state = 5 // Leave
@@ -88,6 +91,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             activeFingerPoints.removeAll(keepingCapacity: true)
             lastPencilTime = 0
             penInContact = false
+            lastPenEvent = nil
         }
         inputCaptureEnabled = enabled
     }
@@ -100,7 +104,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
         // UIKit can deliver a hover transition at the same time as a contact.
         // The touch stream owns the stroke until its actual end/cancel.
-        guard inputCaptureEnabled, !penInContact else { return }
+        guard inputCaptureEnabled, !penInContact, pressureBuffer.isEmpty else { return }
         let loc = recognizer.location(in: self)
         let norm = normalize(point: loc)
         let alt = Float(recognizer.altitudeAngle)
@@ -183,6 +187,71 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         processTouches(touches, phaseState: 4, event: event)
     }
 
+    override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
+        guard inputCaptureEnabled, !pressureBuffer.isEmpty else { return }
+        for touch in touches where touch.type == .pencil {
+            if let index = touch.estimationUpdateIndex?.intValue,
+               !touch.estimatedProperties.contains(.force) {
+                pressureBuffer.correctPressure(estimationID: index, pressure: normalizedPressure(touch))
+            }
+        }
+        forwardQueuedPressure(now: CACurrentMediaTime())
+    }
+
+    private func normalizedPressure(_ touch: UITouch) -> Float {
+        let limit = touch.maximumPossibleForce > 0 ? touch.maximumPossibleForce : 1.0
+        return Float(min(max(touch.force / limit, 0.0), 1.0))
+    }
+
+    private func cancelForwardedPencil() {
+        if forwardedPenInContact, var cancel = lastPenEvent {
+            cancel.state = 4
+            cancel.pressure = 0
+            sendPencilContact(cancel)
+        }
+    }
+
+    private func sendPencilContact(_ event: TxdrPenEvent) {
+        lastPenEvent = event
+        forwardedPenInContact = event.state == 1 || event.state == 2
+        onPenEvent?(event)
+        if tracePencilPressure && event.state == 3 {
+            logPencilPressure()
+        }
+    }
+
+    private func logPencilPressure() {
+        NSLog("[TetherXDR] Pencil pressure buffered=%d corrected=%d fallback=%d",
+              pressureBuffer.queuedCount, pressureBuffer.correctedCount, pressureBuffer.expiredCount)
+    }
+
+    private func discardQueuedPressure() {
+        pressureFlush?.cancel()
+        pressureFlush = nil
+        pressureDeadline = nil
+        pressureBuffer.reset()
+    }
+
+    private func forwardQueuedPressure(now: TimeInterval, flush: Bool = false) {
+        for sample in pressureBuffer.drain(now: now, flush: flush) {
+            sendPencilContact(sample)
+        }
+        let next = pressureBuffer.nextDeadline
+        guard pressureDeadline != next else { return }
+        pressureFlush?.cancel()
+        pressureFlush = nil
+        pressureDeadline = next
+        guard let next else { return }
+        let release = DispatchWorkItem { [weak self] in
+            guard let self, self.pressureDeadline == next else { return }
+            self.pressureFlush = nil
+            self.pressureDeadline = nil
+            self.forwardQueuedPressure(now: CACurrentMediaTime())
+        }
+        pressureFlush = release
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, next - now), execute: release)
+    }
+
     private func processTouches(_ touches: Set<UITouch>, phaseState: UInt16, event: UIEvent?) {
         guard inputCaptureEnabled else { return }
         var fingerPoints: [TxdrTouchPoint] = []
@@ -192,13 +261,24 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             if touch.type == .pencil {
                 lastPencilTime = now
 
+                if phaseState == 4 {
+                    discardQueuedPressure()
+                    penInContact = false
+                    cancelForwardedPencil()
+                    continue
+                }
+                if phaseState == 1 {
+                    forwardQueuedPressure(now: now, flush: true)
+                    cancelForwardedPencil()
+                    pressureBuffer.reset()
+                }
+
                 let coalesced = event?.coalescedTouches(for: touch) ?? []
-                let samples = coalesced.isEmpty || phaseState == 4 ? [touch] : coalesced
+                let samples = coalesced.isEmpty ? [touch] : coalesced
                 for (idx, sample) in samples.enumerated() {
                     let pt = sample.preciseLocation(in: self)
                     let norm = normalize(point: pt)
-                    let maxForce = sample.maximumPossibleForce > 0 ? sample.maximumPossibleForce : 1.0
-                    let pressure = Float(min(max(sample.force / maxForce, 0.0), 1.0))
+                    let pressure = normalizedPressure(sample)
                     let alt = Float(sample.altitudeAngle)
                     let azVec = sample.azimuthUnitVector(in: self)
                     let (tiltX, tiltY) = computeTiltDegrees(altitude: alt, azVec: azVec)
@@ -216,7 +296,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                     let ev = TxdrPenEvent(
                         normX: norm.x,
                         normY: norm.y,
-                        pressure: sampleState == 3 || sampleState == 4 ? 0 : pressure,
+                        pressure: sampleState == 3 ? 0 : pressure,
                         tiltXDeg: tiltX,
                         tiltYDeg: tiltY,
                         rollDeg: rollDeg,
@@ -225,10 +305,17 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                         buttons: isEraserToggled ? (1 << 1) : 0,
                         actionCode: 0
                     )
-                    lastPenEvent = ev
-                    penInContact = (sampleState == 1 || sampleState == 2)
-                    onPenEvent?(ev)
+                    penInContact = sampleState == 1 || sampleState == 2
+                    let updateID = (sampleState != 3 &&
+                                    sample.estimatedPropertiesExpectingUpdates.contains(.force))
+                        ? sample.estimationUpdateIndex?.intValue : nil
+                    if updateID == nil && pressureBuffer.isEmpty {
+                        sendPencilContact(ev)
+                    } else {
+                        pressureBuffer.append(ev, estimationID: updateID, now: now)
+                    }
                 }
+                forwardQueuedPressure(now: now)
             } else if touch.type == .direct {
                 // Palm rejection while pencil is active or within 250ms grace window
                 // A missing hover leave must not block direct touches indefinitely.

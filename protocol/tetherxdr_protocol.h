@@ -29,6 +29,8 @@ enum class PacketType : uint16_t {
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
     SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
     ClientBackground = 0x0053, // Client -> Host, empty payload before iPadOS suspends the app
+    HostDisconnectReq = 0x0054, // Client -> Host, empty payload; explicitly remove this session's VDD output
+    HostDisconnectAck = 0x0055, // Host -> Client, HostDisconnectAckPayload
     DisplayState  = 0x0050, // Host -> Client active/sleep/idle-OLED state
     LinkDiagnostics = 0x0051, // Optional v1 extension; older peers may ignore
 };
@@ -71,6 +73,8 @@ enum class DisplayPowerState : uint8_t {
     IdleOledBlack   = 2,
     Disconnecting   = 3,
 };
+
+static constexpr uint8_t kHelloAckFlagHostDisconnect = 1u << 0; // HelloAckPayload.reserved0
 
 enum class PenEventState : uint16_t {
     Hover  = 0,
@@ -153,6 +157,12 @@ struct HelloAckPayload {
     uint64_t host_time_us;       // Host monotonic baseline for clock sync
 };
 static_assert(sizeof(HelloAckPayload) == 24, "HelloAckPayload must be 24 bytes");
+
+struct HostDisconnectAckPayload {
+    uint16_t status;             // 0=VDD session teardown succeeded, 1=VDD removal/restore failed
+    uint16_t reserved;
+};
+static_assert(sizeof(HostDisconnectAckPayload) == 4, "HostDisconnectAckPayload must be 4 bytes");
 
 struct ConfigUpdatePayload {
     uint16_t width;

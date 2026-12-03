@@ -3,6 +3,10 @@ import Network
 import UIKit
 
 final class WiredStreamServer {
+    enum DisconnectResult {
+        case removed, removalFailed, unconfirmed
+    }
+
     private let queue = DispatchQueue(label: "com.tetherxdr.network", qos: .userInteractive)
     private var listener: NWListener?
     private var listenPort: UInt16?
@@ -13,6 +17,9 @@ final class WiredStreamServer {
     private var receivePending = false
     private var backgrounded = false
     private var sendSeq: UInt64 = 1
+    private var pendingDisconnect: ((DisconnectResult) -> Void)?
+    private var disconnectTimeout: DispatchWorkItem?
+    private var hostSupportsManualDisconnect: Bool?
 
     // Clock offset estimate: client_us - host_us
     private var clockOffsetUs: Int64 = 0
@@ -29,7 +36,7 @@ final class WiredStreamServer {
     func startListening(port: UInt16 = TxdrProtocol.defaultTcpPort) {
         let serviceName = UIDevice.current.name
         queue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.pendingDisconnect == nil else { return }
             self.backgrounded = false
             self.listenPort = port
             guard self.listener == nil else { return }
@@ -100,11 +107,7 @@ final class WiredStreamServer {
         queue.async { [weak self] in
             guard let self else { completion(); return }
             self.backgrounded = true
-            self.listenPort = nil
-            self.retryListen?.cancel()
-            self.retryListen = nil
-            self.listener?.cancel()
-            self.listener = nil
+            self.closeListener()
             guard let conn = self.activeConnection, conn.state == .ready else {
                 self.activeConnection?.cancel()
                 completion()
@@ -121,16 +124,59 @@ final class WiredStreamServer {
 
     func stop() {
         queue.sync {
-            listenPort = nil
-            retryListen?.cancel()
-            retryListen = nil
+            closeListener()
+            disconnectTimeout?.cancel()
+            pendingDisconnect = nil
             videoReceiveBudget.endConnection(activeGeneration)
             activeConnection?.cancel()
             activeConnection = nil
             receivePending = false
-            listener?.cancel()
-            listener = nil
         }
+    }
+
+    private func closeListener() {
+        listenPort = nil
+        retryListen?.cancel()
+        retryListen = nil
+        listener?.cancel()
+        listener = nil
+    }
+
+    func disconnectDisplay(completion: @escaping (DisconnectResult) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { completion(.unconfirmed); return }
+            self.closeListener()
+            self.pendingDisconnect = completion
+            guard let conn = self.activeConnection, conn.state == .ready,
+                  self.hostSupportsManualDisconnect != false else {
+                self.finishDisconnect(.unconfirmed)
+                return
+            }
+            let deadline = DispatchWorkItem { [weak self] in self?.finishDisconnect(.unconfirmed) }
+            self.disconnectTimeout = deadline
+            self.queue.asyncAfter(deadline: .now() + 8, execute: deadline)
+            let header = TxdrPacketHeader(type: .hostDisconnectReq, payloadSize: 0,
+                                          seqId: self.sendSeq, timestampUs: MonotonicClock.nowMicros())
+            self.sendSeq &+= 1
+            conn.send(content: header.encode(), completion: .contentProcessed { [weak self] error in
+                guard let self, self.activeConnection === conn, error != nil else { return }
+                self.finishDisconnect(.unconfirmed)
+            })
+            self.receiveHeader(on: conn, generation: self.activeGeneration)
+        }
+    }
+
+    private func finishDisconnect(_ result: DisconnectResult) {
+        guard let completion = pendingDisconnect else { return }
+        pendingDisconnect = nil
+        disconnectTimeout?.cancel()
+        disconnectTimeout = nil
+        videoReceiveBudget.endConnection(activeGeneration)
+        let conn = activeConnection
+        activeConnection = nil
+        receivePending = false
+        conn?.cancel()
+        completion(result)
     }
 
     private func acceptConnection(_ conn: NWConnection) {
@@ -140,6 +186,7 @@ final class WiredStreamServer {
         let generation = videoReceiveBudget.beginConnection()
         activeGeneration = generation
         hasClockSync = false
+        hostSupportsManualDisconnect = nil
 
         conn.stateUpdateHandler = { [weak self] state in
             guard let self, self.activeConnection === conn, self.activeGeneration == generation else { return }
@@ -149,11 +196,19 @@ final class WiredStreamServer {
                 self.sendHelloReq()
                 self.receiveHeader(on: conn, generation: generation)
             case .failed(let err):
+                if self.pendingDisconnect != nil {
+                    self.finishDisconnect(.unconfirmed)
+                    return
+                }
                 if self.activeConnection === conn {
                     self.activeConnection = nil
                     self.onConnectionStateChanged?(false, "Disconnected: \(err.localizedDescription)")
                 }
             case .cancelled:
+                if self.pendingDisconnect != nil {
+                    self.finishDisconnect(.unconfirmed)
+                    return
+                }
                 if self.activeConnection === conn {
                     self.activeConnection = nil
                     self.onConnectionStateChanged?(false, "Waiting for USB / Wired Host")
@@ -219,7 +274,8 @@ final class WiredStreamServer {
 
     private func sendPacket(type: TxdrPacketType, payload: Data) {
         queue.async { [weak self] in
-            guard let self, !self.backgrounded, let conn = self.activeConnection, conn.state == .ready else { return }
+            guard let self, !self.backgrounded, self.pendingDisconnect == nil,
+                  let conn = self.activeConnection, conn.state == .ready else { return }
             let seq = self.sendSeq
             self.sendSeq &+= 1
             let header = TxdrPacketHeader(
@@ -236,13 +292,13 @@ final class WiredStreamServer {
 
     private func receiveHeader(on conn: NWConnection, generation: UInt64) {
         guard activeConnection === conn, activeGeneration == generation,
-              !receivePending, videoReceiveBudget.canReceive(generation) else { return }
+              !receivePending, pendingDisconnect != nil || videoReceiveBudget.canReceive(generation) else { return }
         receivePending = true
-        conn.receive(minimumIncompleteLength: TxdrProtocol.headerSize, maximumLength: TxdrProtocol.headerSize) { [weak self] content, _, isComplete, error in
+        conn.receive(minimumIncompleteLength: TxdrProtocol.headerSize, maximumLength: TxdrProtocol.headerSize) { [weak self] content, _, _, error in
             guard let self else { return }
             guard self.activeConnection === conn, self.activeGeneration == generation else { return }
             self.receivePending = false
-            if error != nil || isComplete {
+            if error != nil {
                 conn.cancel()
                 return
             }
@@ -265,24 +321,29 @@ final class WiredStreamServer {
     private func receivePayload(on conn: NWConnection, header: TxdrPacketHeader, length: Int, generation: UInt64) {
         guard activeConnection === conn, activeGeneration == generation, !receivePending else { return }
         receivePending = true
-        conn.receive(minimumIncompleteLength: length, maximumLength: length) { [weak self] content, _, isComplete, error in
+        conn.receive(minimumIncompleteLength: length, maximumLength: length) { [weak self] content, _, _, error in
             guard let self else { return }
             guard self.activeConnection === conn, self.activeGeneration == generation else { return }
             self.receivePending = false
-            if error != nil || isComplete {
+            guard error == nil, let payload = content, payload.count == length else {
                 conn.cancel()
                 return
             }
-            if let payload = content {
-                let ticket = self.handlePacket(header: header, payload: payload, generation: generation)
-                if ticket != nil && !self.videoReceiveBudget.canReceive(generation) { return }
-            }
+            let ticket = self.handlePacket(header: header, payload: payload, generation: generation)
+            if ticket != nil && !self.videoReceiveBudget.canReceive(generation) { return }
             self.receiveHeader(on: conn, generation: generation)
         }
     }
 
     private func handlePacket(header: TxdrPacketHeader, payload: Data, generation: UInt64) -> VideoReceiveBudget.Ticket? {
         guard let type = TxdrPacketType(rawValue: header.type) else { return nil }
+        if pendingDisconnect != nil {
+            if type == .hostDisconnectAck, payload.count == 4 {
+                let status = payload.readLE(UInt16.self, at: 0)
+                finishDisconnect(status == 0 ? .removed : .removalFailed)
+            }
+            return nil
+        }
         let recvUs = MonotonicClock.nowMicros()
 
         switch type {
@@ -298,6 +359,7 @@ final class WiredStreamServer {
 
         case .helloAck:
             if let ack = TxdrHelloAck(data: payload) {
+                hostSupportsManualDisconnect = ack.supportsManualDisconnect
                 clockOffsetUs = Int64(recvUs) - Int64(ack.hostTimeUs)
                 hasClockSync = true
                 onConnectionStateChanged?(true, "Connected")

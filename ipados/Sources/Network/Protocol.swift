@@ -37,6 +37,8 @@ enum TxdrPacketType: UInt16 {
     case clientStats  = 0x0040
     case setupStatus = 0x0052
     case clientBackground = 0x0053
+    case hostDisconnectReq = 0x0054
+    case hostDisconnectAck = 0x0055
     case displayState = 0x0050
     case linkDiagnostics = 0x0051
 }
@@ -152,6 +154,7 @@ struct TxdrHelloAck {
     var colorSpace: TxdrColorSpace
     var audioEnabled: Bool
     var transportActive: UInt8
+    var supportsManualDisconnect: Bool
     var targetBitrateKbps: UInt32
     var hostTimeUs: UInt64
 
@@ -165,6 +168,7 @@ struct TxdrHelloAck {
         self.colorSpace = TxdrColorSpace(rawValue: data[data.startIndex + 8]) ?? .displayP3Sdr
         self.audioEnabled = data[data.startIndex + 9] != 0
         self.transportActive = data[data.startIndex + 10]
+        self.supportsManualDisconnect = data[data.startIndex + 11] & 1 != 0
         self.targetBitrateKbps = data.readLE(UInt32.self, at: 12)
         self.hostTimeUs = data.readLE(UInt64.self, at: 16)
     }
@@ -279,6 +283,8 @@ struct TxdrPenEvent {
     var state: UInt16
     var buttons: UInt16
     var actionCode: UInt32
+    /// PenEventPayload.reserved metadata: modifier bits 0–1 and pressure percent bits 8–16.
+    var modifiers: UInt32 = 0
 
     func encode() -> Data {
         var d = Data(capacity: TxdrProtocol.penEventSize)
@@ -292,8 +298,23 @@ struct TxdrPenEvent {
         d.appendLE(state)
         d.appendLE(buttons)
         d.appendLE(actionCode)
-        d.appendLE(UInt32(0))
+        d.appendLE(modifiers)
         return d
+    }
+}
+
+enum TxdrPenModifierFlags {
+    static let control: UInt32 = 1 << 0
+    static let zBrushMaskEnabled: UInt32 = 1 << 1
+    static let zBrushPressureRange: ClosedRange<Int> = 50...300
+    static let defaultZBrushPressurePercent = 100
+    static let zBrushPressureShift = 8
+    static let zBrushPressureMask: UInt32 = 0x0001FF00
+
+    static func pressurePercent(_ percent: Int, combinedWith flags: UInt32 = 0) -> UInt32 {
+        let bounded = min(max(percent, zBrushPressureRange.lowerBound), zBrushPressureRange.upperBound)
+        let pressureBits = UInt32(bounded) << zBrushPressureShift
+        return (flags & ~zBrushPressureMask) | (pressureBits & zBrushPressureMask)
     }
 }
 

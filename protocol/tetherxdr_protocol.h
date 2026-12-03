@@ -29,6 +29,8 @@ enum class PacketType : uint16_t {
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
     SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
     ClientBackground = 0x0053, // Client -> Host, empty payload before iPadOS suspends the app
+    HostDisconnectReq = 0x0054, // Client -> Host, empty payload; explicitly remove this session's VDD output
+    HostDisconnectAck = 0x0055, // Host -> Client, HostDisconnectAckPayload
     DisplayState  = 0x0050, // Host -> Client active/sleep/idle-OLED state
     LinkDiagnostics = 0x0051, // Optional v1 extension; older peers may ignore
 };
@@ -72,6 +74,8 @@ enum class DisplayPowerState : uint8_t {
     Disconnecting   = 3,
 };
 
+static constexpr uint8_t kHelloAckFlagHostDisconnect = 1u << 0; // HelloAckPayload.reserved0
+
 enum class PenEventState : uint16_t {
     Hover  = 0,
     Down   = 1,
@@ -87,6 +91,24 @@ enum PenButtonFlags : uint16_t {
     kPenFlagSqueeze   = 1u << 2,
     kPenFlagDoubleTap = 1u << 3,
 };
+
+enum PenModifierFlags : uint32_t {
+    kPenModifierCtrl = 1u << 0, // iPad physical keyboard Control held for this Pencil event
+    kPenModifierZBrushMaskEnabled = 1u << 1, // User enabled the ZBrush Ctrl+Pencil compatibility path
+};
+
+static constexpr uint32_t kPenPressureStrengthShift = 8u;
+static constexpr uint32_t kPenPressureStrengthMask = 0x0001FF00u; // Bits 8..16, unsigned percent
+static constexpr uint16_t kPenPressureStrengthDefault = 100u;
+static constexpr uint16_t kPenPressureStrengthMin = 50u;
+static constexpr uint16_t kPenPressureStrengthMax = 300u;
+
+constexpr uint16_t DecodePenPressureStrengthPercent(uint32_t reserved) {
+    const uint32_t value = (reserved & kPenPressureStrengthMask) >> kPenPressureStrengthShift;
+    return value == 0 || value == kPenPressureStrengthDefault ||
+           value < kPenPressureStrengthMin || value > kPenPressureStrengthMax
+        ? kPenPressureStrengthDefault : static_cast<uint16_t>(value);
+}
 
 enum ClientOutputFlags : uint16_t {
     kClientOutputDecoded10Bit = 1u << 0, // Presented decoded pixel buffer uses 10-bit format
@@ -154,6 +176,12 @@ struct HelloAckPayload {
 };
 static_assert(sizeof(HelloAckPayload) == 24, "HelloAckPayload must be 24 bytes");
 
+struct HostDisconnectAckPayload {
+    uint16_t status;             // 0=VDD session teardown succeeded, 1=VDD removal/restore failed
+    uint16_t reserved;
+};
+static_assert(sizeof(HostDisconnectAckPayload) == 4, "HostDisconnectAckPayload must be 4 bytes");
+
 struct ConfigUpdatePayload {
     uint16_t width;
     uint16_t height;
@@ -215,7 +243,7 @@ struct PenEventPayload {
     uint16_t state;              // PenEventState
     uint16_t buttons;            // PenButtonFlags
     uint32_t action_code;        // PenActionCode
-    uint32_t reserved;
+    uint32_t reserved;           // PenModifierFlags plus bits 8..16 pressure strength percent (0/100=default)
 };
 static_assert(sizeof(PenEventPayload) == 40, "PenEventPayload must be 40 bytes");
 

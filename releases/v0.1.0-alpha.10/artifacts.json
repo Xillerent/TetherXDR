@@ -1,0 +1,18 @@
+{
+  "versionTag": "v0.1.0-alpha.10",
+  "version": "0.1.0-alpha.10",
+  "buildNumber": 10,
+  "createdUtc": "2026-12-03T07:20:29.6457627Z",
+  "artifacts": [
+    {
+      "file": "TetherXDR-iPadOS-v0.1.0-alpha.10-unsigned.ipa",
+      "bytes": 152924,
+      "sha256": "645e168f0d7db054df553adf085c036f09f39ecadaea2b2adfd4454532db8137"
+    },
+    {
+      "file": "TetherXDR-Windows-x64-v0.1.0-alpha.10.zip",
+      "bytes": 327759,
+      "sha256": "4ded2cdf6489e9d6750277f6a89e7ffbed13b094ac63c865deef3c97a8a5a450"
+    }
+  ]
+}

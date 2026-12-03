@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <thread>
@@ -154,8 +155,14 @@ LiveTelemetry TetherEngine::GetTelemetry() {
 
 void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vector<uint8_t>& payload) {
     auto type = static_cast<PacketType>(hdr.type);
-    if (type != PacketType::HelloReq && !streaming_active_.load()) return;
-    if (suspended_or_locked_.load() && (type == PacketType::InputPen || type == PacketType::InputTouch)) return;
+    const bool isInput = type == PacketType::InputPen || type == PacketType::InputTouch ||
+                         type == PacketType::InputReset;
+    if (isInput) {
+        if (!input_target_ready_.load() || !transport_.IsConnected() || suspended_or_locked_.load()) return;
+    } else if (type != PacketType::HelloReq && !streaming_active_.load()) {
+        return;
+    }
+    static const bool traceInput = GetEnvironmentVariableW(L"TETHERXDR_INPUT_TRACE", nullptr, 0) != 0;
     switch (type) {
     case PacketType::HelloReq: {
         if (payload.size() >= sizeof(HelloReqPayload)) {
@@ -185,11 +192,34 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         idr_requested_.store(true);
         break;
 
+    case PacketType::InputReset:
+        if (payload.empty()) {
+            input_.RecreateDevices();
+            TXDR_LOG_INFO("Reset Windows pen and touch devices at iPad request.");
+        }
+        break;
+
     case PacketType::InputPen: {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         if (config_.pen_input_enabled && payload.size() >= sizeof(PenEventPayload)) {
             PenEventPayload ev{};
             std::memcpy(&ev, payload.data(), sizeof(ev));
+            if (traceInput && std::isfinite(ev.pressure)) {
+                const auto state = static_cast<PenEventState>(ev.state);
+                if (state == PenEventState::Down) {
+                    trace_pen_min_ = trace_pen_max_ = ev.pressure;
+                    trace_pen_moves_ = 0;
+                    TXDR_LOG_INFO("[input] Pen down pressure=" + std::to_string(ev.pressure));
+                } else if (state == PenEventState::Move) {
+                    trace_pen_min_ = std::min(trace_pen_min_, ev.pressure);
+                    trace_pen_max_ = std::max(trace_pen_max_, ev.pressure);
+                    ++trace_pen_moves_;
+                } else if (state == PenEventState::Up) {
+                    TXDR_LOG_INFO("[input] Pen up moves=" + std::to_string(trace_pen_moves_) +
+                                  " pressure_min=" + std::to_string(trace_pen_min_) +
+                                  " pressure_max=" + std::to_string(trace_pen_max_));
+                }
+            }
             input_.InjectPenEvent(ev);
         }
         break;
@@ -205,6 +235,10 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
                 std::vector<TouchPoint> pts(count);
                 if (count > 0) {
                     std::memcpy(pts.data(), payload.data() + sizeof(TouchBatchHeader), count * sizeof(TouchPoint));
+                    if (traceInput && std::any_of(pts.begin(), pts.end(),
+                        [](const TouchPoint& p) { return p.state == 1 || p.state == 3; })) {
+                        TXDR_LOG_INFO("[input] Touch contacts=" + std::to_string(count));
+                    }
                     input_.InjectTouchBatch(pts);
                 }
             }
@@ -256,6 +290,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
 
 void TetherEngine::HandleClientDisconnected() {
     TXDR_LOG_INFO("iPad stream disconnected.");
+    input_target_ready_.store(false);
     input_.ResetActivePointers();
     std::lock_guard<std::mutex> lk(tel_mu_);
     telemetry_.connected = false;
@@ -285,18 +320,24 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
     }
     if (!active_monitor_.found && cfg.auto_vdd_manage) {
         if (!vdd_.ActivateVirtualDisplay(cfg, active_monitor_)) {
+            input_target_ready_.store(false);
+            input_.ResetActivePointers();
             TXDR_LOG_ERR("Failed to locate/activate display target.");
             return SetupResult::Display;
         }
     } else if (!active_monitor_.found) {
         active_monitor_ = vdd_.FindVirtualMonitor();
         if (!active_monitor_.found) {
+            input_target_ready_.store(false);
+            input_.ResetActivePointers();
             TXDR_LOG_ERR("No active TetherXDR virtual monitor.");
             return SetupResult::Display;
         }
     }
 
     input_.SetTargetMonitorRect(active_monitor_.desktop_rect);
+    // Keep an established input target usable while only video capture or encoding recovers.
+    input_target_ready_.store(transport_.IsConnected());
 
     bool dual444 = (cfg.chroma_mode == ChromaMode::DualHw444BaseY);
     if (!capture_.Initialize(active_monitor_.device_name, cfg.width, cfg.height, dual444, cfg.color_space)) {
@@ -420,6 +461,7 @@ void TetherEngine::MainLoop() {
                 AppConfig cfg = GetConfig();
                 std::string activeTx;
                 hello_received_.store(false);
+                input_target_ready_.store(false);
                 bool usbDevicePresent = false;
                 if (transport_.Connect(cfg, activeTx, &usbDevicePresent, &connectedUsbId, retainedUsbId)) {
                     nextSetupAttemptUs = 0;

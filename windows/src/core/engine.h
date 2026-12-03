@@ -59,10 +59,15 @@ private:
     std::atomic<bool> idr_requested_{false};
     std::atomic<bool> suspended_or_locked_{false};
     std::atomic<bool> streaming_active_{false};
+    std::atomic<bool> input_target_ready_{false};
 
     std::thread worker_thread_;
     MonitorTargetInfo active_monitor_{};
     uint32_t frame_id_counter_{1};
+    // Optional input trace, updated only by the receiver thread.
+    float trace_pen_min_ = 0;
+    float trace_pen_max_ = 0;
+    uint32_t trace_pen_moves_ = 0;
 };
 
 } // namespace tetherxdr

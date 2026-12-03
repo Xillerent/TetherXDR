@@ -17,7 +17,6 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     private var activeFingerMap: [ObjectIdentifier: UInt32] = [:]
     private var activeFingerPoints: [UInt32: TxdrTouchPoint] = [:]
     private var nextFingerId: UInt32 = 1
-    private var isPencilActiveOrHovering: Bool = false
     private var lastPencilTime: CFTimeInterval = 0
     private var isEraserToggled: Bool = false
     private var lastPenEvent: TxdrPenEvent?
@@ -36,11 +35,14 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     private func commonSetup() {
         backgroundColor = .black
         isMultipleTouchEnabled = true
-        isExclusiveTouch = true
+        // This view covers the whole display. Exclusive touch can prevent sibling
+        // controls (for example, the settings pill) from receiving touches.
+        isExclusiveTouch = false
         contentScaleFactor = UIScreen.main.nativeScale
 
         // Apple Pencil Pro Hover (altitude, azimuth, rollAngle, zOffset)
         let hover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         addGestureRecognizer(hover)
 
         // Apple Pencil Pro Squeeze & Double-Tap interaction
@@ -53,11 +55,15 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         hudTap.numberOfTouchesRequired = 3
         hudTap.numberOfTapsRequired = 2
         hudTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        // The HUD gesture is an optional shortcut; it must not consume the
+        // underlying touch stream or hold touch-up events while it recognizes.
+        hudTap.cancelsTouchesInView = false
+        hudTap.delaysTouchesBegan = false
+        hudTap.delaysTouchesEnded = false
         addGestureRecognizer(hudTap)
     }
 
     func setInputCaptureEnabled(_ enabled: Bool) {
-        guard inputCaptureEnabled != enabled else { return }
         if !enabled {
             if penInContact, let lastPenEvent {
                 var cancel = lastPenEvent
@@ -80,7 +86,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             }
             activeFingerMap.removeAll(keepingCapacity: true)
             activeFingerPoints.removeAll(keepingCapacity: true)
-            isPencilActiveOrHovering = false
+            lastPencilTime = 0
             penInContact = false
         }
         inputCaptureEnabled = enabled
@@ -92,7 +98,9 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
     // MARK: - Apple Pencil Pro Hover
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
-        guard inputCaptureEnabled else { return }
+        // UIKit can deliver a hover transition at the same time as a contact.
+        // The touch stream owns the stroke until its actual end/cancel.
+        guard inputCaptureEnabled, !penInContact else { return }
         let loc = recognizer.location(in: self)
         let norm = normalize(point: loc)
         let alt = Float(recognizer.altitudeAngle)
@@ -104,11 +112,9 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         let state: UInt16
         switch recognizer.state {
         case .began, .changed:
-            isPencilActiveOrHovering = true
             lastPencilTime = CACurrentMediaTime()
             state = 0 // Hover
         default:
-            isPencilActiveOrHovering = false
             state = 5 // Leave
         }
 
@@ -125,7 +131,6 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             actionCode: 0
         )
         lastPenEvent = ev
-        penInContact = false
         onPenEvent?(ev)
     }
 
@@ -185,10 +190,10 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
         for touch in touches {
             if touch.type == .pencil {
-                isPencilActiveOrHovering = (phaseState == 1 || phaseState == 2)
                 lastPencilTime = now
 
-                let samples = event?.coalescedTouches(for: touch) ?? [touch]
+                let coalesced = event?.coalescedTouches(for: touch) ?? []
+                let samples = coalesced.isEmpty || phaseState == 4 ? [touch] : coalesced
                 for (idx, sample) in samples.enumerated() {
                     let pt = sample.preciseLocation(in: self)
                     let norm = normalize(point: pt)
@@ -226,7 +231,8 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                 }
             } else if touch.type == .direct {
                 // Palm rejection while pencil is active or within 250ms grace window
-                let palmActive = palmRejectionEnabled && (isPencilActiveOrHovering || (now - lastPencilTime) < 0.25)
+                // A missing hover leave must not block direct touches indefinitely.
+                let palmActive = palmRejectionEnabled && (penInContact || now - lastPencilTime < 0.25)
                 let key = ObjectIdentifier(touch)
                 let pid: UInt32
                 if let existing = activeFingerMap[key] {

@@ -23,6 +23,9 @@ Windows 主机每秒发送一次至少 32 字节诊断载荷。前 32 字节维�
 ### 可选后台通知 (`ClientBackground`, 0x0053)
 iPad 在进入后台时发送空载荷通知，然后结束该连接的发送侧。支持该通知的主机停止取帧、编码及音频，并保留已建立的显示布局。USB 模式仅在原 usbmuxd 设备仍连接时保留布局。直连 TCP 允许 60 秒恢复。iPad 回前台时新建 TCP 连接并握手，由主机发送新的关键帧。旧主机可以忽略此包，按原逻辑处理断线。
 
+### 可选输入复位 (`InputReset`, 0x0032)
+iPad 的“恢复笔和触控”操作在清理本地触点后发送空载荷输入复位。主机仅在本次连接已建立输入目标时重建 Windows 笔和触控设备，显示和视频管线继续运行。旧版主机可忽略该命令。
+
 ## 2. 毫秒级分项延迟计算原理
 每 500ms 主机向 iPad 发送 `Ping(host_send_us)`，iPad 回复 `Pong(host_send_us, client_recv_us, client_send_us)`：
 - 往返延迟 `RTT = (host_recv_us - host_send_us) - (client_send_us - client_recv_us)`

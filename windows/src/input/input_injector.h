@@ -24,10 +24,14 @@ public:
     bool IsPenDeviceReady() const { return pen_device_ != nullptr; }
     bool IsTouchDeviceReady() const { return touch_device_ != nullptr; }
     void ResetActivePointers();
+    void RecreateDevices();
 
 private:
     void ExecuteCustomPenAction(PenActionCode action, LONG screenX, LONG screenY);
     void SendKeyChord(WORD vkModifier, WORD vkKey);
+    POINT SyntheticPointerPosition(float x, float y, POINT virtualOrigin) const;
+    void RecoverPenDevice();
+    void RecoverTouchDevice();
 
     HSYNTHETICPOINTERDEVICE pen_device_ = nullptr;
     HSYNTHETICPOINTERDEVICE touch_device_ = nullptr;

@@ -1,9 +1,16 @@
 {
   "schemaVersion": 1,
-  "latest": "v0.1.0-alpha.9",
-  "latestWindows": "v0.1.0-alpha.9",
-  "latestIPadOS": "v0.1.0-alpha.9",
+  "latest": "v0.1.0-alpha.10",
+  "latestWindows": "v0.1.0-alpha.10",
+  "latestIPadOS": "v0.1.0-alpha.10",
   "releases": [
+    {
+      "versionTag": "v0.1.0-alpha.10",
+      "windows": true,
+      "ipados": true,
+      "windowsPath": "v0.1.0-alpha.10/binaries/TetherXDR-Windows-x64-v0.1.0-alpha.10.zip",
+      "ipadosPath": "v0.1.0-alpha.10/binaries/TetherXDR-iPadOS-v0.1.0-alpha.10-unsigned.ipa"
+    },
     {
       "versionTag": "v0.1.0-alpha.9",
       "windows": true,

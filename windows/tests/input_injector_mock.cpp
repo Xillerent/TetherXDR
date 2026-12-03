@@ -15,9 +15,11 @@ struct Call { HSYNTHETICPOINTERDEVICE device; std::vector<POINTER_TYPE_INFO> poi
 inline std::vector<Call> calls;
 inline int created = 0;
 inline bool failNextInject = false;
+inline int virtualScreenX = 0;
+inline int virtualScreenY = 0;
 inline HSYNTHETICPOINTERDEVICE WINAPI Create(POINTER_INPUT_TYPE type, ULONG, POINTER_FEEDBACK_MODE) {
     ++created;
-    return reinterpret_cast<HSYNTHETICPOINTERDEVICE>(static_cast<uintptr_t>(type));
+    return reinterpret_cast<HSYNTHETICPOINTERDEVICE>(static_cast<uintptr_t>(type) * 100 + created);
 }
 inline BOOL WINAPI Destroy(HSYNTHETICPOINTERDEVICE) { return TRUE; }
 inline BOOL WINAPI Inject(HSYNTHETICPOINTERDEVICE device, const POINTER_TYPE_INFO* points, UINT32 count) {
@@ -28,6 +30,12 @@ inline BOOL WINAPI Inject(HSYNTHETICPOINTERDEVICE device, const POINTER_TYPE_INF
     return TRUE;
 }
 inline ULONGLONG WINAPI Tick() { return 10000; }
+inline int WINAPI SystemMetric(int metric) {
+    if (metric == SM_XVIRTUALSCREEN) return virtualScreenX;
+    if (metric == SM_YVIRTUALSCREEN) return virtualScreenY;
+    assert(false && "unexpected system metric query");
+    return 0;
+}
 inline BOOL WINAPI Cursor(LONG, LONG) { assert(false && "cursor movement must remain mocked"); return FALSE; }
 inline UINT WINAPI Send(UINT, LPINPUT, int) { assert(false && "SendInput must remain mocked"); return 0; }
 }
@@ -36,6 +44,7 @@ inline UINT WINAPI Send(UINT, LPINPUT, int) { assert(false && "SendInput must re
 #define DestroySyntheticPointerDevice mock::Destroy
 #define InjectSyntheticPointerInput mock::Inject
 #define GetTickCount64 mock::Tick
+#define GetSystemMetrics mock::SystemMetric
 #define SetCursorPos mock::Cursor
 #define SendInput mock::Send
 #include "../src/input/input_injector.cpp"
@@ -66,6 +75,12 @@ int main() {
     check((p.penMask & (PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y | PEN_MASK_ROTATION)) ==
           (PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y | PEN_MASK_ROTATION), "pressure/tilt/rotation masks");
     check(p.pressure == 640 && p.tiltX == -31 && p.tiltY == 47 && p.rotation == 5, "pressure/tilt/rotation values");
+    const auto contactCalls = mock::calls.size();
+    for (const auto transition : {PenEventState::Hover, PenEventState::Leave}) {
+        pen.state = static_cast<uint16_t>(transition);
+        injector.InjectPenEvent(pen);
+    }
+    check(mock::calls.size() == contactCalls, "late hover/leave cannot interrupt a contact stroke");
     pen.state = static_cast<uint16_t>(PenEventState::Move); pen.pressure = .2f; pen.roll_deg = -10;
     injector.InjectPenEvent(pen);
     check((mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags & POINTER_FLAG_UPDATE) != 0, "pen MOVE emitted");
@@ -139,6 +154,43 @@ int main() {
                                                        (POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
     }
     check(sawUp && sawCancel, "touch UP and CANCEL flags preserved");
+
+    // A rejected touch batch may leave local prebuilt state inconsistent with
+    // the OS. Recovery must discard that device and start fresh on the retry.
+    const auto priorDevice = mock::calls.back().device;
+    mock::failNextInject = true;
+    injector.InjectTouchBatch({TouchPoint{42, 1, 0, .4f, .5f, 9, 11, .5f}});
+    fingers = {TouchPoint{42, 1, 0, .4f, .5f, 9, 11, .5f}};
+    injector.InjectTouchBatch(fingers);
+    check(mock::calls.back().device != priorDevice, "failed touch injection recreates device");
+    check((mock::calls.back().points[0].touchInfo.pointerInfo.pointerFlags &
+           (POINTER_FLAG_NEW | POINTER_FLAG_DOWN)) == (POINTER_FLAG_NEW | POINTER_FLAG_DOWN),
+          "touch retry starts a fresh pointer lifecycle");
+    const auto recoveryTouchDevice = mock::calls.back().device;
+    injector.RecreateDevices();
+    injector.InjectTouchBatch(fingers);
+    check(mock::calls.back().device != recoveryTouchDevice, "manual recovery replaces touch device");
+    check((mock::calls.back().points[0].touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_NEW) != 0,
+          "same contact ID can start after manual recovery");
+
+    // Synthetic pointer coordinates use a zero-based virtual desktop. A VDD
+    // at a negative desktop origin must be translated without changing the
+    // absolute target monitor rectangle used for normalizing input.
+    mock::virtualScreenX = -2420;
+    mock::virtualScreenY = 0;
+    injector.SetTargetMonitorRect(RECT{-2420, 0, 0, 1668});
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    auto penPoint = mock::calls.back().points[0].penInfo.pointerInfo.ptPixelLocation;
+    check(penPoint.x == 605 && penPoint.y == 1250,
+          "negative-origin pen point subtracts virtual screen origin");
+    injector.InjectTouchBatch({TouchPoint{77, 1, 0, .5f, .25f, 9, 11, .5f}});
+    check(mock::calls.back().points.size() == 1 &&
+          mock::calls.back().points[0].touchInfo.pointerInfo.pointerId == 77,
+          "changing the monitor rectangle discards contacts from the old layout");
+    auto touchPoint = mock::calls.back().points[0].touchInfo.pointerInfo.ptPixelLocation;
+    check(touchPoint.x == 1210 && touchPoint.y == 417,
+          "negative-origin touch point subtracts virtual screen origin");
     injector.Shutdown();
     check(!injector.IsPenDeviceReady() && !injector.IsTouchDeviceReady(), "shutdown releases devices");
     std::cout << "PASS: production InputInjector mock API trace: PT_PEN pressure/tilt/rotation, DOWN/MOVE/UP, hover/leave, cancel and failed-injection recovery; 10-contact touch retention. No real pointer API, cursor, keyboard, or app was touched.\n";

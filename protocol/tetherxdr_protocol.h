@@ -24,6 +24,7 @@ enum class PacketType : uint16_t {
 
     InputPen      = 0x0030, // Client -> Host Apple Pencil Pro 240Hz event
     InputTouch    = 0x0031, // Client -> Host multi-touch batch
+    InputReset    = 0x0032, // Client -> Host empty packet to recreate pen/touch devices
 
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
     SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection

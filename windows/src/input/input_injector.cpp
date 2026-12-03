@@ -56,7 +56,9 @@ void InputInjector::ResetActivePointers() {
             ? POINTER_FLAG_UP | POINTER_FLAG_CANCELED
             : POINTER_FLAG_UPDATE;
         if (!InjectSyntheticPointerInput(pen_device_, &info, 1)) {
-            TXDR_LOG_WARN("Failed to release synthetic pen on input reset err=" + std::to_string(GetLastError()));
+            const DWORD error = GetLastError();
+            TXDR_LOG_WARN("Failed to release synthetic pen on input reset err=" + std::to_string(error) + "; recreating device");
+            RecoverPenDevice();
         }
     }
     pen_in_contact_ = false;
@@ -73,17 +75,53 @@ void InputInjector::ResetActivePointers() {
             return a.touchInfo.pointerInfo.pointerId < b.touchInfo.pointerInfo.pointerId;
         });
         if (!InjectSyntheticPointerInput(touch_device_, cancel.data(), static_cast<UINT32>(cancel.size()))) {
-            TXDR_LOG_WARN("Failed to release synthetic touch contacts on input reset err=" + std::to_string(GetLastError()));
+            const DWORD error = GetLastError();
+            TXDR_LOG_WARN("Failed to release synthetic touch contacts on input reset err=" + std::to_string(error) + "; recreating device");
+            RecoverTouchDevice();
         }
     }
     active_touch_pointers_.clear();
 }
 
+void InputInjector::RecreateDevices() {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    RecoverPenDevice();
+    RecoverTouchDevice();
+}
+
+// Destroying a synthetic device discards its OS-side pointer lifecycle. Rebuild
+// only the failed device so one rejected frame cannot strand all future input.
+void InputInjector::RecoverPenDevice() {
+    if (pen_device_) DestroySyntheticPointerDevice(pen_device_);
+    pen_device_ = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+    pen_in_contact_ = false;
+    pen_in_range_ = false;
+    last_pen_info_ = {};
+}
+
+void InputInjector::RecoverTouchDevice() {
+    if (touch_device_) DestroySyntheticPointerDevice(touch_device_);
+    touch_device_ = CreateSyntheticPointerDevice(PT_TOUCH, 10, POINTER_FEEDBACK_DEFAULT);
+    active_touch_pointers_.clear();
+}
+
 void InputInjector::SetTargetMonitorRect(const RECT& monitorRect) {
     std::lock_guard<std::mutex> lk(state_mu_);
-    if (monitorRect.right > monitorRect.left && monitorRect.bottom > monitorRect.top) {
-        target_rect_ = monitorRect;
-    }
+    if (monitorRect.right <= monitorRect.left || monitorRect.bottom <= monitorRect.top ||
+        EqualRect(&target_rect_, &monitorRect)) return;
+    // An in-flight pointer was created on the old rectangle. End that lifecycle
+    // before any Windows events can use coordinates from the new rectangle.
+    if (pen_in_range_) RecoverPenDevice();
+    if (!active_touch_pointers_.empty()) RecoverTouchDevice();
+    target_rect_ = monitorRect;
+}
+
+POINT InputInjector::SyntheticPointerPosition(float x, float y, POINT virtualOrigin) const {
+    const auto px = target_rect_.left + std::lround(x * (target_rect_.right - target_rect_.left - 1));
+    const auto py = target_rect_.top + std::lround(y * (target_rect_.bottom - target_rect_.top - 1));
+    // Monitor rectangles use desktop coordinates. Synthetic pointer positions
+    // are relative to the virtual desktop's upper-left corner.
+    return {px - virtualOrigin.x, py - virtualOrigin.y};
 }
 
 void InputInjector::SendKeyChord(WORD vkModifier, WORD vkKey) {
@@ -157,28 +195,30 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
         if (ev.norm_x < 0.0f) return;
     }
 
+    if (!pen_device_) pen_device_ = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
     if (!pen_device_) return;
 
     float nx = std::clamp(ev.norm_x, 0.0f, 1.0f);
     float ny = std::clamp(ev.norm_y, 0.0f, 1.0f);
-    LONG px = target_rect_.left + static_cast<LONG>(std::lround(nx * static_cast<float>(target_rect_.right - target_rect_.left - 1)));
-    LONG py = target_rect_.top  + static_cast<LONG>(std::lround(ny * static_cast<float>(target_rect_.bottom - target_rect_.top - 1)));
+    const POINT virtualOrigin{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)};
+    const auto position = SyntheticPointerPosition(nx, ny, virtualOrigin);
 
     POINTER_TYPE_INFO info{};
     info.type = PT_PEN;
     auto& pen = info.penInfo;
     pen.pointerInfo.pointerType = PT_PEN;
     pen.pointerInfo.pointerId = 1;
-    pen.pointerInfo.ptPixelLocation.x = px;
-    pen.pointerInfo.ptPixelLocation.y = py;
+    pen.pointerInfo.ptPixelLocation = position;
 
     if (ev.state > static_cast<uint16_t>(PenEventState::Leave)) return;
     auto state = static_cast<PenEventState>(ev.state);
     // Keep the local lifecycle in sync with the OS: failed injections must not
     // make a later UPDATE/UP look like it belongs to a pointer Windows never saw.
     const bool newPointer = !pen_in_range_ && (state == PenEventState::Hover || state == PenEventState::Down);
-    if ((state == PenEventState::Move && !pen_in_contact_) ||
-        (state == PenEventState::Up && !pen_in_contact_) ||
+    if ((pen_in_contact_ && (state == PenEventState::Hover || state == PenEventState::Leave ||
+                            state == PenEventState::Down)) ||
+        (!pen_in_contact_ && (state == PenEventState::Move || state == PenEventState::Up ||
+                             state == PenEventState::Cancel)) ||
         (state == PenEventState::Leave && !pen_in_range_)) return;
     POINTER_FLAGS flags = POINTER_FLAG_NONE;
     switch (state) {
@@ -227,6 +267,7 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
             last_pen_error_log_ms_ = now;
             TXDR_LOG_WARN("InjectSyntheticPointerInput(PT_PEN) failed err=" + std::to_string(error));
         }
+        RecoverPenDevice();
         return;
     }
 
@@ -243,8 +284,11 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
 
 void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
     std::lock_guard<std::mutex> lk(state_mu_);
-    if (!touch_device_ || points.empty()) return;
+    if (points.empty()) return;
+    if (!touch_device_) touch_device_ = CreateSyntheticPointerDevice(PT_TOUCH, 10, POINTER_FEEDBACK_DEFAULT);
+    if (!touch_device_) return;
 
+    const POINT virtualOrigin{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)};
     std::vector<POINTER_TYPE_INFO> ended;
     std::unordered_set<uint32_t> updatedIds;
     ended.reserve(std::min<size_t>(points.size(), 10));
@@ -257,16 +301,14 @@ void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
             !std::isfinite(pt.radius_x) || !std::isfinite(pt.radius_y) || !std::isfinite(pt.pressure)) continue;
         float nx = std::clamp(pt.norm_x, 0.0f, 1.0f);
         float ny = std::clamp(pt.norm_y, 0.0f, 1.0f);
-        LONG px = target_rect_.left + static_cast<LONG>(std::lround(nx * static_cast<float>(target_rect_.right - target_rect_.left - 1)));
-        LONG py = target_rect_.top  + static_cast<LONG>(std::lround(ny * static_cast<float>(target_rect_.bottom - target_rect_.top - 1)));
+        const auto position = SyntheticPointerPosition(nx, ny, virtualOrigin);
 
         POINTER_TYPE_INFO info{};
         info.type = PT_TOUCH;
         auto& t = info.touchInfo;
         t.pointerInfo.pointerType = PT_TOUCH;
         t.pointerInfo.pointerId = pt.pointer_id;
-        t.pointerInfo.ptPixelLocation.x = px;
-        t.pointerInfo.ptPixelLocation.y = py;
+        t.pointerInfo.ptPixelLocation = position;
 
         const bool newPointer = !active_touch_pointers_.contains(pt.pointer_id);
         if (newPointer && pt.state != 1) continue;
@@ -287,10 +329,10 @@ void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
         LONG rx = std::max<LONG>(2, static_cast<LONG>(std::lround(std::clamp(pt.radius_x, 0.0f, static_cast<float>(width)))));
         LONG ry = std::max<LONG>(2, static_cast<LONG>(std::lround(std::clamp(pt.radius_y, 0.0f, static_cast<float>(height)))));
         t.rcContact = {
-            std::max(target_rect_.left, px - rx),
-            std::max(target_rect_.top, py - ry),
-            std::min(target_rect_.right, px + rx),
-            std::min(target_rect_.bottom, py + ry)
+            std::max(target_rect_.left - virtualOrigin.x, position.x - rx),
+            std::max(target_rect_.top - virtualOrigin.y, position.y - ry),
+            std::min(target_rect_.right - virtualOrigin.x, position.x + rx),
+            std::min(target_rect_.bottom - virtualOrigin.y, position.y + ry)
         };
         t.pressure = static_cast<UINT32>(std::clamp(pt.pressure, 0.0f, 1.0f) * 1024.0f);
         updatedIds.insert(pt.pointer_id);
@@ -327,6 +369,7 @@ void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
                 last_touch_error_log_ms_ = now;
                 TXDR_LOG_WARN("InjectSyntheticPointerInput(PT_TOUCH) failed err=" + std::to_string(error));
             }
+            RecoverTouchDevice();
         }
     }
 }

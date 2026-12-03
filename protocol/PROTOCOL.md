@@ -23,6 +23,15 @@ Windows 主机每秒发送一次至少 32 字节诊断载荷。前 32 字节维�
 ### 可选后台通知 (`ClientBackground`, 0x0053)
 iPad 在进入后台时发送空载荷通知，然后结束该连接的发送侧。支持该通知的主机停止取帧、编码及音频，并保留已建立的显示布局。USB 模式仅在原 usbmuxd 设备仍连接时保留布局。直连 TCP 允许 60 秒恢复。iPad 回前台时新建 TCP 连接并握手，由主机发送新的关键帧。旧主机可以忽略此包，按原逻辑处理断线。
 
+### 可选输入复位 (`InputReset`, 0x0032)
+iPad 的“恢复笔和触控”操作在清理本地触点后发送空载荷输入复位。主机仅在本次连接已建立输入目标时重建 Windows 笔和触控设备，显示和视频管线继续运行。旧版主机可忽略该命令。
+
+### 可选 ZBrush Ctrl+Pencil 遮罩 (`PenEventPayload.reserved`)
+`PenEventPayload` 保持 40 字节。`reserved` 的位 0 表示此 Pencil 事件采样到 iPad 实体键盘 Control 正按下；位 1 表示用户启用了 ZBrush 遮罩兼容模式。Windows 仅在启用模式、前台进程为 `ZBrush.exe`、笔落点位于其客户区且 Control 在 iPad 或 Windows 键盘上按下时，为该次笔划发送 Ctrl+鼠标左键拖动。该模式的笔划若离开 ZBrush 窗口、失焦、取消、输入复位或断连，会取消拖动并重试释放左键/兼容 Control。其他应用和未启用状态继续使用原生合成 `PT_PEN` 路径（包括压力/倾斜）；不会向 Photoshop 注入该兼容鼠标/键盘输入。旧客户端将保留字段置零，保持原行为。
+
+### 可选手动断开 (`HostDisconnectReq`, `0x0054` / `HostDisconnectAck`, `0x0055`)
+iPad 用户主动断开时发送空载荷 `HostDisconnectReq`。主机停止视频和音频采集、复位合成笔/触控指针、恢复本次会话由 TetherXDR 修改的显示设置，并仅从 Windows 显示拓扑中移除 MttVDD 虚拟输出。主机确认该输出已不再附加后发送 4 字节小端 `HostDisconnectAckPayload`：`status` 为 `0` 表示已移除，`1` 表示移除或设置恢复失败；后 2 字节保留并置零。然后主机关闭 TCP 会话。`HelloAckPayload.reserved0` 位 0 表示主机支持此扩展。iPad 应在收到状态后更新界面；超时/断线只能显示结果未确认。手动断开后的显式重连由 iPad 重新打开 TCP 监听器触发；旧主机忽略请求时，iPad 仍应停止监听以避免自动重连。
+
 ## 2. 毫秒级分项延迟计算原理
 每 500ms 主机向 iPad 发送 `Ping(host_send_us)`，iPad 回复 `Pong(host_send_us, client_recv_us, client_send_us)`：
 - 往返延迟 `RTT = (host_recv_us - host_send_us) - (client_send_us - client_recv_us)`

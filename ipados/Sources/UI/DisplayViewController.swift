@@ -78,19 +78,33 @@ final class DisplayViewController: UIViewController {
     private var hudVisible = UserDefaults.standard.object(forKey: "TetherXDR.hudVisible") as? Bool ?? true
     private var oledProtectEnabled = UserDefaults.standard.object(forKey: "TetherXDR.oledProtectEnabled") as? Bool ?? true
     private var inputCaptureEnabled = UserDefaults.standard.object(forKey: "TetherXDR.inputCaptureEnabled") as? Bool ?? true
+    private var followsSystemGlass = UserDefaults.standard.object(forKey: "TetherXDR.followsSystemGlass") as? Bool ?? true
+    private var glassTransparency = UserDefaults.standard.object(forKey: "TetherXDR.glassTransparency") as? Float ?? 0.65
+    private var zbrushMaskEnabled = UserDefaults.standard.bool(forKey: "TetherXDR.zbrushMaskEnabled")
+    private var manuallyDisconnected = UserDefaults.standard.bool(forKey: "TetherXDR.manuallyDisconnected")
+    private var awaitingDisconnect = false
+    private var disconnectMessage: String?
     private var oledIdleTimeoutSec: TimeInterval = 300 // 5 minutes idle -> pure black OLED protect
     private var isOledBlackActive: Bool = false
 
     // Overlay Views
-    private let idleCard = UIView()
+    private let idleCard = GlassSurfaceView(radius: 26)
     private let idleTitleLabel = UILabel()
     private let idleSubLabel = UILabel()
-    private let hudContainer = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+    private let hudContainer = GlassSurfaceView(radius: 20)
     private let hudLabel = UILabel()
     private let pillButton = UIButton(type: .system)
-    private let settingsPanel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
-    private var settingButtons: [Int: UIButton] = [:]
-    private var settingsVisible = false
+    private let pillSurface = GlassSurfaceView(radius: 16, interactive: true, capsule: true)
+    private let hudPositionEditor = GlassSurfaceView(radius: 24)
+    private let hudPositionHint = UILabel()
+    private let hudPositionReset = UIButton(type: .system)
+    private let hudPositionDone = UIButton(type: .system)
+    private var editorTopConstraint: NSLayoutConstraint?
+    private var editorBottomConstraint: NSLayoutConstraint?
+    private var editingHudPosition = false
+    private var pillPosition = FloatingOverlayPosition.load("XDRPosition", fallback: .topRight)
+    private var hudPosition = FloatingOverlayPosition.load("hudPosition", fallback: .topLeft)
+    private var dragStart: FloatingOverlayPosition?
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
@@ -100,37 +114,39 @@ final class DisplayViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .black
         UIApplication.shared.isIdleTimerDisabled = true
-        metalTouchView.inputCaptureEnabled = inputCaptureEnabled
+        metalTouchView.inputCaptureEnabled = false
         metalTouchView.palmRejectionEnabled = UserDefaults.standard.object(forKey: "TetherXDR.palmRejectionEnabled") as? Bool ?? true
+        metalTouchView.ctrlPencilMaskEnabled = zbrushMaskEnabled
 
         setupMetalView()
         setupOverlays()
         setupBindings()
         startDisplayLink()
         startHudTimer()
-        server.startListening()
-        let center = NotificationCenter.default
-        center.addObserver(self, selector: #selector(resumeListener), name: UIApplication.willEnterForegroundNotification, object: nil)
-        center.addObserver(self, selector: #selector(suspendListener), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(updateGlassAppearance),
+                                               name: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+                                               object: nil)
     }
 
-    @objc private func resumeListener() {
+    func resumeListener() {
         finishBackgroundTransition(generation: backgroundGeneration)
-        metalTouchView.setInputCaptureEnabled(inputCaptureEnabled)
+        updateInputForwarding()
         displayLink?.isPaused = false
         lastHudSampleTime = CACurrentMediaTime()
-        server.startListening()
+        if !manuallyDisconnected { server.startListening() }
     }
 
-    @objc private func suspendListener() {
+    func suspendListener() {
         metalTouchView.setInputCaptureEnabled(false)
         displayLink?.isPaused = true
+        guard !manuallyDisconnected || awaitingDisconnect else { return }
         finishBackgroundTransition(generation: backgroundGeneration)
         backgroundGeneration &+= 1
         let generation = backgroundGeneration
         backgroundTransition = UIApplication.shared.beginBackgroundTask(withName: "Pause wired display") { [weak self] in
             self?.finishBackgroundTransition(generation: generation)
         }
+        guard !manuallyDisconnected else { return }
         server.suspend { [weak self] in
             DispatchQueue.main.async { self?.finishBackgroundTransition(generation: generation) }
         }
@@ -149,6 +165,7 @@ final class DisplayViewController: UIViewController {
         metalTouchView.frame = view.bounds
         let scale = view.window?.screen.nativeScale ?? UIScreen.main.nativeScale
         renderer?.updateDrawableSize(bounds: view.bounds, scale: scale)
+        layoutFloatingOverlays()
     }
 
     deinit {
@@ -167,31 +184,29 @@ final class DisplayViewController: UIViewController {
 
     private func setupOverlays() {
         // Standby / Waiting Card
-        idleCard.backgroundColor = UIColor(white: 0.08, alpha: 0.92)
-        idleCard.layer.cornerRadius = 20
-        idleCard.layer.borderWidth = 1
-        idleCard.layer.borderColor = UIColor(white: 1.0, alpha: 0.14).cgColor
         idleCard.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(idleCard)
 
         idleTitleLabel.font = .systemFont(ofSize: 28, weight: .bold)
-        idleTitleLabel.textColor = .white
+        idleTitleLabel.textColor = .label
         idleTitleLabel.textAlignment = .center
         idleTitleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         idleSubLabel.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
-        idleSubLabel.textColor = UIColor(white: 0.78, alpha: 1.0)
+        idleSubLabel.textColor = .secondaryLabel
         idleSubLabel.numberOfLines = 0
         idleSubLabel.textAlignment = .center
         idleSubLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        idleCard.addSubview(idleTitleLabel)
-        idleCard.addSubview(idleSubLabel)
+        idleCard.contentView.addSubview(idleTitleLabel)
+        idleCard.contentView.addSubview(idleSubLabel)
 
         NSLayoutConstraint.activate([
             idleCard.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             idleCard.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             idleCard.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
+            idleCard.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            idleCard.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
             idleTitleLabel.topAnchor.constraint(equalTo: idleCard.topAnchor, constant: 28),
             idleTitleLabel.leadingAnchor.constraint(equalTo: idleCard.leadingAnchor, constant: 32),
             idleTitleLabel.trailingAnchor.constraint(equalTo: idleCard.trailingAnchor, constant: -32),
@@ -201,172 +216,364 @@ final class DisplayViewController: UIViewController {
             idleSubLabel.bottomAnchor.constraint(equalTo: idleCard.bottomAnchor, constant: -28)
         ])
 
-        // Compact Performance HUD (top-left)
-        hudContainer.layer.cornerRadius = 12
-        hudContainer.clipsToBounds = true
-        hudContainer.layer.borderWidth = 0.5
-        hudContainer.layer.borderColor = UIColor(white: 1.0, alpha: 0.18).cgColor
-        hudContainer.translatesAutoresizingMaskIntoConstraints = false
+        // The HUD passes input through except while its position is being edited.
+        hudContainer.layer.cornerRadius = 20
+        hudContainer.layer.cornerCurve = .continuous
         hudContainer.isUserInteractionEnabled = false
+        hudContainer.isHidden = !hudVisible
         view.addSubview(hudContainer)
 
         hudLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .medium)
-        hudLabel.textColor = UIColor(red: 0.85, green: 0.96, blue: 1.0, alpha: 1.0)
+        hudLabel.textColor = .label
         hudLabel.numberOfLines = 0
         hudLabel.translatesAutoresizingMaskIntoConstraints = false
         hudContainer.contentView.addSubview(hudLabel)
-
         NSLayoutConstraint.activate([
-            hudContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            hudContainer.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
             hudLabel.topAnchor.constraint(equalTo: hudContainer.contentView.topAnchor, constant: 8),
             hudLabel.bottomAnchor.constraint(equalTo: hudContainer.contentView.bottomAnchor, constant: -8),
             hudLabel.leadingAnchor.constraint(equalTo: hudContainer.contentView.leadingAnchor, constant: 10),
             hudLabel.trailingAnchor.constraint(equalTo: hudContainer.contentView.trailingAnchor, constant: -10)
         ])
 
-        // Subtle Floating Control Pill (top-right)
         pillButton.setTitle("XDR", for: .normal)
         pillButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-        pillButton.tintColor = UIColor(white: 1.0, alpha: 0.85)
-        pillButton.backgroundColor = UIColor(white: 0.1, alpha: 0.55)
-        pillButton.layer.cornerRadius = 14
-        pillButton.layer.borderWidth = 0.5
-        pillButton.layer.borderColor = UIColor(white: 1.0, alpha: 0.2).cgColor
-        pillButton.translatesAutoresizingMaskIntoConstraints = false
-        pillButton.addTarget(self, action: #selector(toggleSettingsPanel), for: .touchUpInside)
+        pillButton.overrideUserInterfaceStyle = .dark
+        pillButton.tintColor = .label
+        pillSurface.isUserInteractionEnabled = false
+        pillSurface.frame = pillButton.bounds
+        pillSurface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        pillButton.insertSubview(pillSurface, at: 0)
+        pillButton.accessibilityIdentifier = "xdrMenu"
+        pillButton.addTarget(self, action: #selector(showXDRMenu), for: .touchUpInside)
         view.addSubview(pillButton)
 
+        for overlay in [pillButton as UIView, hudContainer] {
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(dragOverlay(_:)))
+            pan.allowedTouchTypes = [UITouch.TouchType.direct, .pencil, .indirectPointer].map {
+                NSNumber(value: $0.rawValue)
+            }
+            overlay.addGestureRecognizer(pan)
+        }
+
+        hudPositionEditor.isHidden = true
+        hudPositionEditor.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(hudPositionEditor)
+
+        hudPositionHint.font = .systemFont(ofSize: 14, weight: .medium)
+        hudPositionHint.textColor = .label
+        hudPositionHint.numberOfLines = 0
+        for button in [hudPositionReset, hudPositionDone] {
+            button.tintColor = UIColor(red: 0.62, green: 0.86, blue: 1, alpha: 1)
+            button.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        }
+        hudPositionReset.addTarget(self, action: #selector(resetHudPosition), for: .touchUpInside)
+        hudPositionDone.addTarget(self, action: #selector(finishEditingHudPosition), for: .touchUpInside)
+        let editControls = UIStackView(arrangedSubviews: [hudPositionHint, hudPositionReset, hudPositionDone])
+        editControls.alignment = .center
+        editControls.spacing = 16
+        editControls.translatesAutoresizingMaskIntoConstraints = false
+        hudPositionEditor.contentView.addSubview(editControls)
+        let guide = view.safeAreaLayoutGuide
+        editorTopConstraint = hudPositionEditor.topAnchor.constraint(equalTo: guide.topAnchor, constant: 12)
+        editorBottomConstraint = hudPositionEditor.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -12)
+        editorBottomConstraint?.isActive = true
         NSLayoutConstraint.activate([
-            pillButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            pillButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
-            pillButton.widthAnchor.constraint(equalToConstant: 52),
-            pillButton.heightAnchor.constraint(equalToConstant: 28)
+            hudPositionEditor.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
+            hudPositionEditor.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 14),
+            hudPositionEditor.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -14),
+            editControls.topAnchor.constraint(equalTo: hudPositionEditor.contentView.topAnchor, constant: 2),
+            editControls.bottomAnchor.constraint(equalTo: hudPositionEditor.contentView.bottomAnchor, constant: -2),
+            editControls.leadingAnchor.constraint(equalTo: hudPositionEditor.contentView.leadingAnchor, constant: 16),
+            editControls.trailingAnchor.constraint(equalTo: hudPositionEditor.contentView.trailingAnchor, constant: -16)
         ])
 
-        // Quick Settings Drawer
-        settingsPanel.layer.cornerRadius = 16
-        settingsPanel.clipsToBounds = true
-        settingsPanel.isHidden = true
-        settingsPanel.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(settingsPanel)
-
-        let stack = UIStackView()
-        stack.axis = .vertical
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        settingsPanel.contentView.addSubview(stack)
-
-        stack.addArrangedSubview(makeActionButton(tag: 1, title: "HUD 性能浮窗：开 / 关"))
-        stack.addArrangedSubview(makeActionButton(tag: 2, title: "防误触 (Palm Rejection)：开 / 关"))
-        stack.addArrangedSubview(makeActionButton(tag: 3, title: "OLED 烧屏护屏：开 / 关"))
-        stack.addArrangedSubview(makeActionButton(tag: 4, title: "请求刷新关键帧 (IDR)"))
-        stack.addArrangedSubview(makeActionButton(tag: 5, title: "语言切换：中文 / English"))
-        stack.addArrangedSubview(makeActionButton(tag: 6, title: "Windows 输入转发"))
-        stack.addArrangedSubview(makeActionButton(tag: 7, title: "恢复笔和触控"))
-
-        NSLayoutConstraint.activate([
-            settingsPanel.topAnchor.constraint(equalTo: pillButton.bottomAnchor, constant: 8),
-            settingsPanel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
-            settingsPanel.widthAnchor.constraint(equalToConstant: 250),
-            stack.topAnchor.constraint(equalTo: settingsPanel.contentView.topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: settingsPanel.contentView.bottomAnchor, constant: -12),
-            stack.leadingAnchor.constraint(equalTo: settingsPanel.contentView.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: settingsPanel.contentView.trailingAnchor, constant: -12)
-        ])
-
-        refreshBooleanToggleButtons()
+        for overlay in [idleCard, hudContainer, hudPositionEditor] { overlay.overrideUserInterfaceStyle = .dark }
+        updateGlassAppearance()
         refreshLocalizedTexts()
     }
 
-    private func makeActionButton(tag: Int, title: String) -> UIButton {
-        let btn = UIButton(type: .system)
-        btn.tag = tag
-        btn.setTitle(title, for: .normal)
-        btn.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
-        btn.tintColor = .white
-        btn.backgroundColor = UIColor(white: 1.0, alpha: 0.12)
-        btn.layer.cornerRadius = 10
-        btn.heightAnchor.constraint(equalToConstant: 36).isActive = true
-        btn.addTarget(self, action: #selector(handleSettingButton(_:)), for: .touchUpInside)
-        settingButtons[tag] = btn
-        return btn
+    private var floatingBounds: CGRect {
+        view.bounds.inset(by: view.safeAreaInsets).insetBy(dx: 14, dy: 12)
     }
 
-    @objc private func toggleSettingsPanel() {
-        settingsVisible.toggle()
-        settingsPanel.isHidden = !settingsVisible
-    }
-
-    @objc private func handleSettingButton(_ sender: UIButton) {
-        switch sender.tag {
-        case 1:
-            hudVisible.toggle()
-            UserDefaults.standard.set(hudVisible, forKey: "TetherXDR.hudVisible")
-            hudContainer.isHidden = !hudVisible
-            refreshBooleanToggleButtons()
-        case 2:
-            metalTouchView.palmRejectionEnabled.toggle()
-            UserDefaults.standard.set(metalTouchView.palmRejectionEnabled, forKey: "TetherXDR.palmRejectionEnabled")
-            refreshBooleanToggleButtons()
-        case 3:
-            oledProtectEnabled.toggle()
-            UserDefaults.standard.set(oledProtectEnabled, forKey: "TetherXDR.oledProtectEnabled")
-            if !oledProtectEnabled {
-                isOledBlackActive = false
-                renderer?.setOledBlack(false)
+    private func layoutFloatingOverlays() {
+        let area = floatingBounds
+        guard area.width > 20, area.height > 30 else { return }
+        pillButton.frame = pillPosition.frame(size: CGSize(width: 52, height: 30), in: area)
+        if !hudContainer.isHidden {
+            let labelSize = hudLabel.sizeThatFits(CGSize(width: area.width - 20, height: .greatestFiniteMagnitude))
+            let size = CGSize(width: min(ceil(labelSize.width) + 20, area.width),
+                              height: min(ceil(labelSize.height) + 16, area.height))
+            hudContainer.frame = hudPosition.frame(size: size, in: area)
+            if editingHudPosition {
+                let editorAtTop = hudContainer.frame.midY > area.midY
+                if editorTopConstraint?.isActive != editorAtTop {
+                    editorTopConstraint?.isActive = false
+                    editorBottomConstraint?.isActive = false
+                    (editorAtTop ? editorTopConstraint : editorBottomConstraint)?.isActive = true
+                }
             }
-            refreshBooleanToggleButtons()
-        case 4:
-            server.sendKeyframeRequest()
-        case 5:
-            isChinese.toggle()
-            UserDefaults.standard.set(isChinese, forKey: "TetherXDR.isChinese")
-            refreshLocalizedTexts()
-        case 6:
-            inputCaptureEnabled.toggle()
-            UserDefaults.standard.set(inputCaptureEnabled, forKey: "TetherXDR.inputCaptureEnabled")
-            metalTouchView.setInputCaptureEnabled(inputCaptureEnabled)
-            refreshBooleanToggleButtons()
-        case 7:
-            resetInputForwarding()
-            toggleSettingsPanel()
+        }
+    }
+
+    @objc private func dragOverlay(_ gesture: UIPanGestureRecognizer) {
+        guard let overlay = gesture.view else { return }
+        let isPill = overlay === pillButton
+        switch gesture.state {
+        case .began:
+            dragStart = isPill ? pillPosition : hudPosition
+        case .changed, .ended, .cancelled:
+            guard let start = dragStart else { return }
+            let position = gesture.state == .cancelled ? start :
+                start.moved(by: gesture.translation(in: view), size: overlay.bounds.size, in: floatingBounds)
+            if isPill {
+                pillPosition = position
+            } else {
+                hudPosition = position
+            }
+            layoutFloatingOverlays()
+            if gesture.state != .changed {
+                dragStart = nil
+                position.save(isPill ? "XDRPosition" : "hudPosition")
+            }
         default:
             break
         }
     }
 
+    private func editHudPosition() {
+        editingHudPosition = true
+        hudPositionEditor.isHidden = false
+        hudContainer.isUserInteractionEnabled = true
+        hudContainer.layer.borderWidth = 1.5
+        hudContainer.layer.borderColor = UIColor(red: 0.40, green: 0.78, blue: 1, alpha: 1).cgColor
+        view.bringSubviewToFront(hudContainer)
+        view.bringSubviewToFront(hudPositionEditor)
+        updateInputForwarding()
+        updateHudVisibility()
+    }
+
+    @objc private func resetHudPosition() {
+        hudPosition = .topLeft
+        hudPosition.save("hudPosition")
+        layoutFloatingOverlays()
+    }
+
+    @objc private func finishEditingHudPosition() {
+        editingHudPosition = false
+        hudPositionEditor.isHidden = true
+        hudContainer.isUserInteractionEnabled = false
+        hudContainer.layer.borderWidth = 0
+        view.bringSubviewToFront(pillButton)
+        updateInputForwarding()
+        updateHudVisibility()
+    }
+
+    private func updateInputForwarding() {
+        metalTouchView.setInputCaptureEnabled(inputCaptureEnabled && telemetry.connected &&
+                                             !manuallyDisconnected && !editingHudPosition)
+    }
+
     private func resetInputForwarding() {
         metalTouchView.setInputCaptureEnabled(false)
         server.sendInputReset()
-        metalTouchView.setInputCaptureEnabled(inputCaptureEnabled)
+        updateInputForwarding()
     }
 
-    private func refreshBooleanToggleButtons() {
-        func update(_ tag: Int, enabled: Bool, chinese: String, english: String) {
-            guard let button = settingButtons[tag] else { return }
-            let value = isChinese ? (enabled ? "开" : "关") : (enabled ? "ON" : "OFF")
-            button.setTitle("\(isChinese ? chinese : english)：\(value)", for: .normal)
-            button.tintColor = .white
-            button.backgroundColor = enabled
-                ? UIColor(red: 0.12, green: 0.42, blue: 0.24, alpha: 0.92)
-                : UIColor(red: 0.52, green: 0.16, blue: 0.17, alpha: 0.92)
-            button.accessibilityValue = enabled ? "On" : "Off"
+    private func toggleHud() {
+        guard !editingHudPosition else { return }
+        hudVisible.toggle()
+        UserDefaults.standard.set(hudVisible, forKey: "TetherXDR.hudVisible")
+        updateHudVisibility()
+    }
+
+    private func updateHudVisibility() {
+        hudContainer.isHidden = !hudVisible && !editingHudPosition
+        updateHudLabel()
+        view.setNeedsLayout()
+    }
+
+    private func refreshOverlayLabels() {
+        pillButton.accessibilityHint = isChinese ? "拖动可移动按钮" : "Drag to move"
+        hudPositionHint.text = isChinese ? "拖动性能浮窗调整位置" : "Drag the HUD to move it"
+        hudPositionReset.setTitle(isChinese ? "恢复默认" : "Reset", for: .normal)
+        hudPositionDone.setTitle(isChinese ? "完成" : "Done", for: .normal)
+    }
+
+    @objc private func updateGlassAppearance() {
+        let transparency = followsSystemGlass ? nil : min(max(glassTransparency, 0), 1)
+        for surface in [pillSurface, hudContainer, idleCard, hudPositionEditor] {
+            surface.applyAppearance(transparency: transparency)
         }
-        update(1, enabled: hudVisible, chinese: "性能浮窗", english: "Performance HUD")
-        update(2, enabled: metalTouchView.palmRejectionEnabled, chinese: "掌拒防误触", english: "Palm rejection")
-        update(3, enabled: oledProtectEnabled, chinese: "OLED 护屏", english: "OLED care")
-        update(6, enabled: inputCaptureEnabled, chinese: "输入转发", english: "Windows Input")
-        settingButtons[7]?.setTitle(isChinese ? "恢复笔和触控" : "Recover pen and touch", for: .normal)
+    }
+
+    private func showGlassAppearance() {
+        let settings = GlassAppearanceViewController(isChinese: isChinese, followsSystem: followsSystemGlass,
+                                                     transparency: glassTransparency) { [weak self] followsSystem, value in
+            guard let self else { return }
+            self.followsSystemGlass = followsSystem
+            self.glassTransparency = value
+            UserDefaults.standard.set(followsSystem, forKey: "TetherXDR.followsSystemGlass")
+            UserDefaults.standard.set(value, forKey: "TetherXDR.glassTransparency")
+            self.updateGlassAppearance()
+        }
+        settings.popoverPresentationController?.sourceView = pillButton
+        settings.popoverPresentationController?.sourceRect = pillButton.bounds
+        present(settings, animated: true)
+    }
+
+    @objc private func showXDRMenu() {
+        guard !editingHudPosition, presentedViewController == nil else { return }
+        typealias Item = XDRMenuController.Item
+        let settings = [
+            Item(title: isChinese ? "Liquid Glass 透明度" : "Liquid Glass Transparency", icon: "slider.horizontal.3") { [weak self] in
+                self?.showGlassAppearance()
+            },
+            Item(title: isChinese ? "ZBrush Ctrl + 笔遮罩" : "ZBrush Ctrl + Pencil Mask",
+                 icon: "pencil.tip", state: zbrushMaskEnabled) { [weak self] in
+                guard let self else { return }
+                self.zbrushMaskEnabled.toggle()
+                UserDefaults.standard.set(self.zbrushMaskEnabled, forKey: "TetherXDR.zbrushMaskEnabled")
+                self.metalTouchView.ctrlPencilMaskEnabled = self.zbrushMaskEnabled
+            },
+            Item(title: isChinese ? "自定义性能浮窗位置" : "Customize HUD Position", icon: "arrow.up.and.down.and.arrow.left.and.right") { [weak self] in
+                self?.editHudPosition()
+            },
+            Item(title: isChinese ? "显示性能浮窗" : "Show Performance HUD", state: hudVisible) { [weak self] in
+                self?.toggleHud()
+            },
+            Item(title: isChinese ? "掌拒防误触" : "Palm Rejection", state: metalTouchView.palmRejectionEnabled) { [weak self] in
+                guard let self else { return }
+                self.metalTouchView.palmRejectionEnabled.toggle()
+                UserDefaults.standard.set(self.metalTouchView.palmRejectionEnabled, forKey: "TetherXDR.palmRejectionEnabled")
+            },
+            Item(title: isChinese ? "OLED 护屏" : "OLED Care", state: oledProtectEnabled) { [weak self] in
+                guard let self else { return }
+                self.oledProtectEnabled.toggle()
+                UserDefaults.standard.set(self.oledProtectEnabled, forKey: "TetherXDR.oledProtectEnabled")
+                if !self.oledProtectEnabled { self.wakeFromOledBlack() }
+            },
+            Item(title: isChinese ? "Windows 输入转发" : "Forward Windows Input", state: inputCaptureEnabled) { [weak self] in
+                guard let self else { return }
+                self.inputCaptureEnabled.toggle()
+                UserDefaults.standard.set(self.inputCaptureEnabled, forKey: "TetherXDR.inputCaptureEnabled")
+                self.updateInputForwarding()
+            },
+            Item(title: isChinese ? "请求刷新关键帧" : "Request Keyframe") { [weak self] in
+                self?.server.sendKeyframeRequest()
+            },
+            Item(title: isChinese ? "Switch to English" : "切换为中文") { [weak self] in
+                guard let self else { return }
+                self.isChinese.toggle()
+                UserDefaults.standard.set(self.isChinese, forKey: "TetherXDR.isChinese")
+                self.refreshLocalizedTexts()
+            }
+        ]
+        let appInfo = Item(title: isChinese ? "软件信息" : "About TetherXDR", icon: "info.circle") { [weak self] in
+            self?.showAppInformation()
+        }
+        let recoverInput = Item(title: isChinese ? "恢复笔和触控" : "Recover Pen and Touch", icon: "pencil") { [weak self] in
+            self?.resetInputForwarding()
+        }
+        let menu = XDRMenuController(items: [
+            appInfo, Item(title: isChinese ? "设置" : "Settings", icon: "gearshape", submenu: settings),
+            recoverInput, connectionAction()
+        ])
+        menu.popoverPresentationController?.sourceView = pillButton
+        menu.popoverPresentationController?.sourceRect = pillButton.bounds
+        present(menu, animated: true)
+    }
+
+    private func showAppInformation() {
+        let bundle = Bundle.main
+        let version = bundle.object(forInfoDictionaryKey: "TetherXDRReleaseVersion") as? String
+            ?? bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
+        let osVersion = UIDevice.current.systemVersion
+        let protocolVersion = TxdrProtocol.version
+        let message = isChinese
+            ? "TetherXDR · Windows 有线扩展显示\n版本 \(version) · 构建 \(build)\niPadOS \(osVersion) · TXDR 协议 v\(protocolVersion)\n连接方式：USB-C 或有线网卡直连"
+            : "TetherXDR · Wired Windows display extension\nVersion \(version) · Build \(build)\niPadOS \(osVersion) · TXDR protocol v\(protocolVersion)\nConnect via USB-C or wired Ethernet"
+        let alert = UIAlertController(title: isChinese ? "软件信息" : "About TetherXDR",
+                                      message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: isChinese ? "完成" : "Done", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func connectionAction() -> XDRMenuController.Item {
+        if manuallyDisconnected {
+            let title = awaitingDisconnect
+                ? (isChinese ? "正在断开连接…" : "Disconnecting…")
+                : (isChinese ? "重新连接" : "Reconnect")
+            return .init(title: title, icon: "link", enabled: !awaitingDisconnect) { [weak self] in
+                self?.reconnectDisplay()
+            }
+        }
+        return .init(title: isChinese ? "手动断开连接" : "Disconnect",
+                     icon: "link", destructive: true) { [weak self] in
+            self?.disconnectDisplay()
+        }
+    }
+
+    private func disconnectDisplay() {
+        guard !manuallyDisconnected else { return }
+        manuallyDisconnected = true
+        awaitingDisconnect = true
+        disconnectMessage = nil
+        UserDefaults.standard.set(true, forKey: "TetherXDR.manuallyDisconnected")
+        endStream()
+        refreshLocalizedTexts()
+        server.disconnectDisplay { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.awaitingDisconnect = false
+                self.endStream()
+                switch result {
+                case .removed: break
+                case .removalFailed:
+                    self.disconnectMessage = self.isChinese
+                        ? "Windows 撤除扩展屏失败，可重新连接后重试。"
+                        : "Windows could not remove the display. Reconnect to retry."
+                case .unconfirmed:
+                    self.disconnectMessage = self.isChinese
+                        ? "本机已断开，尚未收到 Windows 的撤屏确认。"
+                        : "Disconnected locally. Windows display removal is unconfirmed."
+                }
+                self.finishBackgroundTransition(generation: self.backgroundGeneration)
+                self.refreshLocalizedTexts()
+            }
+        }
+    }
+
+    private func reconnectDisplay() {
+        guard manuallyDisconnected, !awaitingDisconnect else { return }
+        manuallyDisconnected = false
+        disconnectMessage = nil
+        UserDefaults.standard.set(false, forKey: "TetherXDR.manuallyDisconnected")
+        telemetry.statusText = isChinese ? "正在等待 Windows" : "Waiting for Windows"
+        refreshLocalizedTexts()
+        server.startListening()
+    }
+
+    private func endStream() {
+        telemetry.connected = false
+        idleCard.isHidden = false
+        updateInputForwarding()
+        // Keep VideoToolbox teardown ordered with packet decoding.
+        decodeQueue.async { [weak self] in
+            self?.decoder.reset()
+            self?.renderer?.reset()
+        }
+        audioPlayer.stop()
+        isOledBlackActive = false
+        renderer?.setOledBlack(false)
     }
 
     private func setupBindings() {
         metalTouchView.onToggleHudGesture = { [weak self] in
-            guard let self else { return }
-            self.hudVisible.toggle()
-            UserDefaults.standard.set(self.hudVisible, forKey: "TetherXDR.hudVisible")
-            self.hudContainer.isHidden = !self.hudVisible
-            self.refreshBooleanToggleButtons()
+            self?.toggleHud()
         }
 
         metalTouchView.onPenEvent = { [weak self] ev in
@@ -400,22 +607,14 @@ final class DisplayViewController: UIViewController {
 
         server.onConnectionStateChanged = { [weak self] connected, msg in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, !self.manuallyDisconnected else { return }
                 self.telemetry.connected = connected
                 self.telemetry.statusText = msg
                 self.idleCard.isHidden = connected
                 if !connected {
-                    self.metalTouchView.setInputCaptureEnabled(false)
-                    // Keep VideoToolbox session teardown ordered with packet decoding.
-                    self.decodeQueue.async { [weak self] in
-                        self?.decoder.reset()
-                        self?.renderer?.reset()
-                    }
-                    self.audioPlayer.stop()
-                    self.isOledBlackActive = false
-                    self.renderer?.setOledBlack(false)
+                    self.endStream()
                 } else {
-                    self.metalTouchView.setInputCaptureEnabled(self.inputCaptureEnabled)
+                    self.updateInputForwarding()
                 }
                 self.refreshLocalizedTexts()
             }
@@ -423,7 +622,7 @@ final class DisplayViewController: UIViewController {
 
         server.onSetupFailure = { [weak self] stage, code in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, !self.manuallyDisconnected else { return }
                 let names = self.isChinese ? ["Windows", "虚拟显示驱动", "桌面捕获", "视频编码"] :
                                              ["Windows", "virtual display driver", "desktop capture", "video encoder"]
                 let name = names.indices.contains(Int(stage)) ? names[Int(stage)] : "Windows"
@@ -431,6 +630,7 @@ final class DisplayViewController: UIViewController {
                 self.telemetry.connected = false
                 self.telemetry.statusText = self.isChinese ? "已连上 Windows · 等待\(name)\(detail)" : "Windows connected · waiting for \(name)\(detail)"
                 self.idleCard.isHidden = false
+                self.updateInputForwarding()
                 self.refreshLocalizedTexts()
             }
         }
@@ -647,12 +847,20 @@ final class DisplayViewController: UIViewController {
         let w = Int(max(native.width, native.height))
         let h = Int(min(native.width, native.height))
         let hz = UIScreen.main.maximumFramesPerSecond
-        if isChinese {
+        if manuallyDisconnected {
+            idleTitleLabel.text = awaitingDisconnect
+                ? (isChinese ? "正在断开有线连接" : "Disconnecting Wired Display")
+                : (isChinese ? "TetherXDR · 已手动断开" : "TetherXDR · Disconnected")
+            idleSubLabel.text = awaitingDisconnect
+                ? (isChinese ? "正在等待 Windows 撤除扩展显示屏。" : "Waiting for Windows to remove the extended display.")
+                : (disconnectMessage.map { $0 + "\n" } ?? "") +
+                    (isChinese ? "需要恢复时，选择 XDR → 重新连接。" : "Choose Reconnect in the XDR menu to resume.")
+        } else if isChinese {
             idleTitleLabel.text = "TetherXDR · 等待有线连接"
             idleSubLabel.text = """
             已就绪（原生 \(w)×\(h) @ \(hz)Hz · Ultra Retina XDR）
             请用支持数据传输的 USB-C 线连接 Windows 电脑并启动 TetherXDR。
-            三指双击可随时开关性能悬浮窗，右上角 XDR 按钮可调整护屏与防误触。
+            三指双击可开关性能浮窗。拖动 XDR 按钮可移动位置。
             当前状态：\(telemetry.statusText)
             """
         } else {
@@ -660,18 +868,21 @@ final class DisplayViewController: UIViewController {
             idleSubLabel.text = """
             Native \(w)×\(h) @ \(hz)Hz · Ultra Retina XDR
             Connect your Windows PC with USB-C / Thunderbolt cable and launch TetherXDR.
-            3-finger double-tap toggles HUD · Tap XDR pill for OLED & Palm settings.
+            Double-tap with three fingers to toggle the HUD. Drag XDR to move it.
             Status: \(telemetry.statusText)
             """
         }
-        refreshBooleanToggleButtons()
+        refreshOverlayLabels()
         updateHudLabel()
     }
 
     private func updateHudLabel() {
-        guard hudVisible else { return }
+        guard hudVisible || editingHudPosition else { return }
+        defer { view.setNeedsLayout() }
         if !telemetry.connected {
-            hudLabel.text = isChinese ? "TetherXDR | 待机监听 :27420" : "TetherXDR | Listening :27420"
+            hudLabel.text = manuallyDisconnected
+                ? (isChinese ? "TetherXDR | 已暂停连接" : "TetherXDR | Connection paused")
+                : (isChinese ? "TetherXDR | 待机监听 :27420" : "TetherXDR | Listening :27420")
             return
         }
         let chromaStr = (telemetry.chromaMode == .dualHw444BaseY || telemetry.chromaMode == .dualHw444ChromaUV) ? "4:4:4" : "4:2:0"

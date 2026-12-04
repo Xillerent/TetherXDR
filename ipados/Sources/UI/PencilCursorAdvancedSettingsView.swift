@@ -12,10 +12,10 @@ struct PencilCursorAdvancedSettingsView: View {
             var red: CGFloat = 0
             var green: CGFloat = 0
             var blue: CGFloat = 0
-            UIColor(color).getRed(&red, green: &green, blue: &blue, alpha: nil)
-            settings.red = Double(red)
-            settings.green = Double(green)
-            settings.blue = Double(blue)
+            guard UIColor(color).getRed(&red, green: &green, blue: &blue, alpha: nil) else { return }
+            settings.red = min(1, max(0, Double(red)))
+            settings.green = min(1, max(0, Double(green)))
+            settings.blue = min(1, max(0, Double(blue)))
         }
     }
 
@@ -49,8 +49,8 @@ struct PencilCursorAdvancedSettingsView: View {
                 Text(chinese ? "光标轮廓样式" : "Cursor Outline Style")
             } footer: {
                 Text(chinese
-                     ? "自动模式会根据画面明暗选择清晰可见的轮廓颜色。"
-                     : "Automatic mode chooses a clearly visible outline based on the image brightness.")
+                     ? "自动模式使用黑白双层轮廓，浅色和深色画面上都清晰可见。"
+                     : "Automatic mode uses a two-tone outline for visibility over light and dark content.")
             }
         }
         .formStyle(.grouped)

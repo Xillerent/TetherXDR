@@ -1,5 +1,16 @@
 # TetherXDR 版本迭代日志 (CHANGELOG)
 
+面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
+
+## v0.1.0-alpha.22 · 2026-12-04
+
+- 修复 Windows 启动后遗留扩展屏的问题。保存的 Windows 拓扑将 MttVDD 保持为断开，活动会话使用临时挂载。iPad 握手失败、断开或进入后台时撤回扩展屏。
+- 增加全局 Apple Pencil 压力强度，范围 50–300%，默认 100%。ZBrush 专属压力继续独立配置。
+- 增加独立配置的三指和四指双击，默认仅开启三指双击并绑定性能浮窗。可改为打开设置、请求关键帧或切换 OLED 护屏。
+- 升级并固定 GitHub Actions 版本，加入 Dependabot 自动更新配置和安全报告入口。
+
+## 较早里程碑
+
 所有里程碑版本均在 `releases/<version>/` 下独立归档（含版本说明、配置快照与构建产物清单），便于随时回溯对比与排错。
 
 | 版本 | 日期 | 状态 | 核心里程碑 | 实测端到端延迟 |

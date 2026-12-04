@@ -1,0 +1,22 @@
+{
+  "versionTag": "v0.1.0-alpha.22",
+  "version": "0.1.0-alpha.22",
+  "buildNumber": 23,
+  "createdUtc": "2026-12-04T06:01:01.2209605Z",
+  "artifacts": [
+    {
+      "file": "TetherXDR-iPadOS-v0.1.0-alpha.22-unsigned.ipa",
+      "bytes": 318851,
+      "sha256": "64268569c175db8f9302e6cb49be186349d413614fe4e0756237e0689575fae2"
+    },
+    {
+      "file": "TetherXDR-Windows-x64-v0.1.0-alpha.22.zip",
+      "bytes": 357287,
+      "sha256": "aae136d5202f3da6169b616168b6cc419de826556f0f9f65b606ff4e99ed1284"
+    }
+  ],
+  "ipadosCI": 47277691249,
+  "ipadosSource": "3d19dbd5358322ee2ec3740e6b544de0dc71204a",
+  "windowsCTest": "6/6",
+  "windowsVddSavedTopologyVerified": true
+}

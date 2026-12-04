@@ -29,7 +29,7 @@ iPad 的“恢复笔和触控”操作在清理本地触点后发送空载荷输
 ### 可选 ZBrush Ctrl+Pencil 遮罩 (`PenEventPayload.reserved`)
 `PenEventPayload` 保持 40 字节。`reserved` 的位 0 表示此 Pencil 事件采样到 iPad 实体键盘 Control 正按下；位 1 表示用户启用了 ZBrush 遮罩兼容模式。Windows 仅在启用模式、前台进程为 `ZBrush.exe`、笔落点位于其客户区且 Control 在 iPad 或 Windows 键盘上按下时，为该次笔划发送 Ctrl+鼠标左键拖动。该模式的笔划若离开 ZBrush 窗口、失焦、取消、输入复位或断连，会取消拖动并重试释放左键/兼容 Control。其他应用和未启用状态继续使用原生合成 `PT_PEN` 路径（包括压力/倾斜）；不会向 Photoshop 注入该兼容鼠标/键盘输入。旧客户端将保留字段置零，保持原行为。
 
-压力强度可选字段复用 `reserved` 位 8..16（掩码 `0x0001FF00`），表示直接百分比。`0`、`100`、或范围外值均按 100% 处理；有效值为 50..300。Windows 仅在笔落下时确认前台/命中目标为 ZBrush 后，才把该次原生 `PT_PEN` 接触笔划的压力乘以此百分比并限制在 `[0,1]`；范围、比例和目标窗口固定到笔划结束。离开 ZBrush 命中窗口或焦点会取消该笔划，其他应用（包括 Photoshop）及默认设置仍使用原始压力。位 0/1 的 Ctrl/遮罩语义保持不变，载荷仍为 40 字节。
+全局 Apple Pencil 压力强度使用 `reserved` 位 17..25（掩码 `0x03FE0000`）。ZBrush 专属压力强度使用位 8..16（掩码 `0x0001FF00`）。两个字段都表示 50..300 的直接百分比，值为 0、100、超出范围或旧客户端未填写时按 100% 处理。Windows 在起笔时读取全局比例，对所有原生 `PT_PEN` 笔画生效。前台和命中窗口均为 ZBrush 时，再乘以 ZBrush 专属比例。比例在接触期间固定，将最终压力限制在 `[0,1]`。离开所命中的 ZBrush 窗口或焦点时取消该笔画。位 0/1 的 Ctrl 和遮罩语义保持兼容，载荷仍为 40 字节。
 
 ### 可选手动断开 (`HostDisconnectReq`, `0x0054` / `HostDisconnectAck`, `0x0055`)
 iPad 用户主动断开时发送空载荷 `HostDisconnectReq`。主机停止视频和音频采集、复位合成笔/触控指针、恢复本次会话由 TetherXDR 修改的显示设置，并仅从 Windows 显示拓扑中移除 MttVDD 虚拟输出。主机确认该输出已不再附加后发送 4 字节小端 `HostDisconnectAckPayload`：`status` 为 `0` 表示已移除，`1` 表示移除或设置恢复失败；后 2 字节保留并置零。然后主机关闭 TCP 会话。`HelloAckPayload.reserved0` 位 0 表示主机支持此扩展。iPad 应在收到状态后更新界面；超时/断线只能显示结果未确认。手动断开后的显式重连由 iPad 重新打开 TCP 监听器触发；旧主机忽略请求时，iPad 仍应停止监听以避免自动重连。

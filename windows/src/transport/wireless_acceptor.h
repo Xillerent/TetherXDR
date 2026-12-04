@@ -31,6 +31,7 @@ private:
 };
 
 bool IsWirelessRelayAddress(const std::string& value);
+bool IsTailscaleConnection(SOCKET socket);
 std::vector<std::string> WirelessHostAddresses();
 
 } // namespace tetherxdr

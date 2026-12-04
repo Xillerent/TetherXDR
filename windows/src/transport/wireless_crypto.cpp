@@ -1,4 +1,5 @@
 #include "transport/wireless_crypto.h"
+#include "core/logger.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -312,7 +313,14 @@ bool WirelessCrypto::Send(SOCKET socket, const std::vector<uint8_t>& plaintext) 
     std::vector<uint8_t> sealed;
     if (!Encrypt(key_host_to_ipad_, send_sequence_, length.data(), static_cast<ULONG>(length.size()),
                  plaintext.data(), static_cast<ULONG>(plaintext.size()), sealed)) return false;
-    if (!WriteExact(socket, length.data(), length.size()) || !WriteExact(socket, sealed.data(), sealed.size())) return false;
+    const auto start = GetTickCount64();
+    if (!WriteExact(socket, length.data(), length.size()) || !WriteExact(socket, sealed.data(), sealed.size())) {
+        const auto error = WSAGetLastError();
+        TXDR_LOG_WARN("Wireless record send failed: socket error " + std::to_string(error) +
+                      ", " + std::to_string(sealed.size()) + " bytes, " +
+                      std::to_string(GetTickCount64() - start) + " ms.");
+        return false;
+    }
     ++send_sequence_;
     return true;
 }

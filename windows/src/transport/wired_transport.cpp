@@ -210,7 +210,7 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
         s = wireless_acceptor_.Poll(cfg.wireless_pairing_key, cfg.wireless_relay, wireless, viaRelay);
         if (s != INVALID_SOCKET) {
             type = viaRelay ? ActiveTransport::WirelessRelay : ActiveTransport::WirelessDirect;
-            outActiveTransport = viaRelay ? "Wireless Relay" : "Wireless Direct";
+            outActiveTransport = viaRelay ? "Wireless Relay" : IsTailscaleConnection(s) ? "Tailscale" : "Wireless Direct";
             TXDR_LOG_INFO("Authenticated iPad over " + outActiveTransport + ".");
         }
     } else {

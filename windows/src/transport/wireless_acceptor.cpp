@@ -36,7 +36,11 @@ void Close(SOCKET& socket) {
     socket = INVALID_SOCKET;
 }
 
-void ConfigureConnectedSocket(SOCKET socket) {
+bool IsTailscaleIPv4(const IN_ADDR& address) {
+    return (ntohl(address.s_addr) & 0xffc00000u) == 0x64400000u; // 100.64.0.0/10
+}
+
+void ConfigureConnectedSocket(SOCKET socket, bool viaRelay = false) {
     u_long nonBlocking = 0;
     ioctlsocket(socket, FIONBIO, &nonBlocking);
     const BOOL enabled = TRUE;
@@ -45,7 +49,8 @@ void ConfigureConnectedSocket(SOCKET socket) {
     // A small send buffer bounds stale video queued on a slower wireless link.
     const int sendBuffer = 128 * 1024;
     setsockopt(socket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sendBuffer), sizeof(sendBuffer));
-    const DWORD sendTimeout = 1200;
+    // Tailscale can temporarily take a relayed path even for an app-level direct connection.
+    const DWORD sendTimeout = !viaRelay && IsTailscaleConnection(socket) ? 4000 : 1200;
     const DWORD recvTimeout = 10000;
     setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sendTimeout), sizeof(sendTimeout));
     setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&recvTimeout), sizeof(recvTimeout));
@@ -138,6 +143,15 @@ bool IsWirelessRelayAddress(const std::string& value) {
     return value.empty() || RelayEndpoint(value, host, port);
 }
 
+bool IsTailscaleConnection(SOCKET socket) {
+    sockaddr_in local{}, peer{};
+    int localSize = sizeof(local), peerSize = sizeof(peer);
+    return getsockname(socket, reinterpret_cast<sockaddr*>(&local), &localSize) == 0 &&
+           getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &peerSize) == 0 &&
+           local.sin_family == AF_INET && peer.sin_family == AF_INET &&
+           IsTailscaleIPv4(local.sin_addr) && IsTailscaleIPv4(peer.sin_addr);
+}
+
 std::vector<std::string> WirelessHostAddresses() {
     ULONG size = 0;
     constexpr ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
@@ -152,8 +166,7 @@ std::vector<std::string> WirelessHostAddresses() {
             auto* address = reinterpret_cast<const sockaddr_in*>(entry->Address.lpSockaddr);
             char buffer[INET_ADDRSTRLEN];
             if (!address || address->sin_family != AF_INET || !inet_ntop(AF_INET, &address->sin_addr, buffer, sizeof(buffer))) continue;
-            const auto host = ntohl(address->sin_addr.s_addr);
-            const bool tailscale = (host & 0xffc00000u) == 0x64400000u; // Tailscale CGNAT range: 100.64.0.0/10.
+            const bool tailscale = IsTailscaleIPv4(address->sin_addr);
             const bool localNetwork = adapter->IfType == IF_TYPE_ETHERNET_CSMACD || adapter->IfType == IF_TYPE_IEEE80211;
             if (localNetwork || tailscale) addresses.emplace_back(buffer);
         }
@@ -163,9 +176,7 @@ std::vector<std::string> WirelessHostAddresses() {
     std::stable_sort(addresses.begin(), addresses.end(), [](const auto& a, const auto& b) {
         const auto isTailscale = [](const std::string& value) {
             IN_ADDR parsed{};
-            if (inet_pton(AF_INET, value.c_str(), &parsed) != 1) return false;
-            const auto host = ntohl(parsed.s_addr);
-            return (host & 0xffc00000u) == 0x64400000u;
+            return inet_pton(AF_INET, value.c_str(), &parsed) == 1 && IsTailscaleIPv4(parsed);
         };
         return !isTailscale(a) && isTailscale(b);
     });
@@ -256,7 +267,7 @@ void WirelessAcceptor::Listen(std::stop_token stop) {
         if (peer == INVALID_SOCKET && listener != INVALID_SOCKET && FD_ISSET(listener, &readable))
             peer = accept(listener, nullptr, nullptr);
         if (peer == INVALID_SOCKET) continue;
-        ConfigureConnectedSocket(peer);
+        ConfigureConnectedSocket(peer, viaRelay);
         auto crypto = std::make_unique<WirelessCrypto>();
         if (!crypto->Accept(peer, key_) || stop.stop_requested()) {
             Close(peer);

@@ -18,7 +18,8 @@ public:
     WiredTransport();
     ~WiredTransport();
 
-    bool Connect(const AppConfig& cfg, std::string& outActiveTransport, bool* usbDevicePresent = nullptr);
+    bool Connect(const AppConfig& cfg, std::string& outActiveTransport, bool* usbDevicePresent = nullptr,
+                 int32_t* connectedUsbId = nullptr, int32_t preferredUsbId = 0);
     void Disconnect();
     void StopWireless() { wireless_acceptor_.Stop(); }
     uint32_t ActiveNicIndex() const { return active_nic_index_.load(); }

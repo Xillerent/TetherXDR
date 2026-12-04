@@ -22,11 +22,10 @@ struct GlobalPencilPressureSettingsView: View {
                 percent = TxdrPenModifierFlags.defaultGlobalPressurePercent
             }
             .disabled(percent == TxdrPenModifierFlags.defaultGlobalPressurePercent)
+        } footer: {
             Text(chinese
                  ? "应用于所有 Windows 应用。100% 保持原始笔压；ZBrush 专属调节独立应用。"
                  : "Applies to all Windows apps. 100% preserves raw pressure; ZBrush tuning is applied independently.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
         }
         .onChange(of: percent) { _, latest in
             GlobalPencilPressureSettings.save(latest)

@@ -7,6 +7,8 @@ final class DisplayTargetPickerState: ObservableObject {
     @Published var error: TxdrDisplayTargetStatus.Result?
     @Published var timedOut = false
     @Published var isConnected = true
+    @Published var supportsDisplayTargets = true
+    @Published var connectionStatus = ""
 }
 
 struct DisplayTargetPicker: View {
@@ -14,6 +16,7 @@ struct DisplayTargetPicker: View {
     let chinese: Bool
     let onRefresh: () -> Void
     let onSelect: (TxdrDisplaySelection) -> Void
+    let onReconnect: () -> Void
     let onClose: () -> Void
 
     @State private var selection = TxdrDisplaySelection()
@@ -21,6 +24,10 @@ struct DisplayTargetPicker: View {
 
     private var selectedTarget: TxdrDisplayTarget? {
         state.targets?.first { $0.id == selection.id }
+    }
+
+    private var selectingExtendedWhileOffline: Bool {
+        selection.id.isEmpty && (!state.isConnected || !state.supportsDisplayTargets)
     }
 
     private var targetID: Binding<String> {
@@ -37,7 +44,7 @@ struct DisplayTargetPicker: View {
                     Picker(chinese ? "选择屏幕" : "Display", selection: targetID) {
                         Text(chinese ? "XDR 扩展屏" : "XDR Extended Display").tag("")
                         ForEach(state.targets ?? []) { target in
-                            Text(target.name).tag(target.id)
+                            Text(target.name).tag(target.id).disabled(!state.isConnected || !state.supportsDisplayTargets)
                         }
                     }
                     if let selectedTarget {
@@ -47,7 +54,9 @@ struct DisplayTargetPicker: View {
                         LabeledContent(chinese ? "正在操控" : "Controlling", value: activeName(active))
                     }
                 } footer: {
-                    if state.targets == nil && !state.timedOut && state.isConnected {
+                    if state.isConnected && !state.supportsDisplayTargets {
+                        Text(chinese ? "当前主机不支持物理屏幕选择；仍可重新连接到 XDR 扩展屏。" : "This host does not support physical display selection. You can still reconnect to XDR Extended Display.")
+                    } else if state.targets == nil && !state.timedOut && state.isConnected {
                         ProgressView(chinese ? "正在读取 Windows 屏幕" : "Reading Windows displays")
                     } else if state.targets?.isEmpty == true {
                         Text(chinese ? "当前没有可捕获的物理屏幕。" : "No physical display is available for capture.")
@@ -82,14 +91,19 @@ struct DisplayTargetPicker: View {
                     }
                 }
                 Section {
-                    Button(chinese ? "确认切换" : "Switch Display") { onSelect(selection) }
-                        .disabled(state.pending || !state.isConnected || state.targets == nil)
+                    Button(selectingExtendedWhileOffline
+                           ? (chinese ? "恢复扩展屏并重连" : "Recover Extended Display and Reconnect")
+                           : (chinese ? "确认切换" : "Switch Display")) { onSelect(selection) }
+                        .disabled(state.pending || (!selection.id.isEmpty && (!state.isConnected || state.targets == nil)))
                         .accessibilityIdentifier("confirmDisplayTarget")
+                    if !selectingExtendedWhileOffline || !selection.id.isEmpty {
+                        Button(chinese ? "重新连接到 XDR 扩展屏" : "Reconnect to XDR Extended Display", action: onReconnect)
+                            .accessibilityIdentifier("reconnectExtendedDisplay")
+                    }
                     Button(chinese ? "刷新屏幕列表" : "Refresh Displays", action: onRefresh)
-                        .disabled(state.pending || !state.isConnected)
+                        .disabled(state.pending || !state.isConnected || !state.supportsDisplayTargets)
                 }
             }
-            .disabled(state.pending)
             .navigationTitle(chinese ? "切换操控屏幕" : "Switch Controlled Display")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -102,10 +116,19 @@ struct DisplayTargetPicker: View {
         .onAppear { synchronizeSelection() }
         .onChange(of: state.active) { _, _ in synchronizeSelection() }
         .onChange(of: state.targets) { _, _ in synchronizeSelection() }
+        .onChange(of: state.isConnected) { _, connected in
+            if connected { synchronizeSelection() }
+            else { selection = TxdrDisplaySelection(); edited = false }
+        }
     }
 
     private var statusMessage: String? {
-        if !state.isConnected { return chinese ? "Windows 连接已断开。" : "The Windows connection ended." }
+        if !state.isConnected {
+            let detail = state.connectionStatus.isEmpty
+                ? (chinese ? "Windows 连接已断开。" : "The Windows connection ended.")
+                : state.connectionStatus
+            return detail + (chinese ? " 可选择 XDR 扩展屏并重新连接。" : " Select XDR Extended Display or use Reconnect to resume.")
+        }
         if state.pending { return chinese ? "正在切换屏幕…" : "Switching displays…" }
         if state.timedOut { return chinese ? "Windows 未及时响应。请刷新列表，确认当前屏幕。" :
                                             "Windows did not respond in time. Refresh to check the active display." }

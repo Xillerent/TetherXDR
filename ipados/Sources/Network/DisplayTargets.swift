@@ -44,6 +44,8 @@ struct TxdrDisplayTarget: Identifiable, Equatable {
 }
 
 struct TxdrDisplaySelection: Equatable {
+    static let recoveryRequestID = UInt32.max
+
     var id = ""
     var width: UInt16 = 0
     var height: UInt16 = 0

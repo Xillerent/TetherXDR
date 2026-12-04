@@ -23,6 +23,11 @@ struct DisplayTargetProtocolTests {
         precondition(request.readLE(UInt16.self, at: 36) == 1920)
         precondition(request.readLE(UInt16.self, at: 40) == 150)
 
+        let recovery = TxdrDisplaySelection().encode(requestID: TxdrDisplaySelection.recoveryRequestID)
+        precondition(recovery.count == 42)
+        precondition(recovery.readLE(UInt32.self, at: 0) == UInt32.max)
+        precondition(recovery.dropFirst(4).allSatisfy { $0 == 0 })
+
         var reply = Data()
         reply.appendLE(UInt32(7))
         appendString(id, size: 32, to: &reply)

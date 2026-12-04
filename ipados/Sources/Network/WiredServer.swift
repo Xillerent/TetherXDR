@@ -18,7 +18,8 @@ final class WiredStreamServer {
     private var wirelessCrypto: WirelessCrypto?
     private var wirelessRetry: DispatchWorkItem?
     private var wirelessDeadline: DispatchWorkItem?
-    private var lastWirelessPacketUs: UInt64 = 0
+    private var lastPeerPacketUs: UInt64 = 0
+    private var recoverExtendedOnHandshake = false
     private var canSendPackets = false
     private let videoReceiveBudget = VideoReceiveBudget(capacity: 4)
     private var activeGeneration: UInt64 = 0
@@ -55,10 +56,11 @@ final class WiredStreamServer {
     var onDisplayTargetStatus: ((TxdrDisplayTargetStatus) -> Void)?
     var onVideoSourceChanged: (() -> Void)?
 
-    func startListening(port: UInt16 = TxdrProtocol.defaultTcpPort, rebind: Bool = false) {
+    func startListening(port: UInt16 = TxdrProtocol.defaultTcpPort, rebind: Bool = false,
+                        recoveringExtendedDisplay: Bool = false) {
         queue.async { [weak self] in
             guard let self, self.pendingDisconnect == nil else { return }
-            self.backgrounded = false
+            self.prepareConnection(recoveringExtendedDisplay: recoveringExtendedDisplay)
             if self.wirelessDestination != nil || self.wirelessCrypto != nil {
                 if let conn = self.activeConnection, self.canSendPackets, self.wirelessCrypto != nil {
                     self.sendWirePacket(type: .clientBackground, payload: Data(), on: conn, final: true) { _ in conn.cancel() }
@@ -68,7 +70,7 @@ final class WiredStreamServer {
                 self.stopWirelessAttempts()
                 self.closeActiveConnection()
             }
-            if rebind && self.activeConnection == nil { self.closeListener() }
+            if (rebind || recoveringExtendedDisplay) && self.activeConnection == nil { self.closeListener() }
             self.listenPort = port
             guard self.listener == nil else { return }
             self.retryListen?.cancel()
@@ -77,10 +79,11 @@ final class WiredStreamServer {
         }
     }
 
-    func startWireless(_ destination: WirelessDestination, profile: WirelessStreamProfile) {
+    func startWireless(_ destination: WirelessDestination, profile: WirelessStreamProfile,
+                       recoveringExtendedDisplay: Bool = false) {
         queue.async { [weak self] in
             guard let self, self.pendingDisconnect == nil else { return }
-            self.backgrounded = false
+            self.prepareConnection(recoveringExtendedDisplay: recoveringExtendedDisplay)
             self.closeListener()
             self.wirelessProfile = profile
             if self.wirelessDestination == destination, self.activeConnection != nil { return }
@@ -89,6 +92,13 @@ final class WiredStreamServer {
             self.wirelessDestination = destination
             self.dialWireless(destination)
         }
+    }
+
+    private func prepareConnection(recoveringExtendedDisplay: Bool) {
+        let discardPreviousConnection = backgrounded || recoveringExtendedDisplay
+        backgrounded = false
+        if recoveringExtendedDisplay { recoverExtendedOnHandshake = true }
+        if discardPreviousConnection { closeActiveConnection() }
     }
 
     func updateWirelessProfile(_ profile: WirelessStreamProfile) {
@@ -253,6 +263,7 @@ final class WiredStreamServer {
             stopWirelessAttempts()
             disconnectTimeout?.cancel()
             pendingDisconnect = nil
+            recoverExtendedOnHandshake = false
             closeActiveConnection()
         }
     }
@@ -292,6 +303,7 @@ final class WiredStreamServer {
         pendingDisconnect = nil
         disconnectTimeout?.cancel()
         disconnectTimeout = nil
+        recoverExtendedOnHandshake = false
         closeActiveConnection()
         completion(result)
     }
@@ -305,6 +317,8 @@ final class WiredStreamServer {
         activeGeneration = generation
         hasClockSync = false
         hostSupportsManualDisconnect = nil
+        lastPeerPacketUs = MonotonicClock.nowMicros()
+        watchConnectionTraffic(on: conn, generation: generation)
 
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             guard let self, let conn, self.activeConnection === conn, self.activeGeneration == generation else { return }
@@ -354,23 +368,19 @@ final class WiredStreamServer {
     private func beginProtocol(on conn: NWConnection, generation: UInt64) {
         guard !backgrounded, !canSendPackets else { return }
         canSendPackets = true
-        if wirelessCrypto != nil {
-            lastWirelessPacketUs = MonotonicClock.nowMicros()
-            watchWirelessTraffic(on: conn, generation: generation)
-        }
         onConnectionStateChanged?(false, "Windows · preparing display")
         sendHelloReq(on: conn, generation: generation)
         receiveHeader(on: conn, generation: generation)
     }
 
-    private func watchWirelessTraffic(on conn: NWConnection, generation: UInt64) {
+    private func watchConnectionTraffic(on conn: NWConnection, generation: UInt64) {
         queue.asyncAfter(deadline: .now() + 4) { [weak self, weak conn] in
             guard let self, let conn, self.activeConnection === conn,
-                  self.activeGeneration == generation, !self.backgrounded else { return }
-            if MonotonicClock.nowMicros() - self.lastWirelessPacketUs >= 8_000_000 {
-                conn.cancel()
+                  self.activeGeneration == generation, !self.backgrounded, self.pendingDisconnect == nil else { return }
+            if MonotonicClock.nowMicros() - self.lastPeerPacketUs >= 8_000_000 {
+                self.connectionEnded("Windows did not respond · reconnecting")
             } else {
-                self.watchWirelessTraffic(on: conn, generation: generation)
+                self.watchConnectionTraffic(on: conn, generation: generation)
             }
         }
     }
@@ -406,6 +416,10 @@ final class WiredStreamServer {
                                         payload: self.wirelessProfile.encode(nativeWidth: w, nativeHeight: h), on: conn)
                 }
                 self.sendWirePacket(type: .helloReq, payload: payload, on: conn)
+                if self.recoverExtendedOnHandshake {
+                    let recovery = TxdrDisplaySelection().encode(requestID: TxdrDisplaySelection.recoveryRequestID)
+                    self.sendWirePacket(type: .selectDisplayTarget, payload: recovery, on: conn)
+                }
             }
         }
     }
@@ -554,7 +568,6 @@ final class WiredStreamServer {
                 guard let record, record.count >= TxdrProtocol.headerSize,
                       let header = TxdrPacketHeader(data: Data(record.prefix(TxdrProtocol.headerSize))),
                       Int(header.payloadSize) == record.count - TxdrProtocol.headerSize else { conn.cancel(); return }
-                self.lastWirelessPacketUs = MonotonicClock.nowMicros()
                 self.handlePacket(header: header, payload: Data(record.dropFirst(TxdrProtocol.headerSize)), generation: generation)
                 self.receiveHeader(on: conn, generation: generation)
             }
@@ -602,6 +615,7 @@ final class WiredStreamServer {
     }
 
     private func handlePacket(header: TxdrPacketHeader, payload: Data, generation: UInt64) -> VideoReceiveBudget.Ticket? {
+        lastPeerPacketUs = MonotonicClock.nowMicros()
         guard let type = TxdrPacketType(rawValue: header.type) else { return nil }
         if pendingDisconnect != nil {
             if type == .hostDisconnectAck, payload.count == 4 {
@@ -629,6 +643,7 @@ final class WiredStreamServer {
                 hostSupportsManualDisconnect = ack.supportsManualDisconnect
                 hostSupportsVirtualKeyboard = ack.supportsVirtualKeyboard
                 hostSupportsDisplayTargets = ack.supportsDisplayTargets
+                if !ack.supportsDisplayTargets { recoverExtendedOnHandshake = false }
                 hostSupportsInputText = ack.supportsInputText
                 clockOffsetUs = Int64(recvUs) - Int64(ack.hostTimeUs)
                 hasClockSync = true
@@ -644,6 +659,7 @@ final class WiredStreamServer {
         case .displayTargetStatus:
             if hostSupportsDisplayTargets, let status = TxdrDisplayTargetStatus(data: payload) {
                 if status.result == .active {
+                    if status.id.isEmpty { recoverExtendedOnHandshake = false }
                     if let previous = knownDisplayStatus {
                         if previous.id != status.id || previous.outputWidth != status.outputWidth ||
                             previous.outputHeight != status.outputHeight {

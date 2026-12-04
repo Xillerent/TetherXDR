@@ -762,8 +762,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         }
         let screen = Item(title: isChinese ? "切换操控屏幕" : "Switch Controlled Display",
                           icon: "rectangle.on.rectangle",
-                          enabled: telemetry.connected && hostSupportsDisplayTargets && !keyboardHostLocked &&
-                                   pendingDisplayRequest == nil && !awaitingDisconnect, opensPage: true) { [weak self] in
+                          enabled: !awaitingDisconnect, opensPage: true) { [weak self] in
             self?.showDisplayTargetPicker()
         }
         let menu = XDRMenuController(items: [nativeKeyboard, screen, connection, settings, recoverInput,
@@ -774,14 +773,19 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func showDisplayTargetPicker() {
-        guard telemetry.connected, hostSupportsDisplayTargets, !keyboardHostLocked else { return }
+        guard !awaitingDisconnect else { return }
         let state = DisplayTargetPickerState()
+        state.isConnected = telemetry.connected
+        state.supportsDisplayTargets = hostSupportsDisplayTargets
+        state.connectionStatus = telemetry.statusText
         state.active = activeDisplayTarget
         displayPickerState = state
         let form = DisplayTargetPicker(state: state, chinese: isChinese, onRefresh: { [weak self] in
             self?.refreshDisplayTargets()
         }, onSelect: { [weak self] selection in
             self?.selectDisplayTarget(selection)
+        }, onReconnect: { [weak self] in
+            self?.recoverExtendedDisplay()
         }, onClose: { [weak self] in
             self?.displayPickerController?.dismiss(animated: true)
         })
@@ -790,11 +794,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         controller.modalPresentationStyle = .formSheet
         controller.preferredContentSize = CGSize(width: 590, height: 620)
         present(controller, animated: true)
-        refreshDisplayTargets()
+        if telemetry.connected && hostSupportsDisplayTargets { refreshDisplayTargets() }
     }
 
     private func refreshDisplayTargets() {
-        guard telemetry.connected, let state = displayPickerState, pendingDisplayRequest == nil else { return }
+        guard telemetry.connected, hostSupportsDisplayTargets,
+              let state = displayPickerState, pendingDisplayRequest == nil else { return }
         state.targets = nil
         state.timedOut = false
         state.error = nil
@@ -809,7 +814,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func selectDisplayTarget(_ selection: TxdrDisplaySelection) {
+        if selection.id.isEmpty && (!telemetry.connected || !hostSupportsDisplayTargets) {
+            recoverExtendedDisplay()
+            return
+        }
         guard telemetry.connected, !keyboardHostLocked, !waitingForDisplaySnapshot,
+              hostSupportsDisplayTargets,
               let state = displayPickerState, pendingDisplayRequest == nil else { return }
         displayRequestID &+= 1
         if displayRequestID == 0 { displayRequestID = 1 }
@@ -884,11 +894,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         present(sheet, animated: true)
     }
 
-    private func startSelectedConnection(rebindWired: Bool = false) {
+    private func startSelectedConnection(rebindWired: Bool = false, recoveringExtendedDisplay: Bool = false) {
         if !connectionPreferences.wireless {
-            server.startListening(rebind: rebindWired)
+            server.startListening(rebind: rebindWired, recoveringExtendedDisplay: recoveringExtendedDisplay)
         } else if let destination = connectionPreferences.destination {
-            server.startWireless(destination, profile: connectionPreferences.profile)
+            server.startWireless(destination, profile: connectionPreferences.profile,
+                                 recoveringExtendedDisplay: recoveringExtendedDisplay)
         } else {
             server.stop()
             telemetry.statusText = isChinese ? "请在 XDR → 连接与画质中填写配对信息。" : "Enter pairing details in Connection and Quality."
@@ -918,6 +929,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 : (isChinese ? "重新连接" : "Reconnect")
             return .init(title: title, icon: "link", enabled: !awaitingDisconnect) { [weak self] in
                 self?.reconnectDisplay()
+            }
+        }
+        if !telemetry.connected {
+            return .init(title: isChinese ? "重新连接到 XDR 扩展屏" : "Reconnect to XDR Extended Display",
+                         icon: "link", enabled: !awaitingDisconnect) { [weak self] in
+                self?.recoverExtendedDisplay()
             }
         }
         return .init(title: isChinese ? "手动断开连接" : "Disconnect",
@@ -966,6 +983,23 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         startSelectedConnection()
     }
 
+    private func recoverExtendedDisplay() {
+        guard !awaitingDisconnect else { return }
+        displayPickerController?.dismiss(animated: true)
+        manuallyDisconnected = false
+        UserDefaults.standard.set(false, forKey: "TetherXDR.manuallyDisconnected")
+        disconnectMessage = nil
+        waitingForDisplaySnapshot = false
+        displayRequestTimeout?.cancel()
+        pendingDisplayRequest = nil
+        displayPickerState?.pending = false
+        endStream()
+        telemetry.statusText = isChinese ? "正在重新连接到 XDR 扩展屏…" : "Reconnecting to XDR Extended Display…"
+        displayPickerState?.connectionStatus = telemetry.statusText
+        refreshLocalizedTexts()
+        startSelectedConnection(rebindWired: true, recoveringExtendedDisplay: true)
+    }
+
     private func endStream() {
         telemetry.connected = false
         hostSupportsVirtualKeyboard = false
@@ -979,6 +1013,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         displayRequestTimeout?.cancel()
         displayPickerState?.pending = false
         displayPickerState?.isConnected = false
+        displayPickerState?.supportsDisplayTargets = false
+        displayPickerState?.targets = nil
+        displayPickerState?.active = nil
+        displayPickerState?.error = nil
+        displayPickerState?.timedOut = false
+        displayPickerState?.connectionStatus = telemetry.statusText
         wirelessContentSize = nil
         view.setNeedsLayout()
         idleCard.isHidden = false
@@ -1028,6 +1068,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 guard let self, !self.manuallyDisconnected else { return }
                 self.telemetry.connected = connected
                 self.telemetry.statusText = msg
+                self.displayPickerState?.isConnected = connected
+                self.displayPickerState?.connectionStatus = msg
                 self.idleCard.isHidden = connected
                 if !connected {
                     self.endStream()
@@ -1047,6 +1089,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 let detail = code == 0 ? "" : " · Code \(code)"
                 self.telemetry.connected = false
                 self.telemetry.statusText = self.isChinese ? "已连上 Windows · 等待\(name)\(detail)" : "Windows connected · waiting for \(name)\(detail)"
+                self.displayPickerState?.isConnected = false
+                self.displayPickerState?.connectionStatus = self.telemetry.statusText
                 self.idleCard.isHidden = false
                 self.updateInputForwarding()
                 self.refreshLocalizedTexts()
@@ -1073,6 +1117,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.activeTransport = ack.transportActive
                 self.hostSupportsVirtualKeyboard = ack.supportsVirtualKeyboard
                 self.hostSupportsDisplayTargets = ack.supportsDisplayTargets
+                self.displayPickerState?.isConnected = self.telemetry.connected
+                self.displayPickerState?.supportsDisplayTargets = ack.supportsDisplayTargets
+                self.displayPickerState?.connectionStatus = self.telemetry.statusText
                 self.hostSupportsInputText = ack.supportsInputText
                 self.updateVirtualKeyboard()
                 if ack.transportActive >= 3 && ack.streamWidth > 0 && ack.streamHeight > 0 {
@@ -1085,18 +1132,21 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 let maxFps = ack.transportActive >= 3 ? min(limit, Float(ack.refreshHz)) : limit
                 self.displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: maxFps, maximum: maxFps, preferred: maxFps)
                 self.telemetry.targetBitrateMbps = Double(ack.targetBitrateKbps) / 1000.0
+                if ack.supportsDisplayTargets { self.refreshDisplayTargets() }
             }
         }
 
         server.onDisplayTargets = { [weak self] targets in
             DispatchQueue.main.async {
-                self?.displayPickerState?.targets = targets
+                guard let self, self.telemetry.connected, self.hostSupportsDisplayTargets else { return }
+                self.displayPickerState?.targets = targets
             }
         }
 
         server.onDisplayTargetStatus = { [weak self] status in
             DispatchQueue.main.async {
-                self?.handleDisplayTargetStatus(status)
+                guard let self, self.telemetry.connected else { return }
+                self.handleDisplayTargetStatus(status)
             }
         }
 

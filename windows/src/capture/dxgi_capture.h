@@ -62,6 +62,7 @@ private:
     DXGI_FORMAT acquired_format_ = DXGI_FORMAT_UNKNOWN;
     uint32_t acquired_w_ = 0;
     uint32_t acquired_h_ = 0;
+    DXGI_MODE_ROTATION output_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
 
     CursorCompositor cursor_;
 

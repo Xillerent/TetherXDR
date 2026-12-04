@@ -21,6 +21,7 @@ public:
     // latter case the accepted target is retried by Tick() and actual state is
     // retained precisely for the events Windows accepted.
     bool SetPressedKeys(std::span<const uint8_t> usages);
+    bool SendText(std::span<const uint8_t> utf8);
     void Tick();
     void ReleaseAll();
 

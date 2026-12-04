@@ -44,12 +44,32 @@ private:
     void StopStreamingPipeline();
     void ApplyPreferredDisplayPlacement(VirtualDisplayPlacement placement);
     void RememberDisplayRect(const RECT& rect);
+    DisplayTargetStatusPayload SnapshotDisplayStatus(uint32_t requestId = 0, uint8_t status = 0);
 
     std::mutex cfg_mu_;
     AppConfig config_;
     WirelessProfilePayload wireless_profile_;
     uint16_t session_native_width_ = 0;
     uint16_t session_native_height_ = 0;
+
+    // Mirror mode captures a physical output as a stream choice only. The VDD
+    // remains attached at its configured Windows mode for a clean return path.
+    std::mutex mirror_mu_;
+    bool physical_mirror_active_ = false;
+    bool display_selection_explicit_ = false;
+    std::string physical_mirror_id_;
+    uint16_t mirror_output_width_ = 0;
+    uint16_t mirror_output_height_ = 0;
+    uint16_t mirror_scale_ = 0;
+    uint32_t mirror_request_id_ = 0;
+    bool mirror_switch_pending_ = false;
+    bool applied_physical_mirror_active_ = false;
+    std::string applied_physical_mirror_id_;
+    uint16_t applied_output_width_ = 0;
+    uint16_t applied_output_height_ = 0;
+    uint16_t applied_scale_ = 100;
+    MonitorTargetInfo applied_capture_monitor_{};
+    MonitorTargetInfo capture_monitor_{};
 
     std::mutex tel_mu_;
     LiveTelemetry telemetry_;

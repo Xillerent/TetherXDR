@@ -1,4 +1,5 @@
 #include "virtual_keyboard.h"
+#include "tetherxdr_protocol.h"
 
 #include <algorithm>
 #include <array>
@@ -65,6 +66,36 @@ bool VirtualKeyboard::SetPressedKeys(std::span<const uint8_t> usages) {
     Reconcile();
     return actual_.size() == desired_.size() &&
         std::all_of(desired_.begin(), desired_.end(), [this](uint8_t u) { return IsHeld(u); });
+}
+
+bool VirtualKeyboard::SendText(std::span<const uint8_t> utf8) {
+    if (utf8.empty() || utf8.size() > kMaxInputTextBytes ||
+        std::find(utf8.begin(), utf8.end(), 0) != utf8.end()) return false;
+
+    const auto* bytes = reinterpret_cast<const char*>(utf8.data());
+    const auto byteCount = static_cast<int>(utf8.size());
+    const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, byteCount, nullptr, 0);
+    if (count <= 0) return false;
+    std::vector<wchar_t> text(count);
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, byteCount, text.data(), count) != count)
+        return false;
+
+    std::vector<INPUT> events;
+    events.reserve(text.size() * 2);
+    for (const wchar_t unit : text) {
+        INPUT event{};
+        event.type = INPUT_KEYBOARD;
+        event.ki.wScan = unit;
+        event.ki.dwFlags = KEYEVENTF_UNICODE;
+        events.push_back(event);
+        event.ki.dwFlags |= KEYEVENTF_KEYUP;
+        events.push_back(event);
+    }
+
+    std::lock_guard lock(mutex_);
+    const auto sent = SendInput(static_cast<UINT>(events.size()), events.data(), sizeof(INPUT));
+    if ((sent & 1u) != 0) SendInput(1, &events[sent], sizeof(INPUT));
+    return sent == events.size();
 }
 
 void VirtualKeyboard::Tick() {

@@ -17,7 +17,8 @@ struct ConvertParamsCB {
     uint32_t colorSpace;   // 0=sRGB/709, 1=DisplayP3, 2=BT2020 PQ HDR10
     uint32_t isScRgbFp16;  // 1 if source is DXGI_FORMAT_R16G16B16A16_FLOAT
     uint32_t dual444;      // 1 if writing full-res Cb/Cr into chromaYOut
-    uint32_t pad[3];
+    uint32_t rotation;     // DXGI_MODE_ROTATION
+    uint32_t pad[2];
 };
 
 // Embedded HLSL Compute Shaders: zero-copy GPU conversion RGB/scRGB -> 10-bit P010 (Single 4:2:0 or Dual-Stream HW 4:4:4)
@@ -28,7 +29,8 @@ cbuffer ConvertParams : register(b0) {
     uint colorSpace;
     uint isScRgbFp16;
     uint dual444;
-    uint3 pad;
+    uint outputRotation;
+    uint2 pad;
 };
 
 Texture2D<float4> srcTex : register(t0);
@@ -64,6 +66,11 @@ float3 ScRgbToBt2020Pq(float3 scRgb) {
 }
 
 float3 SampleEncodedRgb(float2 uv) {
+    // Desktop Duplication surfaces remain in their unrotated orientation.
+    // Map oriented output pixels back to the acquired texture coordinate.
+    if (outputRotation == 2) uv = float2(uv.y, 1.0 - uv.x);
+    else if (outputRotation == 3) uv = 1.0 - uv;
+    else if (outputRotation == 4) uv = float2(1.0 - uv.y, uv.x);
     float3 rgb = srcTex.SampleLevel(linSampler, uv, 0).rgb;
     if (isScRgbFp16 != 0) {
         if (colorSpace == 2) {
@@ -268,6 +275,10 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
         TXDR_LOG_ERR("DXGI DuplicateOutput1 failed with hr=" + std::to_string(hr));
         return false;
     }
+    DXGI_OUTDUPL_DESC duplicationDesc{};
+    duplication_->GetDesc(&duplicationDesc);
+    output_rotation_ = duplicationDesc.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED
+        ? DXGI_MODE_ROTATION_IDENTITY : duplicationDesc.Rotation;
 
     if (!CreateComputeShaders() || !CreateOutputTextures()) {
         return false;
@@ -483,9 +494,10 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
     cb->colorSpace = static_cast<uint32_t>(color_space_);
     cb->isScRgbFp16 = (acquired_format_ == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1u : 0u;
     cb->dual444 = dual_444_ ? 1u : 0u;
+    cb->rotation = static_cast<uint32_t>(output_rotation_);
     context_->Unmap(cb_params_.Get(), 0);
 
-    if (!cursor_.UpdateConstantBuffer(context_.Get(), out_width_, out_height_, srcDesc.Width, srcDesc.Height)) {
+    if (!cursor_.UpdateConstantBuffer(context_.Get(), out_width_, out_height_, srcDesc.Width, srcDesc.Height, output_rotation_)) {
         TXDR_LOG_ERR("Updating DXGI cursor overlay parameters failed.");
         return -1;
     }

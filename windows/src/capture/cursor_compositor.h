@@ -21,7 +21,8 @@ struct CursorShaderParams {
     uint32_t frame_height = 0;
     uint32_t source_width = 0;
     uint32_t source_height = 0;
-    uint32_t padding[2]{};
+    uint32_t rotation = 1;
+    uint32_t padding = 0;
 };
 static_assert(sizeof(CursorShaderParams) == 48);
 
@@ -36,7 +37,8 @@ public:
     void UpdatePosition(const DXGI_OUTDUPL_POINTER_POSITION& position);
     bool UpdateConstantBuffer(ID3D11DeviceContext* context,
                               uint32_t frameWidth, uint32_t frameHeight,
-                              uint32_t sourceWidth, uint32_t sourceHeight);
+                              uint32_t sourceWidth, uint32_t sourceHeight,
+                              DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_IDENTITY);
 
     ID3D11ShaderResourceView* GetShapeView() const { return shape_view_.Get(); }
     ID3D11Buffer* GetConstantBuffer() const { return params_buffer_.Get(); }

@@ -26,7 +26,8 @@ cbuffer CursorParams : register(b1) {
     uint frameHeight;
     uint sourceWidth;
     uint sourceHeight;
-    uint2 cursorPadding;
+    uint rotation;
+    uint cursorPadding;
 };
 Texture2D<float4> cursorShapeTex : register(t1);
 
@@ -34,7 +35,11 @@ float3 CompositeCursor(float3 desktopRgb, uint2 framePixel) {
     if (cursorEnabled == 0 || frameWidth == 0 || frameHeight == 0 || sourceWidth == 0 || sourceHeight == 0) {
         return desktopRgb;
     }
-    float2 sourcePixelF = (float2(framePixel) + 0.5) * float2(sourceWidth, sourceHeight) / float2(frameWidth, frameHeight);
+    float2 uv = (float2(framePixel) + 0.5) / float2(frameWidth, frameHeight);
+    if (rotation == 2) uv = float2(uv.y, 1.0 - uv.x);
+    else if (rotation == 3) uv = 1.0 - uv;
+    else if (rotation == 4) uv = float2(1.0 - uv.y, uv.x);
+    float2 sourcePixelF = uv * float2(sourceWidth, sourceHeight);
     int2 local = int2(floor(sourcePixelF)) - int2(cursorLeft, cursorTop);
     if (local.x < 0 || local.y < 0 || local.x >= int(cursorWidth) || local.y >= int(cursorHeight)) return desktopRgb;
 
@@ -177,7 +182,8 @@ void CursorCompositor::UpdatePosition(const DXGI_OUTDUPL_POINTER_POSITION& posit
 
 bool CursorCompositor::UpdateConstantBuffer(ID3D11DeviceContext* context,
                                             uint32_t frameWidth, uint32_t frameHeight,
-                                            uint32_t sourceWidth, uint32_t sourceHeight) {
+                                            uint32_t sourceWidth, uint32_t sourceHeight,
+                                            DXGI_MODE_ROTATION rotation) {
     if (!context || !params_buffer_) return false;
     CursorShaderParams params{};
     params.type = shape_info_.Type;
@@ -189,6 +195,7 @@ bool CursorCompositor::UpdateConstantBuffer(ID3D11DeviceContext* context,
     params.frame_height = frameHeight;
     params.source_width = sourceWidth;
     params.source_height = sourceHeight;
+    params.rotation = static_cast<uint32_t>(rotation);
     const int64_t right = static_cast<int64_t>(params.left) + params.width;
     const int64_t bottom = static_cast<int64_t>(params.top) + params.height;
     const bool intersects = params.left < static_cast<int64_t>(sourceWidth) && params.top < static_cast<int64_t>(sourceHeight) &&

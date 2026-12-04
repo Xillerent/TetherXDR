@@ -102,5 +102,20 @@ int main() {
     keyboard.ReleaseAll(); // failed up remains pending
     assert(vk_mock::events.size()==2);
     keyboard.Tick(); assert(vk_mock::events.size()==4);
+
+    vk_mock::events.clear();
+    const uint8_t utf8[]{0x41, 0xe4, 0xbd, 0xa0, 0xf0, 0x9f, 0x8e, 0xa8}; // A, U+4F60, U+1F3A8
+    const WORD utf16[]{0x0041, 0x4f60, 0xd83c, 0xdfa8};
+    assert(keyboard.SendText(utf8));
+    assert(vk_mock::events.size() == 8);
+    for (size_t i = 0; i < std::size(utf16); ++i) {
+        const auto& down = vk_mock::events[i * 2].ki;
+        const auto& up = vk_mock::events[i * 2 + 1].ki;
+        assert(down.wVk == 0 && down.wScan == utf16[i] && down.dwFlags == KEYEVENTF_UNICODE);
+        assert(up.wVk == 0 && up.wScan == utf16[i] && up.dwFlags == (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+    }
+    const uint8_t invalidUtf8[]{0xf0, 0x9f};
+    assert(!keyboard.SendText(invalidUtf8));
+    assert(vk_mock::events.size() == 8);
     std::cout << "virtual_keyboard_mock passed\n";
 }

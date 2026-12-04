@@ -11,11 +11,164 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
+#include <cwctype>
 #include <thread>
+#include <shellscalingapi.h>
+#include <dxgi1_6.h>
 
 namespace {
 using SteadyClock = std::chrono::steady_clock;
 constexpr auto kUserDisplaySettings = L"Software\\TetherXDR";
+
+struct PhysicalDisplayRecord {
+    tetherxdr::DisplayTargetEntry wire{};
+    tetherxdr::MonitorTargetInfo monitor{};
+};
+
+std::string WideToUtf8Fixed(const std::wstring& value, char* out, size_t capacity) {
+    if (!out || capacity == 0) return {};
+    out[0] = '\0';
+    if (!value.empty()) WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, out,
+        static_cast<int>(capacity), nullptr, nullptr);
+    out[capacity - 1] = '\0';
+    return out;
+}
+
+bool IsDisplayHdr(const std::wstring& deviceName) {
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+    for (UINT ai = 0;; ++ai) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        for (UINT oi = 0;; ++oi) {
+            Microsoft::WRL::ComPtr<IDXGIOutput> output;
+            if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_OUTPUT_DESC desc{};
+            if (FAILED(output->GetDesc(&desc)) || deviceName != desc.DeviceName) continue;
+            Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
+            DXGI_OUTPUT_DESC1 desc1{};
+            if (SUCCEEDED(output.As(&output6)) && SUCCEEDED(output6->GetDesc1(&desc1)))
+                return desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+                       desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+            return false;
+        }
+    }
+    return false;
+}
+
+std::wstring LowerWide(std::wstring value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](wchar_t ch) { return static_cast<wchar_t>(std::towlower(ch)); });
+    return value;
+}
+
+std::unordered_map<std::wstring, std::wstring> QueryActiveDisplayFriendlyNames(std::unordered_set<std::wstring>& vddSources) {
+    std::unordered_map<std::wstring, std::wstring> result;
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0) return result;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) return result;
+    for (UINT32 i = 0; i < pathCount; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = paths[i].sourceInfo.adapterId;
+        source.header.id = paths[i].sourceInfo.id;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
+        target.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        target.header.size = sizeof(target);
+        target.header.adapterId = paths[i].targetInfo.adapterId;
+        target.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
+            DisplayConfigGetDeviceInfo(&target.header) != ERROR_SUCCESS) continue;
+        const std::wstring friendly = target.monitorFriendlyDeviceName;
+        const auto loweredFriendly = LowerWide(friendly);
+        const auto loweredPath = LowerWide(target.monitorDevicePath);
+        if (loweredFriendly.find(L"vdd by mtt") != std::wstring::npos || loweredPath.find(L"mttvdd") != std::wstring::npos) {
+            vddSources.insert(source.viewGdiDeviceName);
+            continue;
+        }
+        if (friendly.empty()) continue;
+        result.emplace(source.viewGdiDeviceName, friendly);
+    }
+    return result;
+}
+
+std::vector<PhysicalDisplayRecord> EnumeratePhysicalDisplays() {
+    std::vector<PhysicalDisplayRecord> displays;
+    std::unordered_set<std::wstring> vddSources;
+    const auto ccdNames = QueryActiveDisplayFriendlyNames(vddSources);
+    struct Context {
+        std::vector<PhysicalDisplayRecord>* out;
+        const std::unordered_set<std::wstring>* vddSources;
+        const std::unordered_map<std::wstring, std::wstring>* ccdNames;
+    } context{&displays, &vddSources, &ccdNames};
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR handle, HDC, LPRECT, LPARAM data) -> BOOL {
+        auto* context = reinterpret_cast<Context*>(data);
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(handle, &info)) return TRUE;
+        if (context->vddSources->contains(info.szDevice)) return TRUE;
+        DISPLAY_DEVICEW dev{};
+        dev.cb = sizeof(dev);
+        std::wstring friendly = info.szDevice;
+        if (EnumDisplayDevicesW(info.szDevice, 0, &dev, 0) && dev.DeviceString[0]) friendly = dev.DeviceString;
+        const auto ccd = context->ccdNames->find(info.szDevice);
+        if (ccd != context->ccdNames->end()) friendly = ccd->second;
+        if ((dev.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) ||
+            friendly.find(L"MttVDD") != std::wstring::npos ||
+            friendly.find(L"TetherXDR Virtual") != std::wstring::npos) return TRUE;
+        const uint32_t width = static_cast<uint32_t>(info.rcMonitor.right - info.rcMonitor.left);
+        const uint32_t height = static_cast<uint32_t>(info.rcMonitor.bottom - info.rcMonitor.top);
+        if (width < 2 || height < 2 || width > 65535 || height > 65535) return TRUE;
+        PhysicalDisplayRecord rec{};
+        rec.monitor.found = true;
+        rec.monitor.device_name = info.szDevice;
+        rec.monitor.friendly_name = friendly;
+        rec.monitor.desktop_rect = info.rcMonitor;
+        rec.monitor.width = width;
+        rec.monitor.height = height;
+        WideToUtf8Fixed(info.szDevice, rec.wire.id, sizeof(rec.wire.id));
+        WideToUtf8Fixed(friendly, rec.wire.name, sizeof(rec.wire.name));
+        rec.wire.width = static_cast<uint16_t>(width);
+        rec.wire.height = static_cast<uint16_t>(height);
+        rec.wire.flags = (info.dwFlags & MONITORINFOF_PRIMARY) ? 1u : 0u;
+        using GetScaleFn = HRESULT(WINAPI*)(HMONITOR, DEVICE_SCALE_FACTOR*);
+        static HMODULE shcore = LoadLibraryW(L"shcore.dll");
+        static auto getScale = shcore ? reinterpret_cast<GetScaleFn>(GetProcAddress(shcore, "GetScaleFactorForMonitor")) : nullptr;
+        DEVICE_SCALE_FACTOR factor = SCALE_100_PERCENT;
+        if (getScale && SUCCEEDED(getScale(handle, &factor))) rec.wire.scale = static_cast<uint16_t>(factor);
+        else rec.wire.scale = 100;
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        if (EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode))
+            rec.wire.refresh_hz = static_cast<uint16_t>(std::min<DWORD>(mode.dmDisplayFrequency, 65535));
+        if (IsDisplayHdr(info.szDevice)) rec.wire.flags |= 2u;
+        context->out->push_back(std::move(rec));
+        return context->out->size() < tetherxdr::kMaxDisplayTargets ? TRUE : FALSE;
+    }, reinterpret_cast<LPARAM>(&context));
+    return displays;
+}
+
+bool FindLiveMonitorByDevice(const std::wstring& deviceName, tetherxdr::MonitorTargetInfo& out) {
+    struct Context { const std::wstring* name; tetherxdr::MonitorTargetInfo* out; bool found = false; } context{&deviceName, &out};
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR handle, HDC, LPRECT, LPARAM data) -> BOOL {
+        auto* ctx = reinterpret_cast<Context*>(data);
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(handle, &info) || *ctx->name != info.szDevice) return TRUE;
+        ctx->out->found = true;
+        ctx->out->device_name = info.szDevice;
+        ctx->out->desktop_rect = info.rcMonitor;
+        ctx->out->width = static_cast<uint32_t>(info.rcMonitor.right - info.rcMonitor.left);
+        ctx->out->height = static_cast<uint32_t>(info.rcMonitor.bottom - info.rcMonitor.top);
+        ctx->found = true;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&context));
+    return context.found;
+}
 
 bool WirelessSizeMatchesSession(const tetherxdr::WirelessProfilePayload& profile, uint16_t nativeWidth, uint16_t nativeHeight) {
     return (profile.width == 1920 && profile.height == 1080) ||
@@ -188,6 +341,18 @@ LiveTelemetry TetherEngine::GetTelemetry() {
 
 void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vector<uint8_t>& payload) {
     auto type = static_cast<PacketType>(hdr.type);
+    if (type == PacketType::InputText) {
+        InputTextResultPayload textResult{hdr.seq_id, 1};
+        if (payload.empty() || payload.size() > kMaxInputTextBytes) {
+            if (transport_.IsConnected()) transport_.SendPacket(PacketType::InputTextResult, &textResult, sizeof(textResult));
+            return;
+        }
+        std::lock_guard<std::mutex> lock(keyboard_mu_);
+        if (input_target_ready_.load() && transport_.IsConnected() && !suspended_or_locked_.load())
+            textResult.status = keyboard_.SendText(payload) ? 0 : 1;
+        if (transport_.IsConnected()) transport_.SendPacket(PacketType::InputTextResult, &textResult, sizeof(textResult));
+        return;
+    }
     if (type == PacketType::InputKeyboard) {
         if (payload.size() > kVirtualKeyboardKeyCount) return;
         std::lock_guard<std::mutex> lock(keyboard_mu_);
@@ -206,11 +371,105 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         if (!input_target_ready_.load() || !transport_.IsConnected() || suspended_or_locked_.load()) return;
     } else if (type != PacketType::HelloReq && type != PacketType::HostDisconnectReq &&
                type != PacketType::ClientBackground && type != PacketType::WirelessProfile &&
+               type != PacketType::DisplayTargetsRequest && type != PacketType::SelectDisplayTarget &&
                !streaming_active_.load()) {
         return;
     }
     static const bool traceInput = GetEnvironmentVariableW(L"TETHERXDR_INPUT_TRACE", nullptr, 0) != 0;
     switch (type) {
+    case PacketType::DisplayTargetsRequest: {
+        if (!payload.empty() || !hello_received_.load()) break;
+        const auto targets = EnumeratePhysicalDisplays();
+        std::vector<uint8_t> bytes(sizeof(DisplayTargetsHeader) + targets.size() * sizeof(DisplayTargetEntry));
+        DisplayTargetsHeader header{static_cast<uint16_t>(targets.size())};
+        std::memcpy(bytes.data(), &header, sizeof(header));
+        for (size_t i = 0; i < targets.size(); ++i)
+            std::memcpy(bytes.data() + sizeof(header) + i * sizeof(DisplayTargetEntry), &targets[i].wire, sizeof(DisplayTargetEntry));
+        transport_.SendPacket(PacketType::DisplayTargets, bytes.data(), static_cast<uint32_t>(bytes.size()));
+        auto status = SnapshotDisplayStatus();
+        transport_.SendPacket(PacketType::DisplayTargetStatus, &status, sizeof(status));
+        break;
+    }
+    case PacketType::SelectDisplayTarget: {
+        if (!hello_received_.load()) break;
+        if (payload.size() != sizeof(SelectDisplayTargetPayload)) {
+            uint32_t requestId = 0;
+            if (payload.size() >= sizeof(requestId)) std::memcpy(&requestId, payload.data(), sizeof(requestId));
+            const auto invalid = SnapshotDisplayStatus(requestId, 1);
+            transport_.SendPacket(PacketType::DisplayTargetStatus, &invalid, sizeof(invalid));
+            break;
+        }
+        SelectDisplayTargetPayload request{};
+        std::memcpy(&request, payload.data(), sizeof(request));
+        request.id[sizeof(request.id) - 1] = '\0';
+        const bool wantsVirtual = request.id[0] == '\0';
+        const auto targets = wantsVirtual ? std::vector<PhysicalDisplayRecord>{} : EnumeratePhysicalDisplays();
+        const auto found = std::find_if(targets.begin(), targets.end(), [&](const PhysicalDisplayRecord& item) {
+            return std::strncmp(item.wire.id, request.id, sizeof(request.id)) == 0;
+        });
+        DisplayTargetStatusPayload status{};
+        if (!wantsVirtual && found != targets.end()) {
+            status.source_width = found->wire.width;
+            status.source_height = found->wire.height;
+        }
+        if ((!wantsVirtual && found == targets.end()) ||
+            ((request.output_width == 0) != (request.output_height == 0)) ||
+            (request.output_width && (request.output_width < 2 || request.output_height < 2 ||
+             request.output_width > 8192 || request.output_height > 8192 ||
+             (request.output_width & 1) || (request.output_height & 1))) ||
+            (request.scale && (request.scale < 50 || request.scale > 500))) {
+            status = SnapshotDisplayStatus(request.request_id, 1);
+            transport_.SendPacket(PacketType::DisplayTargetStatus, &status, sizeof(status));
+            break;
+        }
+        if (!wantsVirtual) {
+            const uint32_t defaultW = found->wire.width & ~1u;
+            const uint32_t defaultH = found->wire.height & ~1u;
+            const uint32_t chosenW = request.output_width ? request.output_width : defaultW;
+            const uint32_t chosenH = request.output_height ? request.output_height : defaultH;
+            const uint64_t ratioError = std::llabs(static_cast<int64_t>(chosenW) * found->wire.height -
+                                                   static_cast<int64_t>(chosenH) * found->wire.width);
+            const uint64_t ratioBase = static_cast<uint64_t>(found->wire.width) * chosenH;
+            if (found->wire.width > 8192 || found->wire.height > 8192 || chosenW < 2 || chosenH < 2 ||
+                ratioBase == 0 || ratioError * 200 > ratioBase) {
+                status = SnapshotDisplayStatus(request.request_id, 1);
+                transport_.SendPacket(PacketType::DisplayTargetStatus, &status, sizeof(status));
+                break;
+            }
+        }
+        bool switchPending = false;
+        {
+            std::lock_guard<std::mutex> lock(mirror_mu_);
+            switchPending = mirror_switch_pending_;
+            if (switchPending) { }
+            else {
+            physical_mirror_active_ = !wantsVirtual;
+            display_selection_explicit_ = true;
+            physical_mirror_id_ = wantsVirtual ? std::string{} : request.id;
+            const auto cfg = GetConfig();
+            const uint16_t sourceW = wantsVirtual ? cfg.width : found->wire.width;
+            const uint16_t sourceH = wantsVirtual ? cfg.height : found->wire.height;
+            mirror_output_width_ = request.output_width ? request.output_width : (wantsVirtual ? sourceW : static_cast<uint16_t>(sourceW & ~1u));
+            mirror_output_height_ = request.output_height ? request.output_height : (wantsVirtual ? sourceH : static_cast<uint16_t>(sourceH & ~1u));
+            mirror_scale_ = request.scale ? request.scale : (wantsVirtual ? 100 : found->wire.scale);
+            mirror_request_id_ = request.request_id;
+            mirror_switch_pending_ = true;
+            if (!wantsVirtual) std::copy_n(found->wire.id, sizeof(found->wire.id), status.active_id);
+            status.source_width = sourceW;
+            status.source_height = sourceH;
+            status.output_width = mirror_output_width_;
+            status.output_height = mirror_output_height_;
+            status.scale = mirror_scale_;
+            }
+        }
+        if (switchPending) {
+            status = SnapshotDisplayStatus(request.request_id, 3);
+            transport_.SendPacket(PacketType::DisplayTargetStatus, &status, sizeof(status));
+            break;
+        }
+        reconfig_requested_.store(true);
+        break;
+    }
     case PacketType::WirelessPairingReq: {
         if (transport_.ActiveType() != ActiveTransport::Usb || !payload.empty()) break;
         const auto cfg = GetConfig();
@@ -431,10 +690,25 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
     }
     StopStreamingPipeline();
 
+    bool physicalMirror = false;
+    bool explicitDisplaySelection = false;
+    std::string selectedId;
+    uint16_t outputWidth = cfg.width, outputHeight = cfg.height;
+    {
+        std::lock_guard<std::mutex> lock(mirror_mu_);
+        physicalMirror = physical_mirror_active_;
+        explicitDisplaySelection = display_selection_explicit_;
+        selectedId = physical_mirror_id_;
+        if (physicalMirror) {
+            outputWidth = mirror_output_width_;
+            outputHeight = mirror_output_height_;
+        }
+    }
     auto displayConfig = cfg;
     if (cfg.wireless_session) displayConfig.refresh_hz = cfg.refresh_hz > 60 ? 120 : 60;
+    if (explicitDisplaySelection) displayConfig.mirror_mode = false; // Stream selection never alters physical display topology.
     active_monitor_ = reuseDisplay ? vdd_.FindVirtualMonitor() : MonitorTargetInfo{};
-    if (active_monitor_.found && !cfg.mirror_mode &&
+    if (active_monitor_.found && !displayConfig.mirror_mode &&
         (active_monitor_.width != cfg.width || active_monitor_.height != cfg.height ||
          active_monitor_.refresh_hz != displayConfig.refresh_hz)) {
         active_monitor_ = {};
@@ -457,18 +731,30 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
     }
 
     last_applied_display_placement_ = cfg.display_placement;
-    if (!cfg.mirror_mode) ApplyPreferredDisplayPlacement(cfg.display_placement);
-    input_.SetTargetMonitorRect(active_monitor_.desktop_rect);
+    if (!displayConfig.mirror_mode && !physicalMirror) ApplyPreferredDisplayPlacement(cfg.display_placement);
+    capture_monitor_ = active_monitor_;
+    if (physicalMirror) {
+        const auto targets = EnumeratePhysicalDisplays();
+        const auto selected = std::find_if(targets.begin(), targets.end(), [&](const PhysicalDisplayRecord& item) {
+            return selectedId == item.wire.id;
+        });
+        if (selected == targets.end()) {
+            TXDR_LOG_WARN("Selected physical display disappeared before capture setup.");
+            return SetupResult::Display;
+        }
+        capture_monitor_ = selected->monitor;
+    }
+    input_.SetTargetMonitorRect(capture_monitor_.desktop_rect);
     // Keep an established input target usable while only video capture or encoding recovers.
     input_target_ready_.store(transport_.IsConnected());
 
     bool dual444 = (cfg.chroma_mode == ChromaMode::DualHw444BaseY);
-    if (!capture_.Initialize(active_monitor_.device_name, cfg.width, cfg.height, dual444, cfg.color_space)) {
+    if (!capture_.Initialize(capture_monitor_.device_name, outputWidth, outputHeight, dual444, cfg.color_space)) {
         TXDR_LOG_ERR("DxgiCapture::Initialize failed.");
         return SetupResult::Capture;
     }
 
-    if (!encoder_.Initialize(capture_.GetDevice(), cfg.width, cfg.height, cfg.refresh_hz, cfg.bitrate_mbps, dual444)) {
+    if (!encoder_.Initialize(capture_.GetDevice(), outputWidth, outputHeight, cfg.refresh_hz, cfg.bitrate_mbps, dual444)) {
         TXDR_LOG_ERR("NVENC initialization failed: " + encoder_.LastError());
         capture_.Shutdown();
         return SetupResult::Encoder;
@@ -486,8 +772,8 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
         std::lock_guard<std::mutex> lk(tel_mu_);
         telemetry_.vdd_active = true;
         telemetry_.vdd_installed = vdd_.IsDriverInstalled();
-        telemetry_.active_width = cfg.width;
-        telemetry_.active_height = cfg.height;
+        telemetry_.active_width = outputWidth;
+        telemetry_.active_height = outputHeight;
         telemetry_.active_hz = cfg.refresh_hz;
         telemetry_.active_codec = static_cast<uint8_t>(cfg.codec);
         telemetry_.active_color_space = static_cast<uint8_t>(cfg.color_space);
@@ -496,8 +782,8 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
 
     streaming_active_.store(true);
     idr_requested_.store(true);
-    TXDR_LOG_INFO("Streaming pipeline live (" + std::to_string(cfg.width) + "x" +
-                  std::to_string(cfg.height) + "@" + std::to_string(cfg.refresh_hz) +
+    TXDR_LOG_INFO("Streaming pipeline live (" + std::to_string(outputWidth) + "x" +
+                  std::to_string(outputHeight) + "@" + std::to_string(cfg.refresh_hz) +
                   "Hz, Dual444=" + (dual444 ? "ON" : "OFF") + ")");
     return SetupResult::Ready;
 }
@@ -508,6 +794,32 @@ void TetherEngine::RememberDisplayRect(const RECT& rect) {
     if (RegSetKeyValueW(HKEY_CURRENT_USER, kUserDisplaySettings, L"DisplayRect", REG_BINARY,
                         &rect, sizeof(rect)) != ERROR_SUCCESS)
         TXDR_LOG_WARN("Could not save the virtual display coordinates.");
+}
+
+DisplayTargetStatusPayload TetherEngine::SnapshotDisplayStatus(uint32_t requestId, uint8_t state) {
+    const auto cfg = GetConfig();
+    DisplayTargetStatusPayload payload{};
+    payload.request_id = requestId;
+    payload.status = state;
+    std::lock_guard<std::mutex> lock(mirror_mu_);
+    if (applied_physical_mirror_active_) {
+        std::copy_n(applied_physical_mirror_id_.c_str(),
+                    std::min(applied_physical_mirror_id_.size(), sizeof(payload.active_id) - 1), payload.active_id);
+        payload.source_width = static_cast<uint16_t>(applied_capture_monitor_.width);
+        payload.source_height = static_cast<uint16_t>(applied_capture_monitor_.height);
+        payload.output_width = applied_output_width_;
+        payload.output_height = applied_output_height_;
+        payload.scale = applied_scale_;
+    } else {
+        payload.source_width = applied_capture_monitor_.found ? static_cast<uint16_t>(applied_capture_monitor_.width) :
+                               active_monitor_.found ? static_cast<uint16_t>(active_monitor_.width) : cfg.width;
+        payload.source_height = applied_capture_monitor_.found ? static_cast<uint16_t>(applied_capture_monitor_.height) :
+                                active_monitor_.found ? static_cast<uint16_t>(active_monitor_.height) : cfg.height;
+        payload.output_width = applied_output_width_ ? applied_output_width_ : cfg.width;
+        payload.output_height = applied_output_height_ ? applied_output_height_ : cfg.height;
+        payload.scale = 100;
+    }
+    return payload;
 }
 
 void TetherEngine::ApplyPreferredDisplayPlacement(VirtualDisplayPlacement placement) {
@@ -590,6 +902,18 @@ void TetherEngine::MainLoop() {
         std::lock_guard<std::mutex> lk(tel_mu_);
         telemetry_.vdd_active = false;
     };
+    const auto resetDisplaySelection = [&] {
+        std::lock_guard<std::mutex> lock(mirror_mu_);
+        physical_mirror_active_ = false;
+        display_selection_explicit_ = false;
+        physical_mirror_id_.clear();
+        mirror_output_width_ = mirror_output_height_ = mirror_scale_ = 0;
+        mirror_switch_pending_ = false;
+        applied_physical_mirror_active_ = false;
+        applied_physical_mirror_id_.clear();
+        applied_output_width_ = applied_output_height_ = 0;
+        applied_scale_ = 100;
+    };
 
     while (running_.load()) {
         const bool hostDisconnect = host_disconnect_requested_.exchange(false);
@@ -602,6 +926,7 @@ void TetherEngine::MainLoop() {
             ReleaseVirtualKeyboard();
             lastFrame = {};
             StopStreamingPipeline();
+            resetDisplaySelection();
             const bool restored = vdd_.DeactivateVirtualDisplay();
             const bool removed = vdd_.EnsureVirtualDisplayDetached() && restored;
             displayHeld = false;
@@ -627,6 +952,7 @@ void TetherEngine::MainLoop() {
         if (forcedReconnect || !transport_.IsConnected() || client_backgrounded_.load()) {
             transport_.Disconnect(); // Join the receiver before consuming its last lifecycle packet.
             const bool backgrounded = client_backgrounded_.exchange(false);
+            if (!backgrounded) resetDisplaySelection();
             if (streaming_active_.load() || nextSetupAttemptUs != 0) {
                 const bool wasStreaming = streaming_active_.load();
                 nextSetupAttemptUs = 0;
@@ -736,6 +1062,25 @@ void TetherEngine::MainLoop() {
                                       (cfg.wireless_session && streaming_active_.load());
             const auto setup = StartStreamingPipeline(cfg, reuseDisplay);
             if (setup != SetupResult::Ready) {
+                uint32_t failedRequestId = 0;
+                bool hadDisplaySwitch = false;
+                {
+                    std::lock_guard<std::mutex> lock(mirror_mu_);
+                    if (mirror_switch_pending_) {
+                        failedRequestId = mirror_request_id_;
+                        hadDisplaySwitch = true;
+                        physical_mirror_active_ = applied_physical_mirror_active_;
+                        physical_mirror_id_ = applied_physical_mirror_id_;
+                        mirror_output_width_ = applied_output_width_;
+                        mirror_output_height_ = applied_output_height_;
+                        mirror_scale_ = applied_scale_;
+                        mirror_switch_pending_ = false;
+                    }
+                }
+                if (hadDisplaySwitch) {
+                    const auto failedSwitch = SnapshotDisplayStatus(failedRequestId, 2);
+                    transport_.SendPacket(PacketType::DisplayTargetStatus, &failedSwitch, sizeof(failedSwitch));
+                }
                 // The iPad is already reachable. Keep its session while the display driver recovers.
                 StopStreamingPipeline();
                 releaseDisplay();
@@ -763,8 +1108,8 @@ void TetherEngine::MainLoop() {
                 TXDR_LOG_INFO("iPad resumed on its retained virtual display.");
             }
             HelloAckPayload ack{};
-            ack.stream_width = cfg.width;
-            ack.stream_height = cfg.height;
+            ack.stream_width = capture_.GetOutWidth();
+            ack.stream_height = capture_.GetOutHeight();
             ack.refresh_hz = cfg.refresh_hz;
             ack.codec = static_cast<uint8_t>(cfg.codec);
             ack.chroma_mode = static_cast<uint8_t>(cfg.chroma_mode);
@@ -779,12 +1124,27 @@ void TetherEngine::MainLoop() {
                 telemetry_.connected = true;
                 telemetry_.status_text = "Connected (" + telemetry_.active_transport + ")";
             }
-            ack.reserved0 = kHelloAckFlagHostDisconnect | kHelloAckFlagVirtualKeyboard;
+            ack.reserved0 = kHelloAckFlagHostDisconnect | kHelloAckFlagVirtualKeyboard |
+                            kHelloAckFlagDisplayTargets | kHelloAckFlagInputText;
+            uint32_t displayRequestId = 0;
+            {
+                std::lock_guard<std::mutex> lock(mirror_mu_);
+                displayRequestId = mirror_switch_pending_ ? mirror_request_id_ : 0;
+                applied_physical_mirror_active_ = physical_mirror_active_;
+                applied_physical_mirror_id_ = physical_mirror_id_;
+                applied_capture_monitor_ = capture_monitor_;
+                applied_output_width_ = capture_.GetOutWidth();
+                applied_output_height_ = capture_.GetOutHeight();
+                applied_scale_ = physical_mirror_active_ ? mirror_scale_ : 100;
+                mirror_switch_pending_ = false;
+            }
+            const auto currentDisplay = SnapshotDisplayStatus(displayRequestId);
             if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack))) {
                 transport_.Disconnect();
                 HandleClientDisconnected();
                 continue;
             }
+            transport_.SendPacket(PacketType::DisplayTargetStatus, &currentDisplay, sizeof(currentDisplay));
         }
 
         uint64_t nowUs = MonotonicClock::NowMicros();
@@ -798,6 +1158,60 @@ void TetherEngine::MainLoop() {
         if (nowUs - lastMonitorRefreshUs >= 250000ULL) {
             lastMonitorRefreshUs = nowUs;
             const bool topologyChanged = display_topology_changed_.exchange(false);
+            bool physicalMirror = false;
+            std::wstring physicalDevice;
+            {
+                std::lock_guard<std::mutex> lock(mirror_mu_);
+                physicalMirror = physical_mirror_active_;
+                physicalDevice = capture_monitor_.device_name;
+            }
+            if (physicalMirror) {
+                MonitorTargetInfo updated{};
+                if (!FindLiveMonitorByDevice(physicalDevice, updated)) {
+                    DisplayTargetStatusPayload status{};
+                    status.status = 2;
+                    {
+                        std::lock_guard<std::mutex> lock(mirror_mu_);
+                        physical_mirror_active_ = false;
+                        physical_mirror_id_.clear();
+                        mirror_switch_pending_ = false;
+                        status.source_width = static_cast<uint16_t>(active_monitor_.width);
+                        status.source_height = static_cast<uint16_t>(active_monitor_.height);
+                    }
+                    const auto config = GetConfig();
+                    status.output_width = config.width;
+                    status.output_height = config.height;
+                    status.scale = 100;
+                    transport_.SendPacket(PacketType::DisplayTargetStatus, &status, sizeof(status));
+                    TXDR_LOG_WARN("Selected physical display disconnected; falling back to the XDR virtual display.");
+                    reconfig_requested_.store(true);
+                    continue;
+                }
+                const bool sizeChanged = updated.width != capture_monitor_.width || updated.height != capture_monitor_.height;
+                const bool positionChanged = !EqualRect(&updated.desktop_rect, &capture_monitor_.desktop_rect);
+                if (sizeChanged) {
+                    DisplayTargetStatusPayload status{};
+                    status.status = 2;
+                    {
+                        std::lock_guard<std::mutex> lock(mirror_mu_);
+                        physical_mirror_active_ = false;
+                        physical_mirror_id_.clear();
+                        mirror_switch_pending_ = false;
+                        status.source_width = static_cast<uint16_t>(active_monitor_.width);
+                        status.source_height = static_cast<uint16_t>(active_monitor_.height);
+                    }
+                    const auto config = GetConfig();
+                    status.output_width = config.width;
+                    status.output_height = config.height;
+                    status.scale = 100;
+                    transport_.SendPacket(PacketType::DisplayTargetStatus, &status, sizeof(status));
+                    TXDR_LOG_WARN("Selected physical display changed mode; returning to XDR virtual display.");
+                    reconfig_requested_.store(true);
+                    continue;
+                }
+                capture_monitor_ = updated;
+                if (positionChanged) input_.SetTargetMonitorRect(updated.desktop_rect);
+            } else {
             const uint64_t refreshStartUs = MonotonicClock::NowMicros();
             MonitorTargetInfo currentMonitor = active_monitor_;
             RECT currentRect{};
@@ -840,6 +1254,7 @@ void TetherEngine::MainLoop() {
             if (positionChanged || pinDisplay) {
                 input_.SetTargetMonitorRect(active_monitor_.desktop_rect);
             }
+            }
         }
         if (nowUs - bwWindowStartUs >= 1000000ULL) {
             const double seconds = (nowUs - bwWindowStartUs) / 1000000.0;
@@ -863,8 +1278,8 @@ void TetherEngine::MainLoop() {
             }
             diagnostic.physical_capability_known = 0; // The cable itself is not identified or tested.
             diagnostic.codec = static_cast<uint8_t>(streamConfig.codec);
-            diagnostic.stream_width = streamConfig.width;
-            diagnostic.stream_height = streamConfig.height;
+            diagnostic.stream_width = capture_.GetOutWidth();
+            diagnostic.stream_height = capture_.GetOutHeight();
             diagnostic.refresh_hz = streamConfig.refresh_hz;
             diagnostic.color_space = static_cast<uint8_t>(streamConfig.color_space);
             diagnostic.chroma_mode = static_cast<uint8_t>(streamConfig.chroma_mode);

@@ -239,8 +239,8 @@ struct VirtualKeyboardButtonEditor: View {
         } else {
             let position = revised.nextButtonPosition()
             revised.buttons.append(VirtualKeyboardButton(usages: usages,
-                x: position.x, y: position.y, size: size, cornerRadius: cornerRadius,
-                customLabel: label.isEmpty ? nil : label))
+                x: position.x, y: position.y, size: size,
+                customLabel: label.isEmpty ? nil : label, cornerRadius: cornerRadius))
             revised.isEnabled = true
         }
         onSave(revised)

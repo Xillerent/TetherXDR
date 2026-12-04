@@ -437,37 +437,64 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
                 break;
             }
         }
+        const auto cfg = GetConfig();
+        const uint16_t sourceW = wantsVirtual ? cfg.width : found->wire.width;
+        const uint16_t sourceH = wantsVirtual ? cfg.height : found->wire.height;
+        const uint16_t desiredOutputW = wantsVirtual ? cfg.width : request.output_width ? request.output_width : static_cast<uint16_t>(sourceW & ~1u);
+        const uint16_t desiredOutputH = wantsVirtual ? cfg.height : request.output_height ? request.output_height : static_cast<uint16_t>(sourceH & ~1u);
+        const uint16_t desiredScale = wantsVirtual ? 100 : request.scale ? request.scale : found->wire.scale;
         bool switchPending = false;
+        bool immediateSuccess = false;
         {
             std::lock_guard<std::mutex> lock(mirror_mu_);
             switchPending = mirror_switch_pending_;
-            if (switchPending) { }
-            else {
-            physical_mirror_active_ = !wantsVirtual;
-            display_selection_explicit_ = true;
-            physical_mirror_id_ = wantsVirtual ? std::string{} : request.id;
-            const auto cfg = GetConfig();
-            const uint16_t sourceW = wantsVirtual ? cfg.width : found->wire.width;
-            const uint16_t sourceH = wantsVirtual ? cfg.height : found->wire.height;
-            mirror_output_width_ = request.output_width ? request.output_width : (wantsVirtual ? sourceW : static_cast<uint16_t>(sourceW & ~1u));
-            mirror_output_height_ = request.output_height ? request.output_height : (wantsVirtual ? sourceH : static_cast<uint16_t>(sourceH & ~1u));
-            mirror_scale_ = request.scale ? request.scale : (wantsVirtual ? 100 : found->wire.scale);
-            mirror_request_id_ = request.request_id;
-            mirror_switch_pending_ = true;
-            if (!wantsVirtual) std::copy_n(found->wire.id, sizeof(found->wire.id), status.active_id);
-            status.source_width = sourceW;
-            status.source_height = sourceH;
-            status.output_width = mirror_output_width_;
-            status.output_height = mirror_output_height_;
-            status.scale = mirror_scale_;
+            if (!switchPending) {
+                const bool sameRequested = display_selection_explicit_ &&
+                    physical_mirror_active_ == !wantsVirtual &&
+                    (wantsVirtual || (physical_mirror_id_ == request.id &&
+                     mirror_output_width_ == desiredOutputW && mirror_output_height_ == desiredOutputH &&
+                     mirror_scale_ == desiredScale));
+                const bool sameApplied = applied_physical_mirror_active_ == !wantsVirtual &&
+                    (wantsVirtual || (applied_physical_mirror_id_ == request.id &&
+                     applied_output_width_ == desiredOutputW && applied_output_height_ == desiredOutputH &&
+                     applied_scale_ == desiredScale));
+                if (sameRequested && sameApplied && streaming_active_.load()) {
+                    mirror_request_id_ = request.request_id;
+                    immediateSuccess = true;
+                } else {
+                    physical_mirror_active_ = !wantsVirtual;
+                    display_selection_explicit_ = true;
+                    physical_mirror_id_ = wantsVirtual ? std::string{} : request.id;
+                    mirror_output_width_ = desiredOutputW;
+                    mirror_output_height_ = desiredOutputH;
+                    mirror_scale_ = desiredScale;
+                    mirror_request_id_ = request.request_id;
+                    mirror_switch_pending_ = true;
+                    ++mirror_request_version_;
+                }
+            } else if (wantsVirtual) {
+                // An explicit extension reset has priority over any in-flight mirror switch.
+                physical_mirror_active_ = false;
+                display_selection_explicit_ = true;
+                physical_mirror_id_.clear();
+                mirror_output_width_ = desiredOutputW;
+                mirror_output_height_ = desiredOutputH;
+                mirror_scale_ = desiredScale;
+                mirror_request_id_ = request.request_id;
+                ++mirror_request_version_;
             }
         }
-        if (switchPending) {
+        if (switchPending && !wantsVirtual) {
             status = SnapshotDisplayStatus(request.request_id, 3);
             transport_.SendPacket(PacketType::DisplayTargetStatus, &status, sizeof(status));
             break;
         }
-        reconfig_requested_.store(true);
+        if (immediateSuccess) {
+            status = SnapshotDisplayStatus(request.request_id, 0);
+            transport_.SendPacket(PacketType::DisplayTargetStatus, &status, sizeof(status));
+        } else {
+            reconfig_requested_.store(true);
+        }
         break;
     }
     case PacketType::WirelessPairingReq: {
@@ -499,6 +526,25 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     }
     case PacketType::HelloReq: {
         if (payload.size() >= sizeof(HelloReqPayload) && !hello_received_.load()) {
+            // Display selections are scoped to one authenticated transport session.
+            // A reconnect after a background hold must never inherit an iPad-selected
+            // physical target; manually configured legacy mirror mode remains intact.
+            {
+                std::lock_guard<std::mutex> lock(mirror_mu_);
+                if (display_selection_explicit_ || physical_mirror_active_ || !physical_mirror_id_.empty()) {
+                    physical_mirror_active_ = false;
+                    display_selection_explicit_ = true; // New iPad session defaults to the XDR extension.
+                    physical_mirror_id_.clear();
+                    mirror_output_width_ = mirror_output_height_ = mirror_scale_ = 0;
+                    mirror_request_id_ = 0;
+                    mirror_switch_pending_ = false;
+                    applied_physical_mirror_active_ = false;
+                    applied_physical_mirror_id_.clear();
+                    applied_output_width_ = applied_output_height_ = 0;
+                    applied_scale_ = 100;
+                    ++mirror_request_version_;
+                }
+            }
             HelloReqPayload req{};
             std::memcpy(&req, payload.data(), sizeof(req));
             req.device_name[63] = '\0';
@@ -699,6 +745,7 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
         physicalMirror = physical_mirror_active_;
         explicitDisplaySelection = display_selection_explicit_;
         selectedId = physical_mirror_id_;
+        pipeline_selection_version_ = mirror_request_version_;
         if (physicalMirror) {
             outputWidth = mirror_output_width_;
             outputHeight = mirror_output_height_;
@@ -1064,17 +1111,21 @@ void TetherEngine::MainLoop() {
             if (setup != SetupResult::Ready) {
                 uint32_t failedRequestId = 0;
                 bool hadDisplaySwitch = false;
+                bool newerSelectionArrived = false;
                 {
                     std::lock_guard<std::mutex> lock(mirror_mu_);
+                    newerSelectionArrived = mirror_request_version_ != pipeline_selection_version_;
                     if (mirror_switch_pending_) {
-                        failedRequestId = mirror_request_id_;
-                        hadDisplaySwitch = true;
-                        physical_mirror_active_ = applied_physical_mirror_active_;
-                        physical_mirror_id_ = applied_physical_mirror_id_;
-                        mirror_output_width_ = applied_output_width_;
-                        mirror_output_height_ = applied_output_height_;
-                        mirror_scale_ = applied_scale_;
-                        mirror_switch_pending_ = false;
+                        if (!newerSelectionArrived) {
+                            failedRequestId = mirror_request_id_;
+                            hadDisplaySwitch = true;
+                            physical_mirror_active_ = applied_physical_mirror_active_;
+                            physical_mirror_id_ = applied_physical_mirror_id_;
+                            mirror_output_width_ = applied_output_width_;
+                            mirror_output_height_ = applied_output_height_;
+                            mirror_scale_ = applied_scale_;
+                            mirror_switch_pending_ = false;
+                        }
                     }
                 }
                 if (hadDisplaySwitch) {
@@ -1097,7 +1148,12 @@ void TetherEngine::MainLoop() {
                     telemetry_.status_text = setup == SetupResult::Display ? "Display setup failed" :
                                              setup == SetupResult::Capture ? "Capture setup failed" : "Encoder setup failed";
                 }
-                nextSetupAttemptUs = MonotonicClock::NowMicros() + 3000000ULL;
+                if (newerSelectionArrived) {
+                    reconfig_requested_.store(true);
+                    nextSetupAttemptUs = MonotonicClock::NowMicros();
+                } else {
+                    nextSetupAttemptUs = MonotonicClock::NowMicros() + 3000000ULL;
+                }
                 continue;
             }
             if (displayHeld) {
@@ -1106,6 +1162,28 @@ void TetherEngine::MainLoop() {
                 retainedUsbId = 0;
                 displayReleaseUs = 0;
                 TXDR_LOG_INFO("iPad resumed on its retained virtual display.");
+            }
+            uint32_t displayRequestId = 0;
+            bool staleSelectionSetup = false;
+            {
+                std::lock_guard<std::mutex> lock(mirror_mu_);
+                staleSelectionSetup = mirror_request_version_ != pipeline_selection_version_;
+                if (!staleSelectionSetup) {
+                    displayRequestId = mirror_switch_pending_ ? mirror_request_id_ : 0;
+                    applied_physical_mirror_active_ = physical_mirror_active_;
+                    applied_physical_mirror_id_ = physical_mirror_id_;
+                    applied_capture_monitor_ = capture_monitor_;
+                    applied_output_width_ = capture_.GetOutWidth();
+                    applied_output_height_ = capture_.GetOutHeight();
+                    applied_scale_ = physical_mirror_active_ ? mirror_scale_ : 100;
+                    mirror_switch_pending_ = false;
+                }
+            }
+            if (staleSelectionSetup) {
+                // A SelectDisplayTarget arrived after capture setup took its snapshot.
+                // Rebuild before acknowledging the setup or emitting any frames.
+                reconfig_requested_.store(true);
+                continue;
             }
             HelloAckPayload ack{};
             ack.stream_width = capture_.GetOutWidth();
@@ -1126,18 +1204,6 @@ void TetherEngine::MainLoop() {
             }
             ack.reserved0 = kHelloAckFlagHostDisconnect | kHelloAckFlagVirtualKeyboard |
                             kHelloAckFlagDisplayTargets | kHelloAckFlagInputText;
-            uint32_t displayRequestId = 0;
-            {
-                std::lock_guard<std::mutex> lock(mirror_mu_);
-                displayRequestId = mirror_switch_pending_ ? mirror_request_id_ : 0;
-                applied_physical_mirror_active_ = physical_mirror_active_;
-                applied_physical_mirror_id_ = physical_mirror_id_;
-                applied_capture_monitor_ = capture_monitor_;
-                applied_output_width_ = capture_.GetOutWidth();
-                applied_output_height_ = capture_.GetOutHeight();
-                applied_scale_ = physical_mirror_active_ ? mirror_scale_ : 100;
-                mirror_switch_pending_ = false;
-            }
             const auto currentDisplay = SnapshotDisplayStatus(displayRequestId);
             if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack))) {
                 transport_.Disconnect();

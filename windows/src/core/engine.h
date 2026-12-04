@@ -63,6 +63,8 @@ private:
     uint16_t mirror_scale_ = 0;
     uint32_t mirror_request_id_ = 0;
     bool mirror_switch_pending_ = false;
+    uint64_t mirror_request_version_ = 0;
+    uint64_t pipeline_selection_version_ = 0;
     bool applied_physical_mirror_active_ = false;
     std::string applied_physical_mirror_id_;
     uint16_t applied_output_width_ = 0;

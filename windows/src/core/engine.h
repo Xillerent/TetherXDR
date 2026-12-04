@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <string>
 
@@ -27,6 +28,7 @@ public:
     void UpdateConfig(const AppConfig& newCfg);
     void ForceReconnect();
     void NotifyPowerEvent(bool isSuspendingOrLocked);
+    void NotifyDisplayTopologyChanged() { display_topology_changed_.store(true); }
 
     LiveTelemetry GetTelemetry();
 
@@ -37,9 +39,14 @@ private:
     enum class SetupResult : uint32_t { Ready, Display, Capture, Encoder };
     SetupResult StartStreamingPipeline(const AppConfig& cfg, bool reuseDisplay);
     void StopStreamingPipeline();
+    void ApplyPreferredDisplayPlacement(VirtualDisplayPlacement placement);
+    void RememberDisplayRect(const RECT& rect);
 
     std::mutex cfg_mu_;
     AppConfig config_;
+    WirelessProfilePayload wireless_profile_;
+    uint16_t session_native_width_ = 0;
+    uint16_t session_native_height_ = 0;
 
     std::mutex tel_mu_;
     LiveTelemetry telemetry_;
@@ -54,15 +61,19 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> hello_received_{false};
     std::atomic<bool> client_backgrounded_{false};
+    std::atomic<bool> host_disconnect_requested_{false};
     std::atomic<bool> reconnect_requested_{false};
     std::atomic<bool> reconfig_requested_{false};
     std::atomic<bool> idr_requested_{false};
     std::atomic<bool> suspended_or_locked_{false};
     std::atomic<bool> streaming_active_{false};
     std::atomic<bool> input_target_ready_{false};
+    std::atomic<bool> display_topology_changed_{false};
 
     std::thread worker_thread_;
     MonitorTargetInfo active_monitor_{};
+    std::optional<RECT> remembered_display_rect_;
+    VirtualDisplayPlacement last_applied_display_placement_ = VirtualDisplayPlacement::WindowsManaged;
     uint32_t frame_id_counter_{1};
     // Optional input trace, updated only by the receiver thread.
     float trace_pen_min_ = 0;

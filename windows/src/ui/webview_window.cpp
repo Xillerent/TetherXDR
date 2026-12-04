@@ -6,6 +6,7 @@
 #include <shlwapi.h>
 #include <wrl/event.h>
 #include <wtsapi32.h>
+#include <wincred.h>
 #include <sstream>
 #include <iomanip>
 #include <regex>
@@ -18,6 +19,27 @@ using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
 
 static constexpr UINT_PTR kTimerTelemetryId = 1001;
+static constexpr auto kWirelessCredential = L"TetherXDR Wireless Pairing";
+
+static std::string GetWirelessPairingKey(bool rotate) {
+    PCREDENTIALW credential = nullptr;
+    if (!rotate && CredReadW(kWirelessCredential, CRED_TYPE_GENERIC, 0, &credential)) {
+        std::string key;
+        if (credential->CredentialBlobSize == 64)
+            key.assign(reinterpret_cast<const char*>(credential->CredentialBlob), credential->CredentialBlobSize);
+        CredFree(credential);
+        if (WirelessCrypto::IsPairingKey(key)) return key;
+    }
+    auto key = WirelessCrypto::GeneratePairingKey();
+    if (key.empty()) return {};
+    CREDENTIALW entry{};
+    entry.Type = CRED_TYPE_GENERIC;
+    entry.TargetName = const_cast<wchar_t*>(kWirelessCredential);
+    entry.CredentialBlobSize = static_cast<DWORD>(key.size());
+    entry.CredentialBlob = reinterpret_cast<LPBYTE>(key.data());
+    entry.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    return CredWriteW(&entry, 0) ? key : std::string{};
+}
 
 static std::string EscapeJson(const std::string& s) {
     std::string out;
@@ -75,7 +97,7 @@ bool WebViewWindow::CreateAndShow() {
     hwnd_ = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"TetherXDR Studio — iPad Pro Wired Display",
+        L"TetherXDR Studio — iPad Display",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT,
         1060, 780,
@@ -127,6 +149,9 @@ LRESULT WebViewWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
     case WM_SIZE:
         ResizeWebView();
         return 0;
+    case WM_DISPLAYCHANGE:
+        engine_.NotifyDisplayTopologyChanged();
+        break;
     case WM_TIMER:
         if (wp == kTimerTelemetryId) {
             PushTelemetryToUi();
@@ -250,6 +275,56 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
         std::string lang = getStr("language");
         if (!lang.empty()) cfg.language = lang;
         engine_.UpdateConfig(cfg);
+    } else if (cmd == "get_display_placement") {
+        const auto mode = static_cast<unsigned>(engine_.GetConfig().display_placement);
+        if (webview_) webview_->ExecuteScript((L"window.setDisplayPlacement(" + std::to_wstring(mode) + L");").c_str(), nullptr);
+    } else if (cmd == "update_display_placement") {
+        const int mode = getInt("mode", -1);
+        if (mode >= 0 && mode <= static_cast<int>(VirtualDisplayPlacement::LeftOfPrimary)) {
+            auto cfg = engine_.GetConfig();
+            cfg.display_placement = static_cast<VirtualDisplayPlacement>(mode);
+            engine_.UpdateConfig(cfg);
+        }
+    } else if (cmd == "update_wireless") {
+        auto cfg = engine_.GetConfig();
+        const auto relay = getStr("relay");
+        const bool enabled = getBool("enabled", false);
+        std::wstring error;
+        if (!IsWirelessRelayAddress(relay)) {
+            error = L"address";
+        } else if (enabled && cfg.wireless_pairing_key.empty()) {
+            cfg.wireless_pairing_key = GetWirelessPairingKey(false);
+            if (cfg.wireless_pairing_key.empty()) error = L"key";
+        } else if (!enabled) {
+            cfg.wireless_pairing_key.clear();
+        }
+        if (error.empty()) {
+            cfg.wireless_relay = enabled ? relay : std::string{};
+            engine_.UpdateConfig(cfg);
+        }
+        std::string hostList;
+        for (const auto& address : WirelessHostAddresses()) {
+            if (!hostList.empty()) hostList += ", ";
+            hostList += address;
+        }
+        const auto addresses = Utf8ToWide(hostList);
+        if (webview_) webview_->ExecuteScript((L"window.wirelessConfigured(\"" + error + L"\",\"" + addresses + L"\");").c_str(), nullptr);
+    } else if (cmd == "show_wireless_key" || cmd == "rotate_wireless_key") {
+        auto cfg = engine_.GetConfig();
+        if (!cfg.wireless_pairing_key.empty() && cmd == "rotate_wireless_key") {
+            auto replacement = GetWirelessPairingKey(true);
+            if (!replacement.empty()) {
+                cfg.wireless_pairing_key = std::move(replacement);
+                engine_.UpdateConfig(cfg);
+            } else {
+                if (webview_) webview_->ExecuteScript(L"window.wirelessConfigured(\"key\",\"\");", nullptr);
+                return;
+            }
+        }
+        if (webview_ && !cfg.wireless_pairing_key.empty()) {
+            const auto code = Utf8ToWide(cfg.wireless_pairing_key);
+            webview_->ExecuteScript((L"window.showWirelessKey(\"" + code + L"\");").c_str(), nullptr);
+        }
     } else if (cmd == "reconnect") {
         engine_.ForceReconnect();
     } else if (cmd == "repair_vdd") {

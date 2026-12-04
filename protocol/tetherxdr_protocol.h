@@ -9,6 +9,8 @@ static constexpr uint32_t kProtocolMagic   = 0x52445854u; // "TXDR" little-endia
 static constexpr uint16_t kProtocolVersion = 0x0001u;
 static constexpr uint16_t kDefaultTcpPort  = 27420u;      // Fixed iPad local listener port for usbmuxd & wired TCP
 static constexpr uint16_t kDefaultUdpPort  = 27421u;      // Optional direct wired NIC UDP port
+static constexpr uint16_t kWirelessTcpPort = 27421u;
+static constexpr uint16_t kRelayTcpPort = 27422u;
 
 enum class PacketType : uint16_t {
     HelloReq      = 0x0001, // Client -> Host
@@ -29,6 +31,11 @@ enum class PacketType : uint16_t {
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
     SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
     ClientBackground = 0x0053, // Client -> Host, empty payload before iPadOS suspends the app
+    HostDisconnectReq = 0x0054, // Client -> Host, empty payload; explicitly remove this session's VDD output
+    HostDisconnectAck = 0x0055, // Host -> Client, HostDisconnectAckPayload
+    WirelessProfile = 0x0056, // Paired iPad -> Host, WirelessProfilePayload
+    WirelessPairingReq = 0x0057, // USB only, empty
+    WirelessPairingInfo = 0x0058, // USB only, WirelessPairingInfoPayload
     DisplayState  = 0x0050, // Host -> Client active/sleep/idle-OLED state
     LinkDiagnostics = 0x0051, // Optional v1 extension; older peers may ignore
 };
@@ -58,6 +65,8 @@ enum class TransportMode : uint8_t {
     WiredNic   = 2, // Force direct wired Ethernet / Thunderbolt Bridge IP
 };
 
+enum class ActiveTransport : uint8_t { None = 0, Usb = 1, WiredNic = 2, WirelessDirect = 3, WirelessRelay = 4 };
+
 enum VideoFrameFlags : uint8_t {
     kVideoFlagKeyframe   = 1u << 0,
     kVideoFlagHasConfig  = 1u << 1, // Contains VPS/SPS/PPS
@@ -71,6 +80,8 @@ enum class DisplayPowerState : uint8_t {
     IdleOledBlack   = 2,
     Disconnecting   = 3,
 };
+
+static constexpr uint8_t kHelloAckFlagHostDisconnect = 1u << 0; // HelloAckPayload.reserved0
 
 enum class PenEventState : uint16_t {
     Hover  = 0,
@@ -87,6 +98,37 @@ enum PenButtonFlags : uint16_t {
     kPenFlagSqueeze   = 1u << 2,
     kPenFlagDoubleTap = 1u << 3,
 };
+
+enum PenModifierFlags : uint32_t {
+    kPenModifierCtrl = 1u << 0, // iPad physical keyboard Control held for this Pencil event
+    kPenModifierZBrushMaskEnabled = 1u << 1, // User enabled the ZBrush Ctrl+Pencil compatibility path
+};
+
+static constexpr uint32_t kPenPressureStrengthShift = 8u;
+static constexpr uint32_t kPenPressureStrengthMask = 0x0001FF00u; // Bits 8..16, unsigned percent
+static constexpr uint16_t kPenPressureStrengthDefault = 100u;
+static constexpr uint16_t kPenPressureStrengthMin = 50u;
+static constexpr uint16_t kPenPressureStrengthMax = 300u;
+// Global Pencil gain occupies a separate reserved range from ZBrush tuning.
+static constexpr uint32_t kPenGlobalPressureStrengthShift = 17u;
+static constexpr uint32_t kPenGlobalPressureStrengthMask = 0x03FE0000u; // Bits 17..25
+static constexpr uint16_t kPenGlobalPressureStrengthDefault = 100u;
+static constexpr uint16_t kPenGlobalPressureStrengthMin = 50u;
+static constexpr uint16_t kPenGlobalPressureStrengthMax = 300u;
+
+constexpr uint16_t DecodePenPressureStrengthPercent(uint32_t reserved) {
+    const uint32_t value = (reserved & kPenPressureStrengthMask) >> kPenPressureStrengthShift;
+    return value == 0 || value == kPenPressureStrengthDefault ||
+           value < kPenPressureStrengthMin || value > kPenPressureStrengthMax
+        ? kPenPressureStrengthDefault : static_cast<uint16_t>(value);
+}
+
+constexpr uint16_t DecodePenGlobalPressureStrengthPercent(uint32_t reserved) {
+    const uint32_t value = (reserved & kPenGlobalPressureStrengthMask) >> kPenGlobalPressureStrengthShift;
+    return value == 0 || value == kPenGlobalPressureStrengthDefault ||
+           value < kPenGlobalPressureStrengthMin || value > kPenGlobalPressureStrengthMax
+        ? kPenGlobalPressureStrengthDefault : static_cast<uint16_t>(value);
+}
 
 enum ClientOutputFlags : uint16_t {
     kClientOutputDecoded10Bit = 1u << 0, // Presented decoded pixel buffer uses 10-bit format
@@ -147,12 +189,47 @@ struct HelloAckPayload {
     uint8_t  chroma_mode;        // 0=420, 1=Dual444, 3=Single444
     uint8_t  color_space;        // ColorSpace
     uint8_t  audio_enabled;      // 0 or 1
-    uint8_t  transport_active;   // 1=usbmuxd, 2=wired_nic
+    uint8_t  transport_active;   // ActiveTransport
     uint8_t  reserved0;
     uint32_t target_bitrate_kbps;
     uint64_t host_time_us;       // Host monotonic baseline for clock sync
 };
 static_assert(sizeof(HelloAckPayload) == 24, "HelloAckPayload must be 24 bytes");
+
+struct WirelessProfilePayload {
+    uint16_t width = 1920;
+    uint16_t height = 1080;
+    uint16_t fps = 60;
+    uint16_t bitrate_mbps = 10;
+    bool operator==(const WirelessProfilePayload&) const = default;
+};
+static_assert(sizeof(WirelessProfilePayload) == 8);
+
+struct WirelessPairingInfoPayload {
+    char key[64];
+    char direct_address[16];
+    char relay_address[260];
+};
+static_assert(sizeof(WirelessPairingInfoPayload) == 340);
+
+constexpr bool IsValidWirelessProfile(const WirelessProfilePayload& profile) {
+    const bool fixedSize = (profile.width == 1920 && profile.height == 1080) ||
+                           (profile.width == 2560 && profile.height == 1440);
+    // Other dimensions are bounded even requests; the host must separately match
+    // native-mode requests to this authenticated client's HelloReq dimensions.
+    const bool boundedEvenSize = profile.width >= 2 && profile.height >= 2 &&
+                                 profile.width <= 8192 && profile.height <= 8192 &&
+                                 (profile.width % 2) == 0 && (profile.height % 2) == 0;
+    const bool validSize = fixedSize || boundedEvenSize;
+    const bool validFps = profile.fps == 30 || profile.fps == 60 || profile.fps == 90 || profile.fps == 120;
+    return validSize && validFps && profile.bitrate_mbps >= 3 && profile.bitrate_mbps <= 80;
+}
+
+struct HostDisconnectAckPayload {
+    uint16_t status;             // 0=VDD session teardown succeeded, 1=VDD removal/restore failed
+    uint16_t reserved;
+};
+static_assert(sizeof(HostDisconnectAckPayload) == 4, "HostDisconnectAckPayload must be 4 bytes");
 
 struct ConfigUpdatePayload {
     uint16_t width;
@@ -215,7 +292,7 @@ struct PenEventPayload {
     uint16_t state;              // PenEventState
     uint16_t buttons;            // PenButtonFlags
     uint32_t action_code;        // PenActionCode
-    uint32_t reserved;
+    uint32_t reserved;           // PenModifierFlags plus bits 8..16 pressure strength percent (0/100=default)
 };
 static_assert(sizeof(PenEventPayload) == 40, "PenEventPayload must be 40 bytes");
 

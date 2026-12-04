@@ -1,0 +1,41 @@
+{
+  "version": "v0.1.0-alpha.21",
+  "status": "candidate-live-tested",
+  "buildNumber": 22,
+  "windowsExeSha256": "a229753e3bc34b668209847cf80f32aef3dce0f9c691483058d197cbf2d04785",
+  "ipadosCI": 47134002192,
+  "ipadosSource": "e358fde6e4a9a235790d1ef3f71e4d9ab7eb3291",
+  "ipadosSDK": "iphoneos26.5",
+  "artifacts": [
+    {
+      "file": "TetherXDR-Windows-x64-v0.1.0-alpha.21.zip",
+      "bytes": 365562,
+      "sha256": "77c714be11db9a80951fb44c9951081b1f4b440e7373f61d76f8fc4509a5d501"
+    },
+    {
+      "file": "TetherXDR-iPadOS-v0.1.0-alpha.21-build22-unsigned.ipa",
+      "bytes": 300253,
+      "sha256": "5b5bb8d1d44ce43528d5701592349879174e99ff240e40bd68460eb7f95dc6ba"
+    }
+  ],
+  "hardwareVerification": {
+    "ipadAppBuild": 22,
+    "windowsVersion": "0.1.0-alpha.21",
+    "windowsPID": 47936,
+    "usbToWirelessDirect": true,
+    "nativeResolution": [
+      2420,
+      1668
+    ],
+    "wirelessTargetFps": 60,
+    "nativePresetMbps": 27,
+    "wirelessDirectBackToUsb": true,
+    "timeFromWirelessDropToFirstUsbFrameMs": 1702,
+    "fixedLeftCoordinates": [
+      -2420,
+      0
+    ],
+    "physicalPrimaryUnchangedInPlacementTest": true,
+    "appRestartDuringRoundtrip": false
+  }
+}

@@ -2,10 +2,12 @@
 // Every Windows pointer creation/injection API call is replaced locally; this
 // test never creates OS pointer devices, moves the cursor, or sends keys.
 #include <windows.h>
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <string>
 #include <vector>
 
 #include "input/input_injector.h"
@@ -17,6 +19,16 @@ inline int created = 0;
 inline bool failNextInject = false;
 inline int virtualScreenX = 0;
 inline int virtualScreenY = 0;
+inline HWND foregroundWindow = nullptr;
+inline HWND hitWindowOverride = nullptr;
+inline bool overrideHitWindow = false;
+inline bool windowsCtrlDown = false;
+inline bool physicalMouseLeftDown = false;
+inline bool injectedMouseLeftDown = false;
+inline bool failNextMouseUp = false;
+inline int clientWidth = 2420;
+inline int injectedControlDowns = 0;
+inline int injectedControlUps = 0;
 inline HSYNTHETICPOINTERDEVICE WINAPI Create(POINTER_INPUT_TYPE type, ULONG, POINTER_FEEDBACK_MODE) {
     ++created;
     return reinterpret_cast<HSYNTHETICPOINTERDEVICE>(static_cast<uintptr_t>(type) * 100 + created);
@@ -33,11 +45,58 @@ inline ULONGLONG WINAPI Tick() { return 10000; }
 inline int WINAPI SystemMetric(int metric) {
     if (metric == SM_XVIRTUALSCREEN) return virtualScreenX;
     if (metric == SM_YVIRTUALSCREEN) return virtualScreenY;
+    if (metric == SM_CXVIRTUALSCREEN) return 4840;
+    if (metric == SM_CYVIRTUALSCREEN) return 1668;
     assert(false && "unexpected system metric query");
     return 0;
 }
 inline BOOL WINAPI Cursor(LONG, LONG) { assert(false && "cursor movement must remain mocked"); return FALSE; }
-inline UINT WINAPI Send(UINT, LPINPUT, int) { assert(false && "SendInput must remain mocked"); return 0; }
+inline UINT WINAPI Send(UINT count, LPINPUT inputs, int) {
+    if (failNextMouseUp) {
+        for (UINT i = 0; i < count; ++i) {
+            if (inputs[i].type == INPUT_MOUSE && (inputs[i].mi.dwFlags & MOUSEEVENTF_LEFTUP)) {
+                failNextMouseUp = false;
+                SetLastError(ERROR_ACCESS_DENIED);
+                return 0;
+            }
+        }
+    }
+    for (UINT i = 0; i < count; ++i) {
+        const auto& input = inputs[i];
+        if (input.type == INPUT_KEYBOARD && (input.ki.wVk == VK_LCONTROL || input.ki.wVk == VK_CONTROL)) {
+            if (input.ki.dwFlags & KEYEVENTF_KEYUP) { windowsCtrlDown = false; ++injectedControlUps; }
+            else { windowsCtrlDown = true; ++injectedControlDowns; }
+        } else if (input.type == INPUT_MOUSE) {
+            if (input.mi.dwFlags & MOUSEEVENTF_LEFTDOWN) injectedMouseLeftDown = true;
+            if (input.mi.dwFlags & MOUSEEVENTF_LEFTUP) injectedMouseLeftDown = false;
+        }
+    }
+    return count;
+}
+inline HWND WINAPI Foreground() { return foregroundWindow; }
+inline HWND WINAPI WindowAtPoint(POINT) { return overrideHitWindow ? hitWindowOverride : foregroundWindow; }
+inline HWND WINAPI RootWindow(HWND window, UINT) { return window; }
+inline DWORD WINAPI WindowProcessId(HWND window, DWORD* processId) {
+    if (window != foregroundWindow && window != reinterpret_cast<HWND>(123)) return 0;
+    *processId = 1234;
+    return 1;
+}
+inline HANDLE WINAPI Open(DWORD, BOOL, DWORD) { return reinterpret_cast<HANDLE>(1234); }
+inline BOOL WINAPI QueryImage(HANDLE, DWORD, LPWSTR path, DWORD* pathLength) {
+    constexpr wchar_t image[] = L"C:\\Program Files\\Maxon\\ZBrush\\ZBrush.exe";
+    constexpr DWORD required = static_cast<DWORD>(_countof(image) - 1);
+    if (*pathLength < required) return FALSE;
+    std::copy(image, image + required, path);
+    *pathLength = required;
+    return TRUE;
+}
+inline BOOL WINAPI Close(HANDLE) { return TRUE; }
+inline SHORT WINAPI AsyncKeyState(int key) {
+    if ((key == VK_CONTROL && windowsCtrlDown) || (key == VK_LBUTTON && physicalMouseLeftDown)) return static_cast<SHORT>(0x8000);
+    return 0;
+}
+inline BOOL WINAPI ClientRect(HWND, LPRECT rect) { *rect = RECT{0, 0, clientWidth, 1668}; return TRUE; }
+inline BOOL WINAPI ClientPoint(HWND, LPPOINT point) { point->x -= -2420; return TRUE; }
 }
 
 #define CreateSyntheticPointerDevice mock::Create
@@ -45,6 +104,16 @@ inline UINT WINAPI Send(UINT, LPINPUT, int) { assert(false && "SendInput must re
 #define InjectSyntheticPointerInput mock::Inject
 #define GetTickCount64 mock::Tick
 #define GetSystemMetrics mock::SystemMetric
+#define GetForegroundWindow mock::Foreground
+#define WindowFromPoint mock::WindowAtPoint
+#define GetAncestor mock::RootWindow
+#define GetWindowThreadProcessId mock::WindowProcessId
+#define OpenProcess mock::Open
+#define QueryFullProcessImageNameW mock::QueryImage
+#define CloseHandle mock::Close
+#define GetAsyncKeyState mock::AsyncKeyState
+#define GetClientRect mock::ClientRect
+#define ScreenToClient mock::ClientPoint
 #define SetCursorPos mock::Cursor
 #define SendInput mock::Send
 #include "../src/input/input_injector.cpp"
@@ -56,6 +125,18 @@ static void check(bool ok, const char* message) {
 }
 
 int main() {
+    check(DecodePenPressureStrengthPercent(0) == 100 &&
+          DecodePenPressureStrengthPercent(100u << kPenPressureStrengthShift) == 100 &&
+          DecodePenPressureStrengthPercent(49u << kPenPressureStrengthShift) == 100 &&
+          DecodePenPressureStrengthPercent(301u << kPenPressureStrengthShift) == 100 &&
+          DecodePenPressureStrengthPercent(50u << kPenPressureStrengthShift) == 50 &&
+          DecodePenPressureStrengthPercent(300u << kPenPressureStrengthShift) == 300,
+          "pressure strength decoder defaults zero, 100, and out-of-range; accepts 50..300");
+    check(DecodePenGlobalPressureStrengthPercent(0) == 100 &&
+          DecodePenGlobalPressureStrengthPercent(100u << kPenGlobalPressureStrengthShift) == 100 &&
+          DecodePenGlobalPressureStrengthPercent(50u << kPenGlobalPressureStrengthShift) == 50 &&
+          DecodePenGlobalPressureStrengthPercent(300u << kPenGlobalPressureStrengthShift) == 300,
+          "global pressure decoder defaults to nominal and accepts 50..300");
     InputInjector injector;
     check(injector.Initialize(), "mock pointer devices initialize");
     check(mock::created == 2 && injector.IsPenDeviceReady() && injector.IsTouchDeviceReady(), "PT_PEN and PT_TOUCH devices");
@@ -87,6 +168,7 @@ int main() {
     check(mock::calls.back().points[0].penInfo.pressure == 204 && mock::calls.back().points[0].penInfo.rotation == 350, "pen MOVE values retained");
     pen.state = static_cast<uint16_t>(PenEventState::Up);
     injector.InjectPenEvent(pen);
+
     check((mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags & POINTER_FLAG_UP) != 0, "pen UP emitted");
 
     // Hover keeps the pointer in range; Leave exits range. Invalid duplicate
@@ -184,6 +266,8 @@ int main() {
     auto penPoint = mock::calls.back().points[0].penInfo.pointerInfo.ptPixelLocation;
     check(penPoint.x == 605 && penPoint.y == 1250,
           "negative-origin pen point subtracts virtual screen origin");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
     injector.InjectTouchBatch({TouchPoint{77, 1, 0, .5f, .25f, 9, 11, .5f}});
     check(mock::calls.back().points.size() == 1 &&
           mock::calls.back().points[0].touchInfo.pointerInfo.pointerId == 77,
@@ -191,8 +275,223 @@ int main() {
     auto touchPoint = mock::calls.back().points[0].touchInfo.pointerInfo.ptPixelLocation;
     check(touchPoint.x == 1210 && touchPoint.y == 417,
           "negative-origin touch point subtracts virtual screen origin");
+
+    // The optional compatibility path converts only enabled Ctrl strokes that
+    // start in ZBrush; it remains a real Ctrl+left-drag and always cleans up.
+    mock::foregroundWindow = reinterpret_cast<HWND>(123);
+    mock::virtualScreenX = -2420;
+    mock::virtualScreenY = 0;
+    // Global gain applies in every app while the ZBrush-specific factor stays independent.
+    pen.norm_x = .5f; pen.norm_y = .5f; pen.pressure = .4f;
+    mock::foregroundWindow = nullptr;
+    pen.reserved = 200u << kPenGlobalPressureStrengthShift;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().points[0].penInfo.pressure == 819,
+          "global 200 percent gain applies outside ZBrush");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
+    mock::foregroundWindow = reinterpret_cast<HWND>(123);
+    pen.reserved = (200u << kPenGlobalPressureStrengthShift) | (50u << kPenPressureStrengthShift);
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().points[0].penInfo.pressure == 409,
+          "global and ZBrush gains multiply independently inside ZBrush");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
+    const auto nativeCallsBefore = mock::calls.size();
+    pen.norm_x = .5f; pen.norm_y = .5f; pen.state = static_cast<uint16_t>(PenEventState::Down);
+    pen.reserved = kPenModifierCtrl; // Control without explicit mode stays native PT_PEN.
+    injector.InjectPenEvent(pen);
+    check(mock::calls.size() == nativeCallsBefore + 1 &&
+          mock::calls.back().points[0].type == PT_PEN && !mock::injectedMouseLeftDown,
+          "mode-off Ctrl stroke preserves native PT_PEN path");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
+
+    pen.reserved = kPenModifierCtrl | kPenModifierZBrushMaskEnabled;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::injectedMouseLeftDown && mock::windowsCtrlDown && mock::injectedControlDowns == 1,
+          "enabled iPad Ctrl starts a ZBrush-only Ctrl+left drag");
+    const auto nativeCallsDuringMask = mock::calls.size();
+    pen.state = static_cast<uint16_t>(PenEventState::Move);
+    pen.norm_x = .55f; injector.InjectPenEvent(pen);
+    pen.norm_x = .60f; injector.InjectPenEvent(pen);
+    check(mock::calls.size() == nativeCallsDuringMask && mock::injectedMouseLeftDown,
+          "two mask moves stay on the mouse drag path, not PT_PEN");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
+    check(!mock::injectedMouseLeftDown && !mock::windowsCtrlDown && mock::injectedControlUps == 1,
+          "ZBrush mask Up releases left button and iPad-synthesized Ctrl");
+    const auto oldPenDevice = mock::calls.back().device;
+    pen.reserved = kPenModifierZBrushMaskEnabled;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    pen.pressure = .8f;
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().device != oldPenDevice &&
+          mock::calls.back().points[0].type == PT_PEN &&
+          mock::calls.back().points[0].penInfo.pressure == 819,
+          "first native post-mask stroke uses a refreshed PT_PEN device and keeps pressure");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
+
+    // Pressure strength applies only to a native PT_PEN stroke whose Down hit
+    // target is the foreground ZBrush client; gain is cached through the stroke.
+    mock::foregroundWindow = reinterpret_cast<HWND>(123);
+    pen.reserved = 200u << kPenPressureStrengthShift;
+    pen.pressure = .4f;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().points[0].type == PT_PEN &&
+          mock::calls.back().points[0].penInfo.pressure == 819,
+          "ZBrush 200 percent strength doubles Down pressure");
+    pen.pressure = .7f;
+    pen.reserved = 50u << kPenPressureStrengthShift; // Mid-stroke settings changes do not change this stroke.
+    pen.state = static_cast<uint16_t>(PenEventState::Move);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().points[0].penInfo.pressure == 1024,
+          "ZBrush scaled pressure clamps at full pressure");
+    pen.pressure = .3f;
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().points[0].penInfo.pressure == 614,
+          "ZBrush stroke keeps cached strength through Up");
+
+    pen.reserved = 50u << kPenPressureStrengthShift;
+    pen.pressure = .4f;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().points[0].penInfo.pressure == 204,
+          "ZBrush 50 percent strength reduces pressure");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
+
+    mock::overrideHitWindow = true;
+    mock::hitWindowOverride = reinterpret_cast<HWND>(789); // Overlay/other target in the ZBrush bounds.
+    pen.reserved = 200u << kPenPressureStrengthShift;
+    pen.pressure = .4f;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().points[0].penInfo.pressure == 409,
+          "ZBrush strength is not applied when WindowFromPoint resolves a different target");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
+    mock::overrideHitWindow = false;
+
+    pen.reserved = 200u << kPenPressureStrengthShift;
+    pen.pressure = .4f;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().points[0].penInfo.pressure == 819,
+          "reset-scope test begins with ZBrush-scaled pressure");
+    injector.ResetActivePointers();
+    mock::foregroundWindow = nullptr;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().points[0].type == PT_PEN &&
+          mock::calls.back().points[0].penInfo.pressure == 409,
+          "input reset clears ZBrush gain before a Photoshop stroke");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
+    mock::foregroundWindow = reinterpret_cast<HWND>(123);
+
+    pen.reserved = 301u << kPenPressureStrengthShift; // Invalid values default to 1x.
+    pen.pressure = .4f;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().points[0].penInfo.pressure == 409,
+          "out-of-range pressure strength defaults to native 1x");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
+
+    pen.reserved = 200u << kPenPressureStrengthShift;
+    pen.pressure = .4f;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().points[0].penInfo.pressure == 819,
+          "focus-scope test begins with ZBrush-scaled pressure");
+    mock::foregroundWindow = nullptr; // Photoshop becomes foreground mid-stroke.
+    injector.ValidateActiveInputTarget();
+    auto cancelFlags = mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags;
+    check((cancelFlags & (POINTER_FLAG_UP | POINTER_FLAG_CANCELED)) ==
+          (POINTER_FLAG_UP | POINTER_FLAG_CANCELED),
+          "focus change cancels scoped ZBrush pen stroke");
+    const auto afterFocusCancel = mock::calls.size();
+    pen.pressure = .4f;
+    pen.state = static_cast<uint16_t>(PenEventState::Move);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.size() == afterFocusCancel,
+          "scoped pressure stroke cannot leak its tail into Photoshop");
+
+    pen.state = static_cast<uint16_t>(PenEventState::Up); // The canceled Up is ignored.
+    injector.InjectPenEvent(pen);
+    pen.reserved = 200u << kPenPressureStrengthShift;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().points[0].penInfo.pressure == 409,
+          "Photoshop setting remains native 1x pressure");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
+
+    mock::foregroundWindow = reinterpret_cast<HWND>(123);
+    mock::windowsCtrlDown = true; // Simulate a local Windows keyboard Ctrl.
+    pen.reserved = kPenModifierZBrushMaskEnabled;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::injectedMouseLeftDown && mock::injectedControlDowns == 1,
+          "local Windows Ctrl starts the gated ZBrush mouse fallback without key synthesis");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
+    check(!mock::injectedMouseLeftDown && mock::windowsCtrlDown && mock::injectedControlUps == 1,
+          "local physical Ctrl is never released by host cleanup");
+    mock::windowsCtrlDown = false;
+
+    pen.reserved = kPenModifierCtrl | kPenModifierZBrushMaskEnabled |
+                   (200u << kPenPressureStrengthShift);
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::injectedMouseLeftDown && mock::windowsCtrlDown,
+          "focus-loss test starts compatibility stroke");
+    mock::foregroundWindow = reinterpret_cast<HWND>(456);
+    mock::failNextMouseUp = true;
+    injector.ValidateActiveInputTarget();
+    check(mock::injectedMouseLeftDown && mock::windowsCtrlDown,
+          "failed focus-loss mouse-up retains left/Ctrl cleanup state for retry");
+    injector.ValidateActiveInputTarget();
+    check(!mock::injectedMouseLeftDown && !mock::windowsCtrlDown,
+          "foreground loss retries real mouse-up then releases synthetic modifier");
+
+    mock::foregroundWindow = reinterpret_cast<HWND>(123);
+    mock::clientWidth = 1200;
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    pen.norm_x = .25f;
+    injector.InjectPenEvent(pen);
+    check(mock::injectedMouseLeftDown, "window-boundary test starts compatibility stroke");
+    pen.state = static_cast<uint16_t>(PenEventState::Move);
+    pen.norm_x = 1.0f; // right edge is outside the half-open client rectangle
+    const auto callsBeforeBoundaryCancel = mock::calls.size();
+    injector.InjectPenEvent(pen);
+    check(!mock::injectedMouseLeftDown && !mock::windowsCtrlDown &&
+          mock::calls.size() == callsBeforeBoundaryCancel,
+          "drag leaving ZBrush client cancels without forwarding a PT_PEN tail");
+    mock::clientWidth = 2420;
+    pen.norm_x = .5f;
+
+    // With ZBrush not foreground, even enabled iPad Control must use the normal
+    // pressure-capable PT_PEN path and inject no global keyboard/mouse events.
+    mock::foregroundWindow = nullptr;
+    const auto photoshopCallsBefore = mock::calls.size();
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    injector.InjectPenEvent(pen);
+    check(mock::calls.size() == photoshopCallsBefore + 1 &&
+          mock::calls.back().points[0].type == PT_PEN && !mock::injectedMouseLeftDown &&
+          !mock::windowsCtrlDown,
+          "non-ZBrush target retains native pressure pen without synthetic modifiers");
+    pen.state = static_cast<uint16_t>(PenEventState::Up);
+    injector.InjectPenEvent(pen);
     injector.Shutdown();
     check(!injector.IsPenDeviceReady() && !injector.IsTouchDeviceReady(), "shutdown releases devices");
-    std::cout << "PASS: production InputInjector mock API trace: PT_PEN pressure/tilt/rotation, DOWN/MOVE/UP, hover/leave, cancel and failed-injection recovery; 10-contact touch retention. No real pointer API, cursor, keyboard, or app was touched.\n";
+    std::cout << "PASS: production InputInjector mock trace: PT_PEN pressure/tilt/rotation and lifecycle, touch retention, gated ZBrush Ctrl+mouse mask down/moves/up, local Ctrl preservation, and foreground-loss cleanup. No real pointer or keyboard API, cursor, or app was touched.\n";
     return 0;
 }

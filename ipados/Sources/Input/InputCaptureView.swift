@@ -8,11 +8,16 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
     var palmRejectionEnabled: Bool = true
     var inputCaptureEnabled: Bool = true
+    /// When enabled, forward the external keyboard's Control modifier with Pencil samples.
+    /// Defaults off so existing input behavior is unchanged until the setting is wired on.
+    var ctrlPencilMaskEnabled: Bool = false
+    /// Windows-side ZBrush pressure multiplier, encoded independently of Ctrl mask mode.
+    var zBrushPressurePercent: Int = TxdrPenModifierFlags.defaultZBrushPressurePercent
+    /// Global Windows Ink pressure gain, persisted independently from ZBrush tuning.
     var squeezeAction: UInt32 = 2     // 2=RightClick (customizable)
     var doubleTapAction: UInt32 = 1   // 1=ToggleEraser (customizable)
     var onPenEvent: ((TxdrPenEvent) -> Void)?
     var onTouchBatch: (([TxdrTouchPoint], Bool) -> Void)?
-    var onToggleHudGesture: (() -> Void)?
 
     private var activeFingerMap: [ObjectIdentifier: UInt32] = [:]
     private var activeFingerPoints: [UInt32: TxdrTouchPoint] = [:]
@@ -55,17 +60,21 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         pencilInteraction.delegate = self
         addInteraction(pencilInteraction)
 
-        // Three-finger double-tap to toggle HUD / settings panel cleanly without colliding with 1-2 finger canvas gestures
-        let hudTap = UITapGestureRecognizer(target: self, action: #selector(handleHudToggleTap))
-        hudTap.numberOfTouchesRequired = 3
-        hudTap.numberOfTapsRequired = 2
-        hudTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
-        // The HUD gesture is an optional shortcut; it must not consume the
-        // underlying touch stream or hold touch-up events while it recognizes.
-        hudTap.cancelsTouchesInView = false
-        hudTap.delaysTouchesBegan = false
-        hudTap.delaysTouchesEnded = false
-        addGestureRecognizer(hudTap)
+    }
+
+    private func pencilModifierBits(for event: UIEvent? = nil, includePressurePercent: Bool = false) -> UInt32 {
+        var bits: UInt32 = 0
+        if ctrlPencilMaskEnabled {
+            bits |= TxdrPenModifierFlags.zBrushMaskEnabled
+        }
+        if ctrlPencilMaskEnabled && event?.modifierFlags.contains(.control) == true {
+            bits |= TxdrPenModifierFlags.control
+        }
+        bits = TxdrPenModifierFlags.globalPressurePercent(GlobalPencilPressureSettings.load(), combinedWith: bits)
+        if includePressurePercent {
+            bits = TxdrPenModifierFlags.pressurePercent(zBrushPressurePercent, combinedWith: bits)
+        }
+        return bits
     }
 
     func setInputCaptureEnabled(_ enabled: Bool) {
@@ -94,10 +103,6 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             lastPenEvent = nil
         }
         inputCaptureEnabled = enabled
-    }
-
-    @objc private func handleHudToggleTap() {
-        onToggleHudGesture?()
     }
 
     // MARK: - Apple Pencil Pro Hover
@@ -132,7 +137,8 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             hoverZ: zVal,
             state: state,
             buttons: isEraserToggled ? (1 << 1) : 0,
-            actionCode: 0
+            actionCode: 0,
+            modifiers: pencilModifierBits()
         )
         lastPenEvent = ev
         onPenEvent?(ev)
@@ -149,7 +155,8 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             tiltXDeg: 0, tiltYDeg: 0, rollDeg: 0, hoverZ: 0,
             state: 0,
             buttons: (1 << 3) | (isEraserToggled ? (1 << 1) : 0),
-            actionCode: doubleTapAction
+            actionCode: doubleTapAction,
+            modifiers: pencilModifierBits()
         )
         onPenEvent?(ev)
     }
@@ -165,7 +172,8 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             tiltXDeg: 0, tiltYDeg: 0, rollDeg: 0, hoverZ: 0,
             state: 0,
             buttons: (1 << 2) | (isEraserToggled ? (1 << 1) : 0),
-            actionCode: squeezeAction
+            actionCode: squeezeAction,
+            modifiers: pencilModifierBits()
         )
         onPenEvent?(ev)
     }
@@ -275,6 +283,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
                 let coalesced = event?.coalescedTouches(for: touch) ?? []
                 let samples = coalesced.isEmpty ? [touch] : coalesced
+                let modifiers = pencilModifierBits(for: event, includePressurePercent: true)
                 for (idx, sample) in samples.enumerated() {
                     let pt = sample.preciseLocation(in: self)
                     let norm = normalize(point: pt)
@@ -303,7 +312,8 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                         hoverZ: 0,
                         state: sampleState,
                         buttons: isEraserToggled ? (1 << 1) : 0,
-                        actionCode: 0
+                        actionCode: 0,
+                        modifiers: modifiers
                     )
                     penInContact = sampleState == 1 || sampleState == 2
                     let updateID = (sampleState != 3 &&

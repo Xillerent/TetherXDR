@@ -1,8 +1,10 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 #include "tetherxdr_protocol.h"
@@ -19,6 +21,7 @@ public:
 
     void SetTargetMonitorRect(const RECT& monitorRect);
     void InjectPenEvent(const PenEventPayload& ev);
+    void ValidateActiveInputTarget();
     void InjectTouchBatch(const std::vector<TouchPoint>& points);
 
     bool IsPenDeviceReady() const { return pen_device_ != nullptr; }
@@ -27,6 +30,17 @@ public:
     void RecreateDevices();
 
 private:
+    HWND ForegroundZBrushWindow() const;
+    bool SendZBrushMouseEvent(POINT screenPosition, DWORD mouseFlags);
+    void CancelZBrushMaskStroke();
+    void CancelZBrushPressureStroke();
+    void ClearZBrushPressureScope();
+    bool IsPointInsideWindow(HWND window, POINT screenPosition) const;
+    void RefreshPenDeviceAfterZBrush();
+    void TraceZBrushPressure(const std::string& event) const;
+    bool SendSyntheticControl(bool down);
+    void ReleaseSyntheticControl();
+    void TraceZBrushMask(const char* event) const;
     void ExecuteCustomPenAction(PenActionCode action, LONG screenX, LONG screenY);
     void SendKeyChord(WORD vkModifier, WORD vkKey);
     POINT SyntheticPointerPosition(float x, float y, POINT virtualOrigin) const;
@@ -38,6 +52,22 @@ private:
     RECT target_rect_{0, 0, 2420, 1668};
     bool pen_in_contact_ = false;
     bool pen_in_range_ = false;
+    bool zbrush_mask_stroke_ = false;
+    bool zbrush_mask_mode_enabled_ = false;
+    bool zbrush_cleanup_pending_ = false;
+    std::atomic<bool> zbrush_focus_watch_{false};
+    bool zbrush_refresh_pen_pending_ = false;
+    bool zbrush_mouse_down_ = false;
+    bool zbrush_local_ctrl_ = false;
+    bool synthetic_ctrl_down_ = false;
+    HWND zbrush_mask_window_ = nullptr;
+    POINT last_zbrush_screen_position_{};
+    bool zbrush_pressure_scope_active_ = false;
+    HWND zbrush_pressure_window_ = nullptr;
+    uint16_t zbrush_pressure_strength_percent_ = kPenPressureStrengthDefault;
+    uint16_t global_pressure_strength_percent_ = kPenGlobalPressureStrengthDefault;
+    float zbrush_pressure_peak_raw_ = 0.0f;
+    float zbrush_pressure_peak_scaled_ = 0.0f;
     std::mutex state_mu_;
     POINTER_TYPE_INFO last_pen_info_{};
     std::unordered_map<uint32_t, POINTER_TYPE_INFO> active_touch_pointers_;

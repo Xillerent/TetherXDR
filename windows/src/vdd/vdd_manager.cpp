@@ -6,9 +6,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <sstream>
+#include <limits>
 #include <thread>
 #include <chrono>
 
@@ -17,8 +15,6 @@
 namespace tetherxdr {
 
 static constexpr const wchar_t* kVddPipeName = L"\\\\.\\pipe\\MTTVirtualDisplayPipe";
-static constexpr const wchar_t* kVddRegistryPath = L"SOFTWARE\\MikeTheTech\\VirtualDisplayDriver";
-static constexpr const wchar_t* kDefaultVddPath = L"C:\\VirtualDisplayDriver";
 
 static bool EqualOrdinalInsensitive(const std::wstring& a, const std::wstring& b) {
     return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(),
@@ -61,7 +57,7 @@ static std::vector<std::wstring> FindMttVddHardwareIds() {
 }
 
 VddManager::~VddManager() {
-    if (vdd_activated_by_us_ || virtual_mode_changed_by_us_ || vdd_attached_by_us_ || mirror_topology_changed_) {
+    if (session_display_owned_ || mirror_topology_changed_) {
         DeactivateVirtualDisplay();
     }
 }
@@ -166,42 +162,148 @@ bool VddManager::PingPipe() const {
     return SendPipeCommand(L"PING", &resp) && EqualOrdinalInsensitive(resp, L"PONG");
 }
 
-bool VddManager::ReadConfiguredMonitorCount(int& monitorCount) const {
-    std::wstring vddPath = kDefaultVddPath;
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kVddRegistryPath, 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
-        wchar_t value[1024]{};
-        DWORD bytes = sizeof(value);
-        DWORD type = 0;
-        if (RegQueryValueExW(key, L"VDDPATH", nullptr, &type, reinterpret_cast<BYTE*>(value), &bytes) == ERROR_SUCCESS &&
-            type == REG_SZ && value[0] != L'\0') {
-            vddPath = value;
-        }
-        RegCloseKey(key);
-    }
-
-    std::ifstream file(std::filesystem::path(vddPath) / L"vdd_settings.xml", std::ios::binary);
-    if (!file) return false;
-    std::string xml((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    const size_t open = xml.find("<count>");
-    if (open == std::string::npos) return false;
-    const size_t valueStart = open + 7;
-    const size_t close = xml.find("</count>", valueStart);
-    if (close == std::string::npos) return false;
-
-    try {
-        size_t consumed = 0;
-        const int parsed = std::stoi(xml.substr(valueStart, close - valueStart), &consumed);
-        if (parsed < 0 || consumed == 0) return false;
-        monitorCount = parsed;
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
 MonitorTargetInfo VddManager::FindVirtualMonitor() const {
     return FindVirtualMonitor(true);
+}
+
+bool VddManager::RefreshVirtualMonitorRect(const std::wstring& deviceName, RECT& outRect) const {
+    if (deviceName.empty()) return false;
+    outRect = {};
+    struct SearchContext {
+        const std::wstring* deviceName;
+        RECT* rect;
+        bool found = false;
+    } context{&deviceName, &outRect, false};
+
+    const auto callback = [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+        auto* context = reinterpret_cast<SearchContext*>(data);
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(monitor, &info) ||
+            CompareStringOrdinal(info.szDevice, -1, context->deviceName->c_str(), -1, TRUE) != CSTR_EQUAL) {
+            return TRUE;
+        }
+        *context->rect = info.rcMonitor;
+        context->found = true;
+        return TRUE;
+    };
+
+    return EnumDisplayMonitors(nullptr, nullptr, callback, reinterpret_cast<LPARAM>(&context)) != FALSE &&
+           context.found;
+}
+
+bool VddManager::ApplyVirtualDisplayPlacement(VirtualDisplayPlacement placement,
+                                              const std::wstring& deviceName,
+                                              const POINT* rememberedPosition,
+                                              POINT* appliedPosition) {
+    if (appliedPosition) *appliedPosition = {};
+    if (placement == VirtualDisplayPlacement::WindowsManaged) {
+        DEVMODEW current{};
+        current.dmSize = sizeof(current);
+        if (EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &current) && appliedPosition) {
+            *appliedPosition = {current.dmPosition.x, current.dmPosition.y};
+        }
+        return true;
+    }
+    if (deviceName.empty() ||
+        (placement == VirtualDisplayPlacement::Remember && rememberedPosition == nullptr)) return false;
+
+    DEVMODEW virtualMode{};
+    virtualMode.dmSize = sizeof(virtualMode);
+    if (!EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &virtualMode) ||
+        virtualMode.dmPelsWidth == 0 || virtualMode.dmPelsHeight == 0) return false;
+
+    POINT target{};
+    if (placement == VirtualDisplayPlacement::Remember) {
+        target = *rememberedPosition;
+    } else if (placement == VirtualDisplayPlacement::LeftOfPrimary) {
+        struct PrimaryContext { RECT rect{}; bool found = false; } primary;
+        const auto callback = [](HMONITOR monitor, HDC, LPRECT, LPARAM data) -> BOOL {
+            auto* context = reinterpret_cast<PrimaryContext*>(data);
+            MONITORINFO info{};
+            info.cbSize = sizeof(info);
+            if (GetMonitorInfoW(monitor, &info) && (info.dwFlags & MONITORINFOF_PRIMARY)) {
+                context->rect = info.rcMonitor;
+                context->found = true;
+                return FALSE;
+            }
+            return TRUE;
+        };
+        EnumDisplayMonitors(nullptr, nullptr, callback, reinterpret_cast<LPARAM>(&primary));
+        if (!primary.found) return false;
+        const int64_t left = static_cast<int64_t>(primary.rect.left) - virtualMode.dmPelsWidth;
+        if (left < std::numeric_limits<LONG>::min() || left > std::numeric_limits<LONG>::max()) return false;
+        target.x = static_cast<LONG>(left);
+        target.y = primary.rect.top;
+    } else {
+        return false;
+    }
+
+    // Reject clone/mirror state before making a position-only change, and never overlap another
+    // attached output. This avoids silently changing a mirrored topology or stranding a display.
+    std::vector<RECT> occupied;
+    for (DWORD index = 0;; ++index) {
+        DISPLAY_DEVICEW display{};
+        display.cb = sizeof(display);
+        if (!EnumDisplayDevicesW(nullptr, index, &display, 0)) break;
+        if ((display.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 ||
+            EqualOrdinalInsensitive(display.DeviceName, deviceName)) continue;
+        DEVMODEW other{};
+        other.dmSize = sizeof(other);
+        if (!EnumDisplaySettingsW(display.DeviceName, ENUM_CURRENT_SETTINGS, &other)) return false;
+        const int64_t currentRight = static_cast<int64_t>(virtualMode.dmPosition.x) + virtualMode.dmPelsWidth;
+        const int64_t currentBottom = static_cast<int64_t>(virtualMode.dmPosition.y) + virtualMode.dmPelsHeight;
+        const bool currentlyMirrored = virtualMode.dmPosition.x <
+                static_cast<int64_t>(other.dmPosition.x) + other.dmPelsWidth &&
+            other.dmPosition.x < currentRight && virtualMode.dmPosition.y <
+                static_cast<int64_t>(other.dmPosition.y) + other.dmPelsHeight &&
+            other.dmPosition.y < currentBottom;
+        if (currentlyMirrored) {
+            TXDR_LOG_WARN("Rejected virtual display placement while the output overlaps another display (mirror/clone topology).");
+            return false;
+        }
+        occupied.push_back({other.dmPosition.x, other.dmPosition.y,
+            static_cast<LONG>(static_cast<int64_t>(other.dmPosition.x) + other.dmPelsWidth),
+            static_cast<LONG>(static_cast<int64_t>(other.dmPosition.y) + other.dmPelsHeight)});
+    }
+    for (;;) {
+        const int64_t right = static_cast<int64_t>(target.x) + virtualMode.dmPelsWidth;
+        const int64_t bottom = static_cast<int64_t>(target.y) + virtualMode.dmPelsHeight;
+        if (right > std::numeric_limits<LONG>::max() || bottom > std::numeric_limits<LONG>::max()) return false;
+        const auto overlap = std::find_if(occupied.begin(), occupied.end(), [&](const RECT& existing) {
+            return existing.left < right && target.x < existing.right && existing.top < bottom && target.y < existing.bottom;
+        });
+        if (overlap == occupied.end()) break;
+        if (placement != VirtualDisplayPlacement::LeftOfPrimary) {
+            TXDR_LOG_WARN("Rejected virtual display placement because it would overlap another attached display.");
+            return false;
+        }
+        // Keep physical monitors stationary by placing the virtual screen past an occupied left slot.
+        const int64_t left = static_cast<int64_t>(overlap->left) - virtualMode.dmPelsWidth;
+        if (left < std::numeric_limits<LONG>::min()) return false;
+        target.x = static_cast<LONG>(left);
+    }
+
+    if (virtualMode.dmPosition.x == target.x && virtualMode.dmPosition.y == target.y) {
+        if (appliedPosition) *appliedPosition = target;
+        return true;
+    }
+    virtualMode.dmPosition.x = target.x;
+    virtualMode.dmPosition.y = target.y;
+    virtualMode.dmFields = DM_POSITION;
+    const LONG result = ChangeDisplaySettingsExW(deviceName.c_str(), &virtualMode, nullptr, 0, nullptr);
+    if (result != DISP_CHANGE_SUCCESSFUL) {
+        TXDR_LOG_WARN("Could not apply virtual display position: " + std::to_string(result));
+        return false;
+    }
+    RECT actual{};
+    if (!RefreshVirtualMonitorRect(deviceName, actual) || actual.left != target.x || actual.top != target.y) {
+        TXDR_LOG_WARN("Windows did not move the virtual display to the requested desktop coordinates.");
+        return false;
+    }
+    if (appliedPosition) *appliedPosition = target;
+    TXDR_LOG_INFO("Virtual display positioned at (" + std::to_string(actual.left) + ", " + std::to_string(actual.top) + ").");
+    return true;
 }
 
 MonitorTargetInfo VddManager::FindVirtualMonitor(bool requireAttached) const {
@@ -251,21 +353,7 @@ MonitorTargetInfo VddManager::FindVirtualMonitor(bool requireAttached) const {
 bool VddManager::SetDisplayModeWin32(const std::wstring& deviceName, uint16_t width, uint16_t height, uint16_t hz) {
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
-    bool savedModeValid = EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm) != FALSE;
-    if (!savedModeValid) {
-        dm = {};
-        dm.dmSize = sizeof(dm);
-        savedModeValid = EnumDisplaySettingsW(deviceName.c_str(), ENUM_REGISTRY_SETTINGS, &dm) != FALSE;
-    }
-    if (!virtual_mode_changed_by_us_) {
-        if (!savedModeValid && saved_vdd_was_attached_) return false;
-        if (saved_vdd_was_attached_) {
-            saved_vdd_mode_ = dm;
-            saved_vdd_mode_valid_ = savedModeValid;
-        }
-        if (saved_vdd_device_name_.empty()) saved_vdd_device_name_ = deviceName;
-        virtual_mode_changed_by_us_ = true;
-    }
+    if (!EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &dm)) return false;
 
     // Place only the MttVDD output. Disconnected internal panels stay disconnected.
     LONG rightMost = 0;
@@ -291,7 +379,6 @@ bool VddManager::SetDisplayModeWin32(const std::wstring& deviceName, uint16_t wi
     // Apply only this display's current-session mode. Do not request a global EXTEND/CLONE topology.
     LONG res = ChangeDisplaySettingsExW(deviceName.c_str(), &dm, nullptr, 0, nullptr);
     if (res == DISP_CHANGE_SUCCESSFUL) {
-        applied_vdd_mode_ = dm;
         TXDR_LOG_INFO("Applied virtual display mode: " + std::to_string(width) + "x" +
                       std::to_string(height) + "@" + std::to_string(hz) + "Hz");
         return true;
@@ -369,19 +456,10 @@ bool VddManager::AttachVirtualDisplayPath(const std::wstring& deviceName) {
         TXDR_LOG_WARN("Windows could not attach the MttVDD-only CCD path: " + std::to_string(result));
         return false;
     }
-    vdd_attached_by_us_ = true;
-    saved_vdd_device_name_ = deviceName;
-    saved_vdd_was_attached_ = false;
-    original_attachment_known_ = true;
-    DEVMODEW activeMode{};
-    activeMode.dmSize = sizeof(activeMode);
-    if (EnumDisplaySettingsW(deviceName.c_str(), ENUM_CURRENT_SETTINGS, &activeMode)) {
-        applied_vdd_mode_ = activeMode;
-    }
     return true;
 }
 
-bool VddManager::DetachVirtualDisplayPath(const std::wstring& deviceName) const {
+bool VddManager::SaveDetachedTopology(const std::wstring& deviceName) const {
     std::vector<DISPLAYCONFIG_PATH_INFO> paths;
     std::vector<DISPLAYCONFIG_MODE_INFO> modes;
     if (!CaptureDisplayConfig(paths, modes)) return false;
@@ -389,7 +467,6 @@ bool VddManager::DetachVirtualDisplayPath(const std::wstring& deviceName) const 
     std::vector<DISPLAYCONFIG_PATH_INFO> remainingPaths;
     std::vector<DISPLAYCONFIG_MODE_INFO> remainingModes;
     std::vector<UINT32> remap(modes.size(), DISPLAYCONFIG_PATH_MODE_IDX_INVALID);
-    bool removedVdd = false;
     auto remapMode = [&](UINT32& index) {
         if (index == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || index >= modes.size()) return;
         if (remap[index] == DISPLAYCONFIG_PATH_MODE_IDX_INVALID) {
@@ -412,23 +489,25 @@ bool VddManager::DetachVirtualDisplayPath(const std::wstring& deviceName) const 
         target.header.adapterId = path.targetInfo.adapterId;
         target.header.id = path.targetInfo.id;
         const LONG targetResult = DisplayConfigGetDeviceInfo(&target.header);
-        const bool isVddSource = nameResult == ERROR_SUCCESS && targetResult == ERROR_SUCCESS &&
-            EqualOrdinalInsensitive(source.viewGdiDeviceName, deviceName) &&
-            (ContainsOrdinalInsensitive(target.monitorFriendlyDeviceName, L"MTT") ||
-             ContainsOrdinalInsensitive(target.monitorDevicePath, L"MTT"));
-        if (isVddSource) {
-            removedVdd = true;
-            continue;
-        }
+        const bool isVddSource = nameResult == ERROR_SUCCESS &&
+            EqualOrdinalInsensitive(source.viewGdiDeviceName, deviceName);
+        const bool isVddTarget = targetResult == ERROR_SUCCESS &&
+            (EqualOrdinalInsensitive(target.monitorFriendlyDeviceName, L"VDD by MTT") ||
+             ContainsOrdinalInsensitive(target.monitorDevicePath, L"MTTVDD"));
+        if (isVddSource && isVddTarget) continue;
+        // If a known MttVDD source cannot be resolved, never save it as an active path.
+        if (isVddSource) return false;
         remapMode(path.sourceInfo.modeInfoIdx);
         remapMode(path.targetInfo.modeInfoIdx);
         remainingPaths.push_back(path);
     }
 
-    if (!removedVdd || remainingPaths.empty()) return false;
+    if (remainingPaths.empty()) return false;
+    // Keep a physical-only configuration in the CCD database. Attach and mode changes
+    // during a stream are temporary, so they cannot become the next boot topology.
     const LONG result = SetDisplayConfig(static_cast<UINT32>(remainingPaths.size()), remainingPaths.data(),
         static_cast<UINT32>(remainingModes.size()), remainingModes.data(),
-        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES);
+        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE);
     if (result != ERROR_SUCCESS) {
         TXDR_LOG_WARN("Could not detach only the MttVDD display path: " + std::to_string(result));
         return false;
@@ -490,69 +569,19 @@ bool VddManager::RestoreMirrorTopologyIfUnchanged() {
 
 bool VddManager::ActivateVirtualDisplay(const AppConfig& cfg, MonitorTargetInfo& outTarget) {
     outTarget = {};
-    auto existing = FindVirtualMonitor();
-    if (!existing.found) {
-        if (!IsDriverInstalled()) {
-            TXDR_LOG_WARN("The exact MttVDD device is unavailable; refusing primary-display fallback.");
-            return false;
-        }
+    if (!session_display_owned_ && !EnsureVirtualDisplayDetached()) return false;
 
-        std::wstring instanceId;
-        DWORD problemCode = 0;
-        if (GetDriverDeviceInfo(instanceId, problemCode) && problemCode != 0) {
-            TXDR_LOG_WARN("MttVDD PnP device " + std::string(instanceId.begin(), instanceId.end()) +
-                          " has problem code " + std::to_string(problemCode) + "; refusing reload and physical-display fallback.");
-            return false;
-        }
-
-        if (!ReadConfiguredMonitorCount(original_monitor_count_)) {
-            TXDR_LOG_WARN("Cannot read the configured MttVDD display count; refusing activation because its prior setting cannot be restored safely.");
-            return false;
-        }
-
-        // A positive configured count means an output already exists. Reissuing this
-        // command reloads the driver and can crash MttVDD when Windows has detached it.
-        if (original_monitor_count_ > 0) {
-            existing = FindVirtualMonitor(false);
-            if (!existing.found) {
-                TXDR_LOG_WARN("MttVDD is configured with an existing output but Windows exposes no target device; refusing SETDISPLAYCOUNT reload and physical-display fallback.");
-                original_monitor_count_ = -1;
-                return false;
-            }
-        } else {
-            if (!IsPipeWritable()) {
-                TXDR_LOG_WARN("The exact MttVDD command pipe is unavailable; refusing primary-display fallback.");
-                original_monitor_count_ = -1;
-                return false;
-            }
-            // SETDISPLAYCOUNT also invokes the official driver's RELOAD_DRIVER path.
-            if (!SendPipeCommand(L"SETDISPLAYCOUNT 1")) {
-                TXDR_LOG_WARN("MttVDD rejected the display-count command before activation.");
-                original_monitor_count_ = -1;
-                return false;
-            }
-            vdd_activated_by_us_ = true;
-        }
-
-        if (!existing.found) {
-            // Wait for the driver to publish the new output only when we created one.
-            for (int attempt = 0; attempt < 30; ++attempt) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                existing = FindVirtualMonitor(false);
-                if (existing.found) break;
-            }
-        }
-    }
-
-    if (!existing.found) {
-        TXDR_LOG_WARN("MttVDD did not publish a virtual output after the display-count request.");
-        DeactivateVirtualDisplay();
-        outTarget = {};
+    const auto target = FindVirtualMonitor(false);
+    if (!target.found) {
+        TXDR_LOG_WARN("No output from the exact MttVDD device is available for this session.");
         return false;
     }
 
+    // Keep the installed monitor available for CCD to attach. MttVDD 25.7.23
+    // maps count zero to one on startup, and changing the count reloads the driver.
+    session_display_owned_ = true;
     if (!ApplyDisplayMode(cfg, outTarget)) {
-        TXDR_LOG_WARN("MttVDD mode/topology activation failed; reverting changes made by this attempt.");
+        TXDR_LOG_WARN("MttVDD activation failed; removing the session display.");
         DeactivateVirtualDisplay();
         outTarget = {};
         return false;
@@ -561,25 +590,15 @@ bool VddManager::ActivateVirtualDisplay(const AppConfig& cfg, MonitorTargetInfo&
 }
 
 bool VddManager::ApplyDisplayMode(const AppConfig& cfg, MonitorTargetInfo& outTarget) {
-    auto mon = FindVirtualMonitor(false);
-    if (!mon.found) return false;
-    if (!original_attachment_known_) {
-        saved_vdd_device_name_ = mon.device_name;
-        saved_vdd_was_attached_ = FindVirtualMonitor().found;
-        original_attachment_known_ = true;
-    }
+    if (!RestoreMirrorTopologyIfUnchanged()) return false;
 
-    if (!FindVirtualMonitor().found) {
-        if (!AttachVirtualDisplayPath(mon.device_name)) return false;
+    auto mon = FindVirtualMonitor();
+    if (!mon.found) {
+        mon = FindVirtualMonitor(false);
+        if (!mon.found || !AttachVirtualDisplayPath(mon.device_name)) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
         mon = FindVirtualMonitor();
         if (!mon.found) return false;
-        applied_vdd_mode_ = {};
-        applied_vdd_mode_.dmPelsWidth = mon.width;
-        applied_vdd_mode_.dmPelsHeight = mon.height;
-        applied_vdd_mode_.dmDisplayFrequency = mon.refresh_hz;
-        applied_vdd_mode_.dmPosition.x = mon.desktop_rect.left;
-        applied_vdd_mode_.dmPosition.y = mon.desktop_rect.top;
     }
 
     if (!cfg.mirror_mode && (mon.width != cfg.width || mon.height != cfg.height || mon.refresh_hz != cfg.refresh_hz)) {
@@ -601,96 +620,36 @@ bool VddManager::ApplyDisplayMode(const AppConfig& cfg, MonitorTargetInfo& outTa
         if (!mon.found) return false;
     }
     outTarget = mon;
-    return mon.found;
+    return true;
 }
 
 bool VddManager::DeactivateVirtualDisplay() {
-    bool ok = true;
-    if (!RestoreMirrorTopologyIfUnchanged()) ok = false;
-    if ((virtual_mode_changed_by_us_ || vdd_attached_by_us_) && !RestoreVirtualDisplayMode()) ok = false;
-    if (vdd_activated_by_us_) {
-        if (original_monitor_count_ < 0 || !IsPipeWritable() ||
-            !SendPipeCommand(L"SETDISPLAYCOUNT " + std::to_wstring(original_monitor_count_))) {
-            TXDR_LOG_WARN("Failed to restore the original MttVDD display count.");
-            ok = false;
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        }
-    }
-
-    if (ok) {
-        TXDR_LOG_INFO("Restored MttVDD settings without overwriting the current Windows display topology.");
-        vdd_activated_by_us_ = false;
-        original_monitor_count_ = -1;
-    }
-    return ok;
+    if (!session_display_owned_ && !mirror_topology_changed_) return true;
+    const bool restored = RestoreMirrorTopologyIfUnchanged();
+    return EnsureVirtualDisplayDetached() && restored;
 }
 
-bool VddManager::RestoreVirtualDisplayMode() {
-    DEVMODEW current{};
-    current.dmSize = sizeof(current);
-    if (!EnumDisplaySettingsW(saved_vdd_device_name_.c_str(), ENUM_CURRENT_SETTINGS, &current)) {
-        // The device may already have been removed by restoring a driver count of zero.
-        virtual_mode_changed_by_us_ = false;
-        vdd_attached_by_us_ = false;
-        original_attachment_known_ = false;
-        saved_vdd_device_name_.clear();
-        saved_vdd_mode_valid_ = false;
-        return true;
+bool VddManager::EnsureVirtualDisplayDetached(bool requireTarget) {
+    const auto target = FindVirtualMonitor(false);
+    if (!target.found) {
+        session_display_owned_ = false;
+        detached_topology_saved_ = false;
+        return !requireTarget;
     }
-    const bool stillOurMode = current.dmPelsWidth == applied_vdd_mode_.dmPelsWidth &&
-        current.dmPelsHeight == applied_vdd_mode_.dmPelsHeight &&
-        current.dmDisplayFrequency == applied_vdd_mode_.dmDisplayFrequency &&
-        current.dmPosition.x == applied_vdd_mode_.dmPosition.x &&
-        current.dmPosition.y == applied_vdd_mode_.dmPosition.y;
-    if (stillOurMode) {
-        DEVMODEW restore{};
-        restore.dmSize = sizeof(restore);
-        if (saved_vdd_was_attached_) {
-            if (!saved_vdd_mode_valid_) return false;
-            restore = saved_vdd_mode_;
-            restore.dmSize = sizeof(restore);
-        } else {
-            // The output was detached before TetherXDR enabled it. Remove only its
-            // active CCD path while retaining every currently active non-VDD path.
-            const bool detached = DetachVirtualDisplayPath(saved_vdd_device_name_);
-            if (detached) {
-                virtual_mode_changed_by_us_ = false;
-                vdd_attached_by_us_ = false;
-                original_attachment_known_ = false;
-                saved_vdd_device_name_.clear();
-                saved_vdd_was_attached_ = false;
-                saved_vdd_mode_valid_ = false;
-                return true;
-            }
-            if (!FindVirtualMonitor().found) {
-                // It may already have been detached by a later user change.
-                virtual_mode_changed_by_us_ = false;
-                vdd_attached_by_us_ = false;
-                original_attachment_known_ = false;
-                saved_vdd_device_name_.clear();
-                saved_vdd_was_attached_ = false;
-                saved_vdd_mode_valid_ = false;
-                return true;
-            }
-            TXDR_LOG_WARN("Could not safely restore the previously detached MttVDD output.");
-            return false;
+    if (!session_display_owned_ && detached_topology_saved_ && !FindVirtualMonitor().found) return true;
+
+    if (!SaveDetachedTopology(target.device_name)) return false;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (!FindVirtualMonitor().found) {
+            session_display_owned_ = false;
+            detached_topology_saved_ = true;
+            TXDR_LOG_INFO("Saved the Windows display topology with MttVDD disconnected.");
+            return true;
         }
-        LONG res = ChangeDisplaySettingsExW(saved_vdd_device_name_.c_str(), &restore, nullptr, 0, nullptr);
-        if (res != DISP_CHANGE_SUCCESSFUL) {
-            TXDR_LOG_WARN("Failed to restore the prior MttVDD attachment/mode: " + std::to_string(res));
-            return false;
-        }
-    } else {
-        TXDR_LOG_INFO("MttVDD mode changed after TetherXDR activation; preserving the user's later change.");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    virtual_mode_changed_by_us_ = false;
-    vdd_attached_by_us_ = false;
-    original_attachment_known_ = false;
-    saved_vdd_was_attached_ = false;
-    saved_vdd_mode_valid_ = false;
-    saved_vdd_device_name_.clear();
-    return true;
+    TXDR_LOG_WARN("MttVDD remained active after saving the detached Windows display topology.");
+    return false;
 }
 
 } // namespace tetherxdr

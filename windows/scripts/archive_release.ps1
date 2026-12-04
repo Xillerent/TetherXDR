@@ -33,6 +33,8 @@ New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 $tempZip = Join-Path $binDir ("pending-" + [guid]::NewGuid() + ".zip")
 try {
     $items = @("TetherXDR.exe", "ui", "docs", "vdd") | ForEach-Object { Join-Path $winRelease $_ }
+    $relayDir = Join-Path $winRelease "relay"
+    if (Test-Path -LiteralPath $relayDir -PathType Container) { $items += $relayDir }
     Compress-Archive -LiteralPath $items -DestinationPath $tempZip
     [IO.File]::Move($tempZip, $winZip)
 } finally {

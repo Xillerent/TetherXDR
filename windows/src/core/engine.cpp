@@ -10,10 +10,18 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <thread>
 
 namespace {
 using SteadyClock = std::chrono::steady_clock;
+constexpr auto kUserDisplaySettings = L"Software\\TetherXDR";
+
+bool WirelessSizeMatchesSession(const tetherxdr::WirelessProfilePayload& profile, uint16_t nativeWidth, uint16_t nativeHeight) {
+    return (profile.width == 1920 && profile.height == 1080) ||
+           (profile.width == 2560 && profile.height == 1440) ||
+           (profile.width == nativeWidth && profile.height == nativeHeight);
+}
 
 class FrameDeadlineWaiter {
 public:
@@ -56,6 +64,17 @@ private:
 namespace tetherxdr {
 
 TetherEngine::TetherEngine() {
+    DWORD placement = 0;
+    DWORD size = sizeof(placement);
+    if (RegGetValueW(HKEY_CURRENT_USER, kUserDisplaySettings, L"DisplayPlacement", RRF_RT_REG_DWORD,
+                     nullptr, &placement, &size) == ERROR_SUCCESS && placement <= static_cast<DWORD>(VirtualDisplayPlacement::LeftOfPrimary)) {
+        config_.display_placement = static_cast<VirtualDisplayPlacement>(placement);
+    }
+    RECT saved{};
+    size = sizeof(saved);
+    if (RegGetValueW(HKEY_CURRENT_USER, kUserDisplaySettings, L"DisplayRect", RRF_RT_REG_BINARY,
+                     nullptr, &saved, &size) == ERROR_SUCCESS && size == sizeof(saved) &&
+        saved.left < saved.right && saved.top < saved.bottom) remembered_display_rect_ = saved;
     transport_.SetPacketCallback([this](const PacketHeader& hdr, const std::vector<uint8_t>& payload) {
         HandleIncomingPacket(hdr, payload);
     });
@@ -92,9 +111,11 @@ void TetherEngine::Stop() {
         worker_thread_.join();
     }
     transport_.Disconnect();
+    transport_.StopWireless();
     StopStreamingPipeline();
     input_.Shutdown();
     vdd_.DeactivateVirtualDisplay();
+    if (GetConfig().auto_vdd_manage) vdd_.EnsureVirtualDisplayDetached();
 }
 
 AppConfig TetherEngine::GetConfig() {
@@ -111,14 +132,22 @@ void TetherEngine::UpdateConfig(const AppConfig& newCfg) {
             input_.ResetActivePointers();
         }
         if (prev.transport_mode != newCfg.transport_mode || prev.tcp_port != newCfg.tcp_port ||
-            prev.wired_nic_ip != newCfg.wired_nic_ip) {
+            prev.wired_nic_ip != newCfg.wired_nic_ip ||
+            prev.wireless_pairing_key != newCfg.wireless_pairing_key || prev.wireless_relay != newCfg.wireless_relay) {
             reconnect_requested_.store(true);
         }
         if (prev.width != newCfg.width || prev.height != newCfg.height || prev.refresh_hz != newCfg.refresh_hz ||
             prev.codec != newCfg.codec || prev.chroma_mode != newCfg.chroma_mode || prev.color_space != newCfg.color_space ||
             prev.bitrate_mbps != newCfg.bitrate_mbps || prev.audio_enabled != newCfg.audio_enabled ||
-            prev.mirror_mode != newCfg.mirror_mode || prev.auto_vdd_manage != newCfg.auto_vdd_manage) {
+            prev.mirror_mode != newCfg.mirror_mode || prev.auto_vdd_manage != newCfg.auto_vdd_manage ||
+            prev.display_placement != newCfg.display_placement) {
             reconfig_requested_.store(true);
+        }
+        if (prev.display_placement != newCfg.display_placement) {
+            const auto placement = static_cast<DWORD>(newCfg.display_placement);
+            if (RegSetKeyValueW(HKEY_CURRENT_USER, kUserDisplaySettings, L"DisplayPlacement", REG_DWORD,
+                                &placement, sizeof(placement)) != ERROR_SUCCESS)
+                TXDR_LOG_WARN("Could not save the virtual display placement preference.");
         }
         config_ = newCfg;
     }
@@ -159,16 +188,51 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
                          type == PacketType::InputReset;
     if (isInput) {
         if (!input_target_ready_.load() || !transport_.IsConnected() || suspended_or_locked_.load()) return;
-    } else if (type != PacketType::HelloReq && !streaming_active_.load()) {
+    } else if (type != PacketType::HelloReq && type != PacketType::HostDisconnectReq &&
+               type != PacketType::WirelessProfile && !streaming_active_.load()) {
         return;
     }
     static const bool traceInput = GetEnvironmentVariableW(L"TETHERXDR_INPUT_TRACE", nullptr, 0) != 0;
     switch (type) {
+    case PacketType::WirelessPairingReq: {
+        if (transport_.ActiveType() != ActiveTransport::Usb || !payload.empty()) break;
+        const auto cfg = GetConfig();
+        WirelessPairingInfoPayload pairing{};
+        if (cfg.wireless_pairing_key.size() == sizeof(pairing.key)) {
+            std::memcpy(pairing.key, cfg.wireless_pairing_key.data(), sizeof(pairing.key));
+            const auto addresses = WirelessHostAddresses();
+            if (!addresses.empty()) std::memcpy(pairing.direct_address, addresses.front().data(), addresses.front().size());
+            std::memcpy(pairing.relay_address, cfg.wireless_relay.data(),
+                        std::min(cfg.wireless_relay.size(), sizeof(pairing.relay_address) - 1));
+        }
+        transport_.SendPacket(PacketType::WirelessPairingInfo, &pairing, sizeof(pairing));
+        break;
+    }
+    case PacketType::WirelessProfile: {
+        if (!transport_.IsWireless() || payload.size() != sizeof(WirelessProfilePayload)) break;
+        WirelessProfilePayload requested;
+        std::memcpy(&requested, payload.data(), sizeof(requested));
+        if (!IsValidWirelessProfile(requested)) break;
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        if (hello_received_.load() && !WirelessSizeMatchesSession(requested, session_native_width_, session_native_height_)) break;
+        if (wireless_profile_ != requested) {
+            wireless_profile_ = requested;
+            reconfig_requested_.store(true);
+        }
+        break;
+    }
     case PacketType::HelloReq: {
-        if (payload.size() >= sizeof(HelloReqPayload)) {
+        if (payload.size() >= sizeof(HelloReqPayload) && !hello_received_.load()) {
             HelloReqPayload req{};
             std::memcpy(&req, payload.data(), sizeof(req));
             req.device_name[63] = '\0';
+            if (transport_.IsWireless()) {
+                std::lock_guard<std::mutex> lk(cfg_mu_);
+                session_native_width_ = req.native_width;
+                session_native_height_ = req.native_height;
+                if (!WirelessSizeMatchesSession(wireless_profile_, session_native_width_, session_native_height_))
+                    wireless_profile_ = {};
+            }
             TXDR_LOG_INFO(std::string("iPad handshake received: ") + req.device_name +
                           " (" + std::to_string(req.native_width) + "x" + std::to_string(req.native_height) +
                           "@" + std::to_string(req.max_refresh_hz) + "Hz)");
@@ -186,6 +250,13 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
 
     case PacketType::ClientBackground:
         if (payload.empty()) client_backgrounded_.store(true);
+        break;
+
+    case PacketType::HostDisconnectReq:
+        if (payload.empty() && hello_received_.load()) {
+            input_target_ready_.store(false);
+            host_disconnect_requested_.store(true);
+        }
         break;
 
     case PacketType::KeyframeReq:
@@ -312,16 +383,24 @@ void TetherEngine::HandleClientDisconnected() {
 }
 
 TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& cfg, bool reuseDisplay) {
+    const bool chooseCurrentPosition = streaming_active_.load() && cfg.display_placement == VirtualDisplayPlacement::Remember &&
+                                       last_applied_display_placement_ != VirtualDisplayPlacement::Remember;
+    if (chooseCurrentPosition && active_monitor_.found) {
+        RECT current{};
+        if (vdd_.RefreshVirtualMonitorRect(active_monitor_.device_name, current)) RememberDisplayRect(current);
+    }
     StopStreamingPipeline();
 
+    auto displayConfig = cfg;
+    if (cfg.wireless_session) displayConfig.refresh_hz = cfg.refresh_hz > 60 ? 120 : 60;
     active_monitor_ = reuseDisplay ? vdd_.FindVirtualMonitor() : MonitorTargetInfo{};
     if (active_monitor_.found && !cfg.mirror_mode &&
         (active_monitor_.width != cfg.width || active_monitor_.height != cfg.height ||
-         active_monitor_.refresh_hz != cfg.refresh_hz)) {
+         active_monitor_.refresh_hz != displayConfig.refresh_hz)) {
         active_monitor_ = {};
     }
     if (!active_monitor_.found && cfg.auto_vdd_manage) {
-        if (!vdd_.ActivateVirtualDisplay(cfg, active_monitor_)) {
+        if (!vdd_.ActivateVirtualDisplay(displayConfig, active_monitor_)) {
             input_target_ready_.store(false);
             input_.ResetActivePointers();
             TXDR_LOG_ERR("Failed to locate/activate display target.");
@@ -337,6 +416,8 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
         }
     }
 
+    last_applied_display_placement_ = cfg.display_placement;
+    if (!cfg.mirror_mode) ApplyPreferredDisplayPlacement(cfg.display_placement);
     input_.SetTargetMonitorRect(active_monitor_.desktop_rect);
     // Keep an established input target usable while only video capture or encoding recovers.
     input_target_ready_.store(transport_.IsConnected());
@@ -381,6 +462,38 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
     return SetupResult::Ready;
 }
 
+void TetherEngine::RememberDisplayRect(const RECT& rect) {
+    if (remembered_display_rect_ && EqualRect(&*remembered_display_rect_, &rect)) return;
+    remembered_display_rect_ = rect;
+    if (RegSetKeyValueW(HKEY_CURRENT_USER, kUserDisplaySettings, L"DisplayRect", REG_BINARY,
+                        &rect, sizeof(rect)) != ERROR_SUCCESS)
+        TXDR_LOG_WARN("Could not save the virtual display coordinates.");
+}
+
+void TetherEngine::ApplyPreferredDisplayPlacement(VirtualDisplayPlacement placement) {
+    if (!active_monitor_.found || placement == VirtualDisplayPlacement::WindowsManaged) return;
+    if (placement == VirtualDisplayPlacement::Remember && !remembered_display_rect_) {
+        RememberDisplayRect(active_monitor_.desktop_rect);
+        return;
+    }
+    POINT position{};
+    if (remembered_display_rect_) {
+        const auto& rect = *remembered_display_rect_;
+        position = {rect.left, rect.top};
+        // Keep the adjacent edge attached when the virtual display changes resolution.
+        const int64_t left = static_cast<int64_t>(rect.right) - active_monitor_.width;
+        const int64_t top = static_cast<int64_t>(rect.bottom) - active_monitor_.height;
+        if (rect.right <= 0 && rect.left < 0 && left >= std::numeric_limits<LONG>::min()) position.x = static_cast<LONG>(left);
+        if (rect.bottom <= 0 && rect.top < 0 && top >= std::numeric_limits<LONG>::min()) position.y = static_cast<LONG>(top);
+    }
+    RECT actual{};
+    if (vdd_.ApplyVirtualDisplayPlacement(placement, active_monitor_.device_name, &position) &&
+        vdd_.RefreshVirtualMonitorRect(active_monitor_.device_name, actual)) {
+        active_monitor_.desktop_rect = actual;
+        if (placement == VirtualDisplayPlacement::Remember) RememberDisplayRect(actual);
+    }
+}
+
 void TetherEngine::StopStreamingPipeline() {
     streaming_active_.store(false);
     audio_.Stop();
@@ -402,6 +515,11 @@ void TetherEngine::MainLoop() {
     uint64_t bwWindowStartUs = MonotonicClock::NowMicros();
     const bool tracePerformance = GetEnvironmentVariableW(L"TETHERXDR_PERF_TRACE", nullptr, 0) != 0;
     uint64_t framesWindow = 0, encodeUsWindow = 0, sendUsWindow = 0;
+    uint64_t captureCallsWindow = 0, captureFreshWindow = 0, captureTimeoutWindow = 0;
+    uint64_t captureAcquireUsWindow = 0, captureAcquireUsMax = 0;
+    uint64_t lateWakeUsWindow = 0, lateWakeUsMax = 0, skippedSlotsWindow = 0;
+    uint64_t monitorRefreshUsWindow = 0, monitorRefreshUsMax = 0;
+    uint64_t monitorRefreshCallsWindow = 0, monitorFallbacksWindow = 0;
     DualEncodedResult enc{}; // Reuse bitstream storage across frames.
     CapturedGpuFrame lastFrame{}; // Textures belong to the current capture pipeline.
     AppConfig streamConfig;
@@ -409,74 +527,78 @@ void TetherEngine::MainLoop() {
     FrameDeadlineWaiter frameWaiter;
     SteadyClock::time_point nextCaptureDeadline{};
     SteadyClock::duration framePeriod{};
-    int32_t connectedUsbId = 0;
-    int32_t retainedUsbId = 0;
-    bool displayHeld = false;
-    uint64_t displayReleaseUs = 0;
-    const auto releaseDisplay = [&] {
-        vdd_.DeactivateVirtualDisplay();
-        displayHeld = false;
-        retainedUsbId = 0;
-        displayReleaseUs = 0;
-        std::lock_guard<std::mutex> lk(tel_mu_);
-        telemetry_.vdd_active = false;
-    };
+    uint64_t lastMonitorRefreshUs = 0;
+    uint64_t nextFullMonitorResolveUs = 0;
+    uint64_t lastInputValidationUs = 0;
 
     while (running_.load()) {
+        const bool hostDisconnect = host_disconnect_requested_.exchange(false);
         const bool forcedReconnect = reconnect_requested_.exchange(false);
+        if (hostDisconnect) {
+            // Finish the user's explicit request on the engine thread: stop media and
+            // input first, then remove only the TetherXDR output via VddManager.
+            input_target_ready_.store(false);
+            input_.ResetActivePointers();
+            StopStreamingPipeline();
+            const bool restored = vdd_.DeactivateVirtualDisplay();
+            const bool removed = vdd_.EnsureVirtualDisplayDetached() && restored;
+            {
+                std::lock_guard<std::mutex> lk(tel_mu_);
+                telemetry_.vdd_active = false;
+            }
+            const HostDisconnectAckPayload ack{static_cast<uint16_t>(removed ? 0 : 1), 0};
+            transport_.SendPacket(PacketType::HostDisconnectAck, &ack, sizeof(ack));
+            transport_.Disconnect();
+            HandleClientDisconnected();
+            hello_received_.store(false);
+            nextSetupAttemptUs = 0;
+            TXDR_LOG_INFO(removed ? "Explicit iPad disconnect completed; MttVDD output removed/restored."
+                                  : "Explicit iPad disconnect completed with MttVDD teardown failure.");
+            continue;
+        }
         if (forcedReconnect || !transport_.IsConnected() || client_backgrounded_.load()) {
             transport_.Disconnect(); // Join the receiver before consuming its last lifecycle packet.
-            const bool backgrounded = client_backgrounded_.exchange(false);
+            client_backgrounded_.exchange(false);
             const uint64_t nowUs = MonotonicClock::NowMicros();
             if (streaming_active_.load() || nextSetupAttemptUs != 0) {
-                const bool wasStreaming = streaming_active_.load();
                 nextSetupAttemptUs = 0;
                 lastFrame = {};
                 StopStreamingPipeline();
                 HandleClientDisconnected();
-                if (!forcedReconnect && wasStreaming && (backgrounded || connectedUsbId != 0)) {
-                    displayHeld = true;
-                    retainedUsbId = connectedUsbId;
-                    // A deliberate iPad pause holds its display while this USB device stays attached.
-                    // An unexpected USB drop or direct-TCP pause gets a bounded recovery window.
-                    displayReleaseUs = backgrounded && retainedUsbId != 0 ? 0
-                        : nowUs + (backgrounded ? 60000000ULL : 8000000ULL);
-                    TXDR_LOG_INFO(backgrounded ? "iPad backgrounded; holding display topology."
-                                               : "USB stream interrupted; holding display for reconnect.");
-                } else if (!displayHeld || forcedReconnect) {
-                    releaseDisplay();
-                }
+                vdd_.DeactivateVirtualDisplay();
             }
-            if (displayHeld && (forcedReconnect || (displayReleaseUs != 0 && nowUs >= displayReleaseUs))) {
-                releaseDisplay();
-            }
-            if (nowUs - lastProbeUs >= 500000ULL) { // Probe every 500ms
+            if (nowUs - lastProbeUs >= 500000ULL) {
                 lastProbeUs = nowUs;
-                bool muxOk = UsbMuxClient::IsServiceAvailable();
-                bool vddOk = vdd_.IsDriverInstalled();
+                const AppConfig cfg = GetConfig();
+                if (cfg.auto_vdd_manage) vdd_.EnsureVirtualDisplayDetached();
+                const bool muxOk = UsbMuxClient::IsServiceAvailable();
+                const bool vddOk = vdd_.IsDriverInstalled();
                 {
                     std::lock_guard<std::mutex> lk(tel_mu_);
                     telemetry_.usbmux_available = muxOk;
                     telemetry_.vdd_installed = vddOk;
                 }
 
-                AppConfig cfg = GetConfig();
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu_);
+                    wireless_profile_ = {};
+                    session_native_width_ = 0;
+                    session_native_height_ = 0;
+                }
                 std::string activeTx;
                 hello_received_.store(false);
                 input_target_ready_.store(false);
                 bool usbDevicePresent = false;
-                if (transport_.Connect(cfg, activeTx, &usbDevicePresent, &connectedUsbId, retainedUsbId)) {
+                if (transport_.Connect(cfg, activeTx, &usbDevicePresent)) {
                     nextSetupAttemptUs = 0;
                     handshakeDeadlineUs = MonotonicClock::NowMicros() + 3000000ULL;
                     std::lock_guard<std::mutex> lk(tel_mu_);
                     telemetry_.active_transport = activeTx;
                     telemetry_.status_text = "Waiting for iPad handshake";
                 } else {
-                    if (displayHeld && retainedUsbId != 0 && !usbDevicePresent) releaseDisplay();
                     std::lock_guard<std::mutex> lk(tel_mu_);
-                    telemetry_.vdd_active = displayHeld;
-                    telemetry_.status_text = displayHeld ? "Paused: waiting for iPad to return"
-                        : usbDevicePresent ? "USB device present" : "Waiting for iPad";
+                    telemetry_.status_text = usbDevicePresent ? "USB device present"
+                        : !cfg.wireless_pairing_key.empty() ? "Waiting for USB or wireless iPad" : "Waiting for iPad";
                 }
             }
             Sleep(50);
@@ -485,7 +607,7 @@ void TetherEngine::MainLoop() {
 
         if (!hello_received_.load()) {
             if (MonotonicClock::NowMicros() >= handshakeDeadlineUs) {
-                TXDR_LOG_WARN("No protocol handshake from wired peer.");
+                TXDR_LOG_WARN("No TXDR protocol handshake from the connected peer.");
                 transport_.Disconnect();
                 HandleClientDisconnected();
             } else {
@@ -505,15 +627,28 @@ void TetherEngine::MainLoop() {
             bytesWindow = framesWindow = encodeUsWindow = sendUsWindow = 0;
             bwWindowStartUs = MonotonicClock::NowMicros();
             streamConfig = GetConfig();
+            streamConfig.wireless_session = transport_.IsWireless();
+            if (streamConfig.wireless_session) {
+                std::lock_guard<std::mutex> lk(cfg_mu_);
+                streamConfig.width = wireless_profile_.width;
+                streamConfig.height = wireless_profile_.height;
+                streamConfig.refresh_hz = wireless_profile_.fps;
+                streamConfig.bitrate_mbps = wireless_profile_.bitrate_mbps;
+                streamConfig.chroma_mode = ChromaMode::Yuv420;
+                streamConfig.color_space = ColorSpace::SrgbRec709;
+                // Avoid forcing the physical display's mirror timing on a wireless profile.
+                streamConfig.mirror_mode = false;
+            }
             const auto& cfg = streamConfig;
             const uint16_t targetFps = std::max<uint16_t>(1, cfg.refresh_hz);
             framePeriod = std::chrono::ceil<SteadyClock::duration>(
                 std::chrono::duration<double>(1.0 / targetFps));
             nextCaptureDeadline = SteadyClock::now();
-            const auto setup = StartStreamingPipeline(cfg, displayHeld && !settingsChanged);
+            const auto setup = StartStreamingPipeline(cfg, cfg.wireless_session && streaming_active_.load());
             if (setup != SetupResult::Ready) {
                 // The iPad is already reachable. Keep its session while the display driver recovers.
                 StopStreamingPipeline();
+                vdd_.DeactivateVirtualDisplay();
                 std::wstring instance;
                 DWORD problem = 0;
                 const bool installed = vdd_.GetDriverDeviceInfo(instance, problem);
@@ -530,12 +665,6 @@ void TetherEngine::MainLoop() {
                 nextSetupAttemptUs = MonotonicClock::NowMicros() + 3000000ULL;
                 continue;
             }
-            if (displayHeld) {
-                TXDR_LOG_INFO("iPad stream recovered after holding display topology.");
-                displayHeld = false;
-                retainedUsbId = 0;
-                displayReleaseUs = 0;
-            }
             HelloAckPayload ack{};
             ack.stream_width = cfg.width;
             ack.stream_height = cfg.height;
@@ -548,11 +677,12 @@ void TetherEngine::MainLoop() {
             ack.host_time_us = MonotonicClock::NowMicros();
             {
                 std::lock_guard<std::mutex> lk(tel_mu_);
-                ack.transport_active = telemetry_.active_transport == "Wired NIC" ? 2 : 1;
+                ack.transport_active = static_cast<uint8_t>(transport_.ActiveType());
                 telemetry_.vdd_problem = 0;
                 telemetry_.connected = true;
                 telemetry_.status_text = "Connected (" + telemetry_.active_transport + ")";
             }
+            ack.reserved0 = kHelloAckFlagHostDisconnect;
             if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack))) {
                 transport_.Disconnect();
                 HandleClientDisconnected();
@@ -561,15 +691,63 @@ void TetherEngine::MainLoop() {
         }
 
         uint64_t nowUs = MonotonicClock::NowMicros();
+        if (nowUs - lastInputValidationUs >= 50000ULL) {
+            lastInputValidationUs = nowUs;
+            input_.ValidateActiveInputTarget();
+        }
+        // Windows can move the virtual display to any side of the physical desktop.
+        // Refresh its desktop-space origin periodically so normalized Pencil/touch
+        // coordinates follow the current layout without restarting capture.
+        if (nowUs - lastMonitorRefreshUs >= 250000ULL) {
+            lastMonitorRefreshUs = nowUs;
+            const bool topologyChanged = display_topology_changed_.exchange(false);
+            const uint64_t refreshStartUs = MonotonicClock::NowMicros();
+            MonitorTargetInfo currentMonitor = active_monitor_;
+            RECT currentRect{};
+            bool currentFound = active_monitor_.found &&
+                vdd_.RefreshVirtualMonitorRect(active_monitor_.device_name, currentRect);
+            if (currentFound &&
+                (currentRect.right - currentRect.left != static_cast<LONG>(active_monitor_.width) ||
+                 currentRect.bottom - currentRect.top != static_cast<LONG>(active_monitor_.height))) {
+                // A size/mode change needs fresh mode metadata; resolve it through the
+                // slower VDD identity path instead of guessing the new refresh rate.
+                currentFound = false;
+            } else if (currentFound) {
+                currentMonitor.desktop_rect = currentRect;
+            }
+            if (!currentFound && nowUs >= nextFullMonitorResolveUs) {
+                // PnP identity discovery is intentionally a recovery path only. The
+                // steady-state frame loop uses the cached GDI output identity above.
+                nextFullMonitorResolveUs = nowUs + 2000000ULL;
+                currentMonitor = vdd_.FindVirtualMonitor();
+                currentFound = currentMonitor.found;
+                ++monitorFallbacksWindow;
+            }
+            if (currentFound && currentMonitor.friendly_name.empty())
+                currentMonitor.friendly_name = active_monitor_.friendly_name;
+            const uint64_t refreshDurationUs = MonotonicClock::NowMicros() - refreshStartUs;
+            ++monitorRefreshCallsWindow;
+            monitorRefreshUsWindow += refreshDurationUs;
+            monitorRefreshUsMax = std::max(monitorRefreshUsMax, refreshDurationUs);
+            const bool positionChanged = currentMonitor.found && active_monitor_.found &&
+                (currentMonitor.device_name != active_monitor_.device_name ||
+                 !EqualRect(&currentMonitor.desktop_rect, &active_monitor_.desktop_rect));
+            if (positionChanged) {
+                active_monitor_ = currentMonitor;
+                if (!streamConfig.mirror_mode && streamConfig.display_placement == VirtualDisplayPlacement::Remember)
+                    RememberDisplayRect(currentMonitor.desktop_rect);
+            }
+            const bool pinDisplay = currentFound && !streamConfig.mirror_mode &&
+                streamConfig.display_placement == VirtualDisplayPlacement::LeftOfPrimary && (positionChanged || topologyChanged);
+            if (pinDisplay) ApplyPreferredDisplayPlacement(streamConfig.display_placement);
+            if (positionChanged || pinDisplay) {
+                input_.SetTargetMonitorRect(active_monitor_.desktop_rect);
+            }
+        }
         if (nowUs - bwWindowStartUs >= 1000000ULL) {
             const double seconds = (nowUs - bwWindowStartUs) / 1000000.0;
-            std::string activeTransport;
-            {
-                std::lock_guard<std::mutex> lk(tel_mu_);
-                activeTransport = telemetry_.active_transport;
-            }
             LinkDiagnosticsPayload diagnostic{};
-            diagnostic.transport_active = activeTransport == "Wired NIC" ? 2 : 1;
+            diagnostic.transport_active = static_cast<uint8_t>(transport_.ActiveType());
             if (diagnostic.transport_active == 1 &&
                 (!usbDiagQueried || (nowUs - lastUsbDiagQueryUs) >= 5000000ULL)) {
                 usbLinkEvidence = QuerySingleIosUsbLinkEvidence();
@@ -582,7 +760,7 @@ void TetherEngine::MainLoop() {
                     diagnostic.negotiated_rate_state = 1;
                     diagnostic.link_rate_mbps = nicRateMbps;
                 }
-            } else {
+            } else if (diagnostic.transport_active == 1) {
                 diagnostic.negotiated_rate_state = usbLinkEvidence.rateState;
                 diagnostic.link_rate_mbps = usbLinkEvidence.rateMbps;
             }
@@ -628,6 +806,20 @@ void TetherEngine::MainLoop() {
                             ? " queue_ms=" + std::to_string(static_cast<double>(telemetry_.client_decode_queue_wait_us) / 1000.0)
                             : "") +
                         " mbps=" + std::to_string(telemetry_.bitrate_mbps) +
+                        " capture_calls=" + std::to_string(captureCallsWindow) +
+                        " capture_fresh=" + std::to_string(captureFreshWindow) +
+                        " capture_timeout=" + std::to_string(captureTimeoutWindow) +
+                        " acquire_avg_ms=" + std::to_string(captureCallsWindow
+                            ? static_cast<double>(captureAcquireUsWindow) / captureCallsWindow / 1000.0 : 0.0) +
+                        " acquire_max_ms=" + std::to_string(static_cast<double>(captureAcquireUsMax) / 1000.0) +
+                        " late_wake_avg_ms=" + std::to_string(captureCallsWindow
+                            ? static_cast<double>(lateWakeUsWindow) / captureCallsWindow / 1000.0 : 0.0) +
+                        " late_wake_max_ms=" + std::to_string(static_cast<double>(lateWakeUsMax) / 1000.0) +
+                        " skipped_slots=" + std::to_string(skippedSlotsWindow) +
+                        " monitor_refresh_avg_ms=" + std::to_string(monitorRefreshCallsWindow
+                            ? static_cast<double>(monitorRefreshUsWindow) / monitorRefreshCallsWindow / 1000.0 : 0.0) +
+                        " monitor_refresh_max_ms=" + std::to_string(static_cast<double>(monitorRefreshUsMax) / 1000.0) +
+                        " monitor_pnp_fallbacks=" + std::to_string(monitorFallbacksWindow) +
                         (telemetry_.has_client_cadence
                             ? " vsync_hz=" + std::to_string(telemetry_.client_cadence.vsync_hz) +
                               " decoded_fps=" + std::to_string(telemetry_.client_cadence.decoded_fps) +
@@ -639,6 +831,10 @@ void TetherEngine::MainLoop() {
             }
             transport_.SendPacket(PacketType::LinkDiagnostics, &diagnostic, sizeof(diagnostic));
             bytesWindow = framesWindow = encodeUsWindow = sendUsWindow = 0;
+            captureCallsWindow = captureFreshWindow = captureTimeoutWindow = 0;
+            captureAcquireUsWindow = captureAcquireUsMax = 0;
+            lateWakeUsWindow = lateWakeUsMax = skippedSlotsWindow = 0;
+            monitorRefreshUsWindow = monitorRefreshUsMax = monitorRefreshCallsWindow = monitorFallbacksWindow = 0;
             bwWindowStartUs = nowUs;
         }
         if (nowUs - lastPingUs >= 500000ULL) {
@@ -654,12 +850,29 @@ void TetherEngine::MainLoop() {
         frameWaiter.WaitUntil(nextCaptureDeadline);
         // Keep the target cadence through ordinary timer overshoot. After a full
         // missed period, rebase so we never replay a backlog of capture slots.
-        nextCaptureDeadline += framePeriod;
         const auto wakeTime = SteadyClock::now();
-        if (nextCaptureDeadline <= wakeTime) nextCaptureDeadline = wakeTime + framePeriod;
+        const auto lateWake = std::max(SteadyClock::duration::zero(), wakeTime - nextCaptureDeadline);
+        const uint64_t lateWakeUs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(lateWake).count());
+        lateWakeUsWindow += lateWakeUs;
+        lateWakeUsMax = std::max(lateWakeUsMax, lateWakeUs);
+        nextCaptureDeadline += framePeriod;
+        if (nextCaptureDeadline <= wakeTime) {
+            const auto missed = wakeTime - nextCaptureDeadline;
+            const uint64_t skipped = static_cast<uint64_t>(missed / framePeriod) + 1;
+            skippedSlotsWindow += skipped;
+            nextCaptureDeadline = wakeTime + framePeriod;
+        }
 
         CapturedGpuFrame gpuFrame{};
+        ++captureCallsWindow;
+        const uint64_t acquireStartUs = MonotonicClock::NowMicros();
         int capStatus = capture_.AcquireAndConvertFrame(8, gpuFrame); // 8ms cadence for 120Hz
+        const uint64_t acquireDurationUs = MonotonicClock::NowMicros() - acquireStartUs;
+        captureAcquireUsWindow += acquireDurationUs;
+        captureAcquireUsMax = std::max(captureAcquireUsMax, acquireDurationUs);
+        if (capStatus > 0) ++captureFreshWindow;
+        else if (capStatus == 0) ++captureTimeoutWindow;
         if (capStatus < 0) {
             TXDR_LOG_WARN("DXGI Desktop Duplication lost (resolution/UAC/desktop switch) -> reinitializing capture.");
             Sleep(150);

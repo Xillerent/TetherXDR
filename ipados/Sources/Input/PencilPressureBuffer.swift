@@ -11,7 +11,8 @@ struct PencilPressureBuffer {
         var deadline: TimeInterval?
     }
 
-    private static let pendingLifetime: TimeInterval = 0.008
+    private static let downPendingLifetime: TimeInterval = 0.008
+    private static let movePendingLifetime: TimeInterval = 0.004
     private static let maximumPendingCount = 24
 
     private var entries: [Entry] = []
@@ -23,15 +24,24 @@ struct PencilPressureBuffer {
     var isEmpty: Bool { entries.isEmpty }
 
     var nextDeadline: TimeInterval? {
-        entries.compactMap { $0.deadline }.min()
+        var earliest: TimeInterval?
+        for entry in entries {
+            guard let deadline = entry.deadline else { continue }
+            if let current = earliest, deadline >= current { continue }
+            else {
+                earliest = deadline
+            }
+        }
+        return earliest
     }
 
     mutating func append(_ event: TxdrPenEvent, estimationID: Int?, now: TimeInterval) {
         let pendingID = estimationID
+        let pendingLifetime = event.state == 1 ? Self.downPendingLifetime : Self.movePendingLifetime
         entries.append(Entry(
             event: event,
             estimationID: pendingID,
-            deadline: pendingID == nil ? nil : now + Self.pendingLifetime
+            deadline: pendingID == nil ? nil : now + pendingLifetime
         ))
         queuedCount += 1
     }
@@ -57,9 +67,16 @@ struct PencilPressureBuffer {
             }
         }
 
-        let readyCount = entries.firstIndex { $0.estimationID != nil } ?? entries.count
+        var readyCount = 0
+        while readyCount < entries.count, entries[readyCount].estimationID == nil {
+            readyCount += 1
+        }
         guard readyCount > 0 else { return [] }
-        let ready = entries.prefix(readyCount).map { $0.event }
+        var ready: [TxdrPenEvent] = []
+        ready.reserveCapacity(readyCount)
+        for entry in entries.prefix(readyCount) {
+            ready.append(entry.event)
+        }
         entries.removeFirst(readyCount)
         return ready
     }

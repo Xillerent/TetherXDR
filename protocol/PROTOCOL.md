@@ -26,6 +26,14 @@ iPad 在进入后台时发送空载荷通知，然后结束该连接的发送侧
 ### 可选输入复位 (`InputReset`, 0x0032)
 iPad 的“恢复笔和触控”操作在清理本地触点后发送空载荷输入复位。主机仅在本次连接已建立输入目标时重建 Windows 笔和触控设备，显示和视频管线继续运行。旧版主机可忽略该命令。
 
+### 可选 ZBrush Ctrl+Pencil 遮罩 (`PenEventPayload.reserved`)
+`PenEventPayload` 保持 40 字节。`reserved` 的位 0 表示此 Pencil 事件采样到 iPad 实体键盘 Control 正按下；位 1 表示用户启用了 ZBrush 遮罩兼容模式。Windows 仅在启用模式、前台进程为 `ZBrush.exe`、笔落点位于其客户区且 Control 在 iPad 或 Windows 键盘上按下时，为该次笔划发送 Ctrl+鼠标左键拖动。该模式的笔划若离开 ZBrush 窗口、失焦、取消、输入复位或断连，会取消拖动并重试释放左键/兼容 Control。其他应用和未启用状态继续使用原生合成 `PT_PEN` 路径（包括压力/倾斜）；不会向 Photoshop 注入该兼容鼠标/键盘输入。旧客户端将保留字段置零，保持原行为。
+
+压力强度可选字段复用 `reserved` 位 8..16（掩码 `0x0001FF00`），表示直接百分比。`0`、`100`、或范围外值均按 100% 处理；有效值为 50..300。Windows 仅在笔落下时确认前台/命中目标为 ZBrush 后，才把该次原生 `PT_PEN` 接触笔划的压力乘以此百分比并限制在 `[0,1]`；范围、比例和目标窗口固定到笔划结束。离开 ZBrush 命中窗口或焦点会取消该笔划，其他应用（包括 Photoshop）及默认设置仍使用原始压力。位 0/1 的 Ctrl/遮罩语义保持不变，载荷仍为 40 字节。
+
+### 可选手动断开 (`HostDisconnectReq`, `0x0054` / `HostDisconnectAck`, `0x0055`)
+iPad 用户主动断开时发送空载荷 `HostDisconnectReq`。主机停止视频和音频采集、复位合成笔/触控指针、恢复本次会话由 TetherXDR 修改的显示设置，并仅从 Windows 显示拓扑中移除 MttVDD 虚拟输出。主机确认该输出已不再附加后发送 4 字节小端 `HostDisconnectAckPayload`：`status` 为 `0` 表示已移除，`1` 表示移除或设置恢复失败；后 2 字节保留并置零。然后主机关闭 TCP 会话。`HelloAckPayload.reserved0` 位 0 表示主机支持此扩展。iPad 应在收到状态后更新界面；超时/断线只能显示结果未确认。手动断开后的显式重连由 iPad 重新打开 TCP 监听器触发；旧主机忽略请求时，iPad 仍应停止监听以避免自动重连。
+
 ## 2. 毫秒级分项延迟计算原理
 每 500ms 主机向 iPad 发送 `Ping(host_send_us)`，iPad 回复 `Pong(host_send_us, client_recv_us, client_send_us)`：
 - 往返延迟 `RTT = (host_recv_us - host_send_us) - (client_send_us - client_recv_us)`
@@ -37,3 +45,15 @@ iPad 的“恢复笔和触控”操作在清理本地触点后发送空载荷输
 1. `chroma_mode = DualHw444BaseY (1)`：`2420 × 1668` 10-bit P010（全分辨率 `Y` + 标准 4:2:0 回退 `UV`），`flags` 不置 `kVideoFlagPairEnd`。
 2. `chroma_mode = DualHw444ChromaUV (2)`：`2420 × 3336` 10-bit P010（上半 `2420 × 1668` 亮度平面为全分辨率 `Cb`，下半为全分辨率 `Cr`），`flags` 置位 `kVideoFlagPairEnd`。
 3. iPad 端双路 `VTDecompressionSession` 并行硬件解码，拿到同一 `frame_id` 的两张 `CVPixelBuffer` 后，通过 `CVMetalTextureCache` 零拷贝送入单次 Metal Fragment Shader 合成真 4:4:4 10-bit Display P3 / HDR10 输出。
+
+## 4. 无线会话
+
+无线直连由 iPad 发起 TCP 到 Windows 的 `27421`。中继模式下两端连接同一台可访问的 TCP 中继（默认 `27422`），分别发送 `TXR1 HOST <room>\n` 或 `TXR1 IPAD <room>\n` 并等待 `OK\n`。`room` 是 `HMAC-SHA256(key, "TetherXDR W1 relay room")` 前 16 字节的小写十六进制文本。
+
+直连和中继使用同一套相互认证。配对密钥为随机 32 字节。iPad 发送 `TXW1 || C`，Windows 回复 `TXW1 || H || hostProof`，最后 iPad 发送 `iPadProof`。`C` 与 `H` 各为每次会话随机生成的 32 字节。两个证明分别是对 ASCII `TetherXDR W1 host proof` 或 `TetherXDR W1 iPad proof` 拼接 `C || H` 后的 HMAC-SHA256。两个 AES-256-GCM 方向密钥分别用 `TetherXDR W1 host to iPad` 和 `TetherXDR W1 iPad to host` 作标签，以同样方式派生。
+
+认证后每个完整 TXDR 包放入一条加密记录。记录由 4 字节小端密文与认证标签总长度、密文、16 字节认证标签组成。长度字段纳入附加认证数据。每方向的 GCM nonce 为 4 个零字节拼接从零开始递增的 8 字节小端序号。`HelloAck` 和 `LinkDiagnostics` 使用通道值 `3` 和 `4`，分别表示无线直连与中继。
+
+`WirelessProfile` (`0x0056`) 在无线已配对会话内传输，载荷是四个小端 `uint16`，顺序为宽、高、目标 FPS 和视频目标 Mbps。无线客户端在 `HelloReq` 之前发送初始画质。可选分辨率为 1920×1080、2560×1440，以及与同一会话 `HelloReq` 完全一致的 iPad 原生分辨率。帧率为 30、60、90、120，目标码率范围为 3–80 Mbps。切换后的 `HelloAck` 回报主机的实际配置。
+
+`WirelessPairingReq` (`0x0057`) 与 `WirelessPairingInfo` (`0x0058`) 只在 USB usbmuxd 会话中使用。响应依次为 64 字节十六进制密钥、16 字节 IPv4 地址字段和 260 字节中继地址字段。地址字段用零填充。Windows 未启用无线时响应全零。

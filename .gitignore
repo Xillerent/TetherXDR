@@ -37,3 +37,7 @@ ipados/build/
 .vscode/
 .idea/
 CMakeUserPresets.json
+
+# Python bytecode
+__pycache__/
+*.py[cod]

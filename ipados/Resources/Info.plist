@@ -20,6 +20,8 @@
     <string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key>
     <string>$(CURRENT_PROJECT_VERSION)</string>
+    <key>TetherXDRReleaseVersion</key>
+    <string>$(TETHERXDR_RELEASE_VERSION)</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>CADisableMinimumFrameDurationOnPhone</key>
@@ -31,6 +33,23 @@
     </dict>
     <key>UIRequiresFullScreen</key>
     <true/>
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+        <key>UISceneConfigurations</key>
+        <dict>
+            <key>UIWindowSceneSessionRoleApplication</key>
+            <array>
+                <dict>
+                    <key>UISceneConfigurationName</key>
+                    <string>TetherXDR</string>
+                    <key>UISceneDelegateClassName</key>
+                    <string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+                </dict>
+            </array>
+        </dict>
+    </dict>
     <key>UIStatusBarHidden</key>
     <true/>
     <key>UIViewControllerBasedStatusBarAppearance</key>
@@ -43,7 +62,7 @@
         <string>UIInterfaceOrientationPortraitUpsideDown</string>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>TetherXDR 需要本地网络权限，用于通过 USB 隧道或有线直连网卡接收来自 Windows 电脑的 120Hz 高画质扩展画面与音频。</string>
+    <string>TetherXDR 需要本地网络权限，以便通过有线连接或局域网从已配对的 Windows 电脑接收扩展画面和音频。</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_tetherxdr._tcp</string>

@@ -1,0 +1,29 @@
+{
+  "version": "v0.1.0-alpha.17",
+  "status": "candidate",
+  "ipadosCI": 47078404388,
+  "ipadosSource": "2a3eda7cabed8c38f1b5bc21c8ad4bab40f5b727",
+  "windowsExeSha256": "94be49ad4f5a51533446e527eb48d055900791d0a0db285f563394af3d4aa7b9",
+  "artifacts": [
+    {
+      "file": "TetherXDR-iPadOS-v0.1.0-alpha.17-unsigned.ipa",
+      "bytes": 210058,
+      "sha256": "94a114ff374f1e0126af1539a44516d168124c45a6cc1cdaf57c8b7a277f8128"
+    },
+    {
+      "file": "TetherXDR-Windows-x64-v0.1.0-alpha.17.zip",
+      "bytes": 336038,
+      "sha256": "ee04ae337fa01613f1f8dd73c967c276253eee935e5153c252f2fe9c42129075"
+    }
+  ],
+  "hardwareVerification": {
+    "iPadClientTestBuild": 15,
+    "WindowsHostTestBuild": 17,
+    "hostScrollMedianFPS": 119.93,
+    "ipadScrollMedianFPS": [
+      118.0,
+      118.21
+    ],
+    "iPadBuild17VisualTest": "pending"
+  }
+}

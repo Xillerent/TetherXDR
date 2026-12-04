@@ -2,12 +2,14 @@ cmake_minimum_required(VERSION 3.24)
 project(TetherXDR VERSION 0.1.0 LANGUAGES CXX RC)
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../release-version.json" TETHERXDR_VERSION_JSON)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../release-version.json")
 string(JSON TETHERXDR_VERSION_TAG GET "${TETHERXDR_VERSION_JSON}" versionTag)
 string(JSON TETHERXDR_BUILD_NUMBER GET "${TETHERXDR_VERSION_JSON}" buildNumber)
 string(JSON TETHERXDR_VERSION_MAJOR GET "${TETHERXDR_VERSION_JSON}" major)
 string(JSON TETHERXDR_VERSION_MINOR GET "${TETHERXDR_VERSION_JSON}" minor)
 string(JSON TETHERXDR_VERSION_PATCH GET "${TETHERXDR_VERSION_JSON}" patch)
 configure_file(resources/version.rc.in "${CMAKE_CURRENT_BINARY_DIR}/generated_version.rc" @ONLY)
+configure_file(ui/index.html "${CMAKE_CURRENT_BINARY_DIR}/generated_ui/index.html" @ONLY)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -21,6 +23,8 @@ endif()
 file(GLOB NV_HEADER_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/nv-codec-headers/*/include")
 set(WV2_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/build/native/include")
 set(WV2_LIB_FILE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/build/native/x64/WebView2LoaderStatic.lib")
+set(TETHERXDR_TRANSPORT_SOURCES src/transport/usbmux_client.cpp src/transport/wired_transport.cpp
+    src/transport/wireless_acceptor.cpp src/transport/wireless_crypto.cpp)
 
 set(TETHERXDR_SOURCES
     src/main.cpp
@@ -30,14 +34,14 @@ set(TETHERXDR_SOURCES
     src/capture/dxgi_capture.cpp
     src/capture/cursor_compositor.cpp
     src/encode/nvenc_encoder.cpp
-    src/transport/usbmux_client.cpp
-    src/transport/wired_transport.cpp
+    ${TETHERXDR_TRANSPORT_SOURCES}
     src/input/input_injector.cpp
     src/audio/wasapi_capture.cpp
     src/ui/webview_window.cpp
 )
 
 add_executable(TetherXDR WIN32 ${TETHERXDR_SOURCES} "${CMAKE_CURRENT_BINARY_DIR}/generated_version.rc")
+target_compile_definitions(TetherXDR PRIVATE TETHERXDR_VERSION_TAG="${TETHERXDR_VERSION_TAG}")
 
 target_include_directories(TetherXDR PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -52,6 +56,7 @@ target_link_libraries(TetherXDR PRIVATE
     dxgi
     d3dcompiler
     ws2_32
+    bcrypt
     iphlpapi
     ole32
     oleaut32
@@ -75,6 +80,9 @@ if(TETHERXDR_BUILD_USB_LINK_DIAGNOSTIC)
 endif()
 
 if(TETHERXDR_BUILD_TESTS)
+    add_executable(tetherxdr_monitor_layout_query tests/monitor_layout_query.cpp src/vdd/vdd_manager.cpp)
+    target_include_directories(tetherxdr_monitor_layout_query PRIVATE src ../protocol)
+    target_link_libraries(tetherxdr_monitor_layout_query PRIVATE setupapi user32 advapi32 cfgmgr32)
     add_executable(tetherxdr_input_injector_mock tests/input_injector_mock.cpp)
     target_include_directories(tetherxdr_input_injector_mock PRIVATE src ../protocol)
     add_executable(tetherxdr_output_verdict_smoke tests/output_verdict_smoke.cpp)
@@ -89,21 +97,19 @@ if(TETHERXDR_BUILD_TESTS)
     add_executable(tetherxdr_gpu_smoke tests/gpu_smoke.cpp src/encode/nvenc_encoder.cpp)
     target_include_directories(tetherxdr_gpu_smoke PRIVATE src ../protocol ${NV_HEADER_DIRS})
     target_link_libraries(tetherxdr_gpu_smoke PRIVATE d3d11 dxgi)
-    add_executable(tetherxdr_transport_loopback tests/transport_loopback.cpp
-        src/transport/wired_transport.cpp src/transport/usbmux_client.cpp)
+    add_executable(tetherxdr_transport_loopback tests/transport_loopback.cpp ${TETHERXDR_TRANSPORT_SOURCES})
     target_include_directories(tetherxdr_transport_loopback PRIVATE src ../protocol)
-    target_link_libraries(tetherxdr_transport_loopback PRIVATE ws2_32 iphlpapi)
+    target_link_libraries(tetherxdr_transport_loopback PRIVATE ws2_32 iphlpapi bcrypt)
     add_executable(tetherxdr_usb_device_smoke tests/usb_device_smoke.cpp src/transport/usbmux_client.cpp)
     target_include_directories(tetherxdr_usb_device_smoke PRIVATE src)
     target_link_libraries(tetherxdr_usb_device_smoke PRIVATE ws2_32)
     add_executable(tetherxdr_host_stream_smoke tests/host_stream_smoke.cpp
         src/core/engine.cpp src/core/usb_link_diagnostic.cpp src/vdd/vdd_manager.cpp src/capture/dxgi_capture.cpp src/capture/cursor_compositor.cpp
-        src/encode/nvenc_encoder.cpp src/transport/usbmux_client.cpp
-        src/transport/wired_transport.cpp src/input/input_injector.cpp
+        src/encode/nvenc_encoder.cpp ${TETHERXDR_TRANSPORT_SOURCES} src/input/input_injector.cpp
         src/audio/wasapi_capture.cpp)
     target_include_directories(tetherxdr_host_stream_smoke PRIVATE src ../protocol ${NV_HEADER_DIRS})
     target_link_libraries(tetherxdr_host_stream_smoke PRIVATE
-        d3d11 dxgi d3dcompiler ws2_32 iphlpapi setupapi user32 gdi32 dwmapi advapi32 avrt mmdevapi winmm ole32 cfgmgr32)
+        d3d11 dxgi d3dcompiler ws2_32 iphlpapi bcrypt setupapi user32 gdi32 dwmapi advapi32 avrt mmdevapi winmm ole32 cfgmgr32)
     add_executable(tetherxdr_cursor_compositor_smoke tests/cursor_compositor_smoke.cpp src/capture/cursor_compositor.cpp)
     target_include_directories(tetherxdr_cursor_compositor_smoke PRIVATE src)
     target_link_libraries(tetherxdr_cursor_compositor_smoke PRIVATE d3d11 d3dcompiler)
@@ -111,6 +117,7 @@ if(TETHERXDR_BUILD_TESTS)
     add_test(NAME transport_loopback COMMAND tetherxdr_transport_loopback)
     add_test(NAME output_verdict_smoke COMMAND tetherxdr_output_verdict_smoke)
     add_test(NAME input_injector_mock COMMAND tetherxdr_input_injector_mock)
+    add_test(NAME monitor_layout_query COMMAND tetherxdr_monitor_layout_query)
     set_tests_properties(transport_loopback PROPERTIES TIMEOUT 30)
     add_test(NAME usb_device_smoke_noop COMMAND tetherxdr_usb_device_smoke)
     set_tests_properties(usb_device_smoke_noop PROPERTIES TIMEOUT 5)
@@ -120,8 +127,13 @@ endif()
 
 # Keep the portable runtime assets up to date on an HTML-only build as well.
 add_custom_target(tetherxdr_assets
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/ui" "$<TARGET_FILE_DIR:TetherXDR>/ui"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:TetherXDR>/ui"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_ui/index.html" "$<TARGET_FILE_DIR:TetherXDR>/ui/index.html"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../docs" "$<TARGET_FILE_DIR:TetherXDR>/docs"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:TetherXDR>/relay"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../relay/relay.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../relay/README.md" "$<TARGET_FILE_DIR:TetherXDR>/relay"
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:TetherXDR>/vdd"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/vdd/install_vdd.ps1"
         "${CMAKE_CURRENT_SOURCE_DIR}/vdd/vdd_settings_tetherxdr.xml" "$<TARGET_FILE_DIR:TetherXDR>/vdd"

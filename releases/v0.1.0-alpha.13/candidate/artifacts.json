@@ -1,0 +1,26 @@
+{
+  "version": "v0.1.0-alpha.13",
+  "status": "candidate-live-tested",
+  "ipadosCI": 47068849732,
+  "ipadosSource": "fe3c08cc8ebe7298b6761a812ddae22f32ae4825",
+  "artifacts": [
+    {
+      "file": "TetherXDR-iPadOS-v0.1.0-alpha.13-unsigned.ipa",
+      "bytes": 175534,
+      "sha256": "c1c835657d618ba19fb207366c428775a0c9518a0d5de51c605a65c0d0c92f2c"
+    },
+    {
+      "file": "TetherXDR-Windows-x64-v0.1.0-alpha.13.zip",
+      "bytes": 328702,
+      "sha256": "3d49bd3b4fd451996736ac4a6e9d34e850102a1991d89c9e6955b228dd61b61f"
+    }
+  ],
+  "hardwareVerification": {
+    "ipadosBuild": 13,
+    "windowsBuild": "v0.1.0-alpha.13",
+    "manualDisconnectTestBuild": 12,
+    "leftRightMapping": "live",
+    "overlayPositions": "live",
+    "penInputLatency": "not measured"
+  }
+}

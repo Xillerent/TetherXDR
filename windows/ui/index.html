@@ -42,6 +42,7 @@
   .card { background: var(--card); border: 1px solid var(--card-border); border-radius: 14px; padding: 16px; }
   .card h2 { font-size: 13px; font-weight: 700; color: #cbd5e1; margin-bottom: 12px; text-transform: uppercase; letter-spacing: 0.6px; }
   .row { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,0.05); gap: 12px; }
+  [hidden] { display: none !important; }
   .row:last-child { border-bottom: none; }
   .row label { font-size: 13px; color: #d8e0ef; }
   .row small { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
@@ -78,6 +79,12 @@
   dialog h3 { margin:0 0 9px; font-size:15px; }
   dialog p { color:#b7c2d4; font-size:12px; line-height:1.6; }
   dialog { max-height:calc(100vh - 32px); overflow-y:auto; }
+  dialog[open] { position:fixed; inset:0; margin:auto; max-width:calc(100vw - 32px); max-height:calc(100dvh - 32px); }
+  #wirelessDialog { inset:50vh auto auto 50vw; margin:0; transform:translate(-50%,-50%); width:min(544px,calc(100vw - 32px)); }
+  #wirelessDialog input#wirelessKey { display:block; width:100%; max-width:100%; min-width:0; margin:12px 0; padding:10px 11px; color:var(--text); background:#0d111a; border:1px solid #39445a; border-radius:8px; font:12px/1.4 Consolas,monospace; user-select:text; }
+  #wirelessDialog input#wirelessKey:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  #wirelessDialog p { display:flex; flex-wrap:wrap; gap:8px; }
+  #wirelessDialog .btn { float:none; margin-top:4px; }
   .res-info-heading { position:relative; display:grid; grid-template-columns:auto auto; justify-content:start; align-items:center; gap:0 7px; }
   .res-info-heading small { grid-column:1 / -1; }
   .res-popover { display:none; position:absolute; z-index:5; top:30px; left:0; width:min(440px,calc(100vw - 48px)); max-height:min(70vh,520px); overflow:auto; padding:12px; background:#151b28; border:1px solid #39445a; border-radius:10px; box-shadow:0 16px 42px #000b; color:var(--text); }
@@ -97,8 +104,8 @@
   <div class="header">
     <div class="brand">
       <div class="title">
-        <h1>TetherXDR <span style="font-size:11px;color:var(--accent);font-weight:600;">v0.1.0-alpha.11</span></h1>
-        <p id="subtitle">11 英寸 iPad Pro M4 · 2420×1668 @ 120Hz 有线扩展屏</p>
+        <h1>TetherXDR <span style="font-size:11px;color:var(--accent);font-weight:600;">@TETHERXDR_VERSION_TAG@</span></h1>
+        <p id="subtitle">Windows 扩展屏 · 有线与无线串流</p>
       </div>
     </div>
     <div class="header-actions">
@@ -125,7 +132,7 @@
 
   <div class="main-grid">
     <div class="card">
-      <h2 data-i18n="sec_display">画面与编码引擎（RTX 4080 双 NVENC）</h2>
+      <h2 data-i18n="sec_display">有线画面与编码引擎</h2>
 
       <div class="row">
         <div class="res-info-heading"><label data-i18n="l_res">分辨率与刷新率</label><button type="button" class="info-btn" id="resInfo" aria-label="查看所有分辨率带宽详情 / View all resolution bandwidth details" aria-haspopup="dialog" aria-controls="resolutionDialog" onclick="showResolutionInfo()">i</button><div class="res-popover" id="resHover" role="tooltip"></div><small data-i18n="s_res">原生 2420×1668@120Hz 点对点匹配</small></div>
@@ -162,7 +169,15 @@
 
       <div class="row">
         <div><label data-i18n="l_mirror">镜像模式（默认扩展屏）</label><small data-i18n="s_mirror">关闭为独立扩展副屏，开启为同步镜像</small></div>
-        <input type="checkbox" id="chkMirror" onchange="pushConfig()">
+        <input type="checkbox" id="chkMirror" onchange="updateDisplayPlacementControl();pushConfig()">
+      </div>
+      <div class="row">
+        <div><label for="selPlacement" data-i18n="l_placement">扩展屏位置</label><small data-i18n="s_placement">适用于有线和无线扩展屏。</small></div>
+        <select id="selPlacement" onchange="saveDisplayPlacement()">
+          <option value="2" selected data-i18n="placement_left">固定在主屏幕左侧</option>
+          <option value="1" data-i18n="placement_remember">记住上次位置</option>
+          <option value="0" data-i18n="placement_windows">由 Windows 管理</option>
+        </select>
       </div>
     </div>
 
@@ -184,7 +199,7 @@
       </div>
 
       <div class="row">
-        <div><label data-i18n="l_audio">低延迟有线音频（48kHz PCM）</label><small data-i18n="s_audio">可选：将 Windows 声音 0 编解码延迟传至 iPad 四扬声器</small></div>
+        <div><label data-i18n="l_audio">低延迟音频（48kHz PCM）</label><small data-i18n="s_audio">将 Windows 声音传至 iPad</small></div>
         <input type="checkbox" id="chkAudio" onchange="pushConfig()">
       </div>
 
@@ -201,12 +216,28 @@
   </div>
 
   <div class="card" style="margin-top:14px;">
+    <h2 data-i18n="sec_wireless">无线连接</h2>
+    <div class="row">
+      <div><label for="chkWireless" data-i18n="l_wireless">允许已配对的 iPad 连接</label><small id="wirelessHost" data-i18n="s_wireless">在 iPad 的 XDR 菜单选择无线模式并调整画质。</small></div>
+      <input type="checkbox" id="chkWireless" onchange="pushWireless()">
+    </div>
+    <div class="row" id="wirelessRelayRow" hidden>
+      <div><label for="txtRelay" data-i18n="l_relay">中继地址（可选）</label><small data-i18n="s_relay">跨网时，两端填同一台中继的主机名或 IP，默认 TCP 27422。</small></div>
+      <input type="text" id="txtRelay" placeholder="relay.example.com:27422" maxlength="259" style="width:220px;" onchange="pushWireless()">
+    </div>
+    <div id="pairActions" hidden>
+      <button class="btn" onclick="sendAction('show_wireless_key')" data-i18n="b_show_key">显示配对密钥</button>
+    </div>
+    <small id="wirelessError" role="status"></small>
+  </div>
+
+  <div class="card" style="margin-top:14px;">
     <h2 data-i18n="sec_lat">全链路毫秒级分项延迟与诊断日志</h2>
     <div class="latency-bar">
       <div class="lat-chip"><span data-i18n="lat_cap">采集</span>: <b id="lCap">0.0</b> ms</div>
       <div class="lat-chip"><span data-i18n="lat_conv">GPU转换</span>: <b id="lConv">0.0</b> ms</div>
       <div class="lat-chip"><span data-i18n="lat_enc">NVENC编码</span>: <b id="lEnc">0.0</b> ms</div>
-      <div class="lat-chip"><span data-i18n="lat_net">有线传输</span>: <b id="lNet">0.0</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_net">传输</span>: <b id="lNet">0.0</b> ms</div>
       <div class="lat-chip"><span data-i18n="lat_dec">iPad解码</span>: <b id="lDec">0.0</b> ms</div>
       <div class="lat-chip"><span data-i18n="lat_queue">解码队列</span>: <b id="lQueue">—</b> ms</div>
       <div class="lat-chip"><span data-i18n="lat_ren">Drawable呈现延迟</span>: <b id="lRen">0.0</b> ms</div>
@@ -224,38 +255,48 @@
 let lang = 'zh';
 const dict = {
   zh: {
-    subtitle: '11 英寸 iPad Pro M4 · 2420×1668 @ 120Hz 有线扩展屏',
+    subtitle: 'Windows 扩展屏 · 有线与无线串流',
+    sec_wireless:'无线连接', l_wireless:'允许已配对的 iPad 连接', s_wireless:'在 iPad 的 XDR 菜单选择无线模式并调整画质。',
+    l_relay:'中继地址（可选）', s_relay:'跨网时，两端填同一台中继的主机名或 IP，默认 TCP 27422。',
+    b_show_key:'显示配对密钥', b_select_key:'选中密钥', b_rotate_key:'更新密钥',
     m_fps:'实时帧率', m_lat:'端到端延迟', m_bw:'实时码率', m_vdd:'虚拟显示器', m_mux:'Apple USB 服务', m_dev:'已连接设备',
-    sec_display:'画面与编码引擎（RTX 4080 双 NVENC）', sec_link:'有线通道、外设与护屏', sec_lat:'全链路毫秒级分项延迟与诊断日志',
+    sec_display:'有线画面与编码引擎', sec_link:'有线通道、外设与护屏', sec_lat:'全链路毫秒级分项延迟与诊断日志',
     l_res:'分辨率与刷新率', s_res:'每档右侧 i 查看像素负载与测量边界',
     l_chroma:'色度模式（4:4:4 锐度）', s_chroma:'双流纯硬解 4:4:4 让代码红蓝细字零发虚',
     l_color:'色彩空间与 HDR', s_color:'10-bit Display P3 或 1600 尼特 HDR10',
     l_bitrate:'目标码率：', s_bitrate:'提高码率可减轻压缩失真',
     l_mirror:'镜像模式（默认扩展屏）', s_mirror:'关闭为独立扩展副屏，开启为同步镜像',
+    l_placement:'扩展屏位置', s_placement:'适用于有线和无线扩展屏。',
+    placement_left:'固定在主屏幕左侧', placement_remember:'记住上次位置', placement_windows:'由 Windows 管理',
     l_tx:'有线传输通道', s_tx:'默认优先直连网卡，无则毫秒回退 USB 隧道',
     l_ip:'直连网卡目标 IP（可选）', s_ip:'留空自动探测；接入有线网卡直连时可指定',
-    l_audio:'低延迟有线音频（48kHz PCM）', s_audio:'可选：将 Windows 声音 0 编解码延迟传至 iPad 四扬声器',
+    l_audio:'低延迟音频（48kHz PCM）', s_audio:'将 Windows 声音传至 iPad',
     l_pen:'Apple Pencil Pro + 10 指触控注入', s_pen:'笔压 / 倾斜 / 笔身旋转 / 悬停 -> Windows Ink',
     l_oled:'串联 OLED 防烧屏保护', s_oled:'锁屏/休眠/静止超时自动切纯黑像素熄灭',
-    lat_cap:'采集', lat_conv:'GPU转换', lat_enc:'NVENC编码', lat_net:'有线传输', lat_dec:'iPad解码', lat_queue:'解码队列等待', lat_ren:'Drawable呈现延迟',
+    lat_cap:'采集', lat_conv:'GPU转换', lat_enc:'NVENC编码', lat_net:'传输', lat_dec:'iPad解码', lat_queue:'解码队列等待', lat_ren:'Drawable呈现延迟',
     b_repair:'重启虚拟显示驱动', b_reconn:'立即重新探测连接', b_vdd:'安装/配置虚拟显示驱动', b_docs:'打开文档与排错目录', b_close:'关闭',
     d_protocol:'协议通道', d_phy:'协商链路速率', d_cable:'线材物理能力', d_stream:'压缩码流与输出'
   },
   en: {
-    subtitle: '11-inch iPad Pro M4 · 2420×1668 @ 120Hz wired display',
+    subtitle: 'Windows extended display · wired and wireless streaming',
+    sec_wireless:'Wireless connection', l_wireless:'Allow paired iPad connections', s_wireless:'Choose wireless and adjust quality in the iPad XDR menu.',
+    l_relay:'Relay address (optional)', s_relay:'Enter the same relay hostname or IP on both devices. Default TCP port 27422.',
+    b_show_key:'Show pairing key', b_select_key:'Select key', b_rotate_key:'Replace key',
     m_fps:'Live FPS', m_lat:'End-to-End', m_bw:'Bitrate', m_vdd:'Virtual Display', m_mux:'Apple USB Mux', m_dev:'Connected iPad',
-    sec_display:'Display & Encoder (RTX 4080 Dual NVENC)', sec_link:'Wired Transport, Input & OLED Care', sec_lat:'Per-Stage Latency Telemetry & Logs',
+    sec_display:'Wired Display & Encoder', sec_link:'Wired Transport, Input & OLED Care', sec_lat:'Per-Stage Latency Telemetry & Logs',
     l_res:'Resolution & Refresh', s_res:'Use the i button for each tier’s pixel load and limits',
     l_chroma:'Chroma Pipeline (4:4:4)', s_chroma:'Dual-Stream HW 4:4:4 for razor-sharp code & UI',
     l_color:'Color Space & HDR', s_color:'10-bit Display P3 SDR or 1600-nit HDR10 XDR',
     l_bitrate:'Target Bitrate: ', s_bitrate:'Higher bitrate reduces compression artifacts',
     l_mirror:'Mirror Display Mode', s_mirror:'Off = Extended Desktop, On = Cloned Display',
+    l_placement:'Extended display position', s_placement:'Applies to wired and wireless extended displays.',
+    placement_left:'Pin to the left of the primary display', placement_remember:'Remember the last position', placement_windows:'Let Windows manage the position',
     l_tx:'Wired Transport Mode', s_tx:'Auto prefers Wired NIC with instant USB tunnel fallback',
     l_ip:'Direct Wired NIC IP (Optional)', s_ip:'Leave blank for auto-probe',
-    l_audio:'Low-Latency Wired Audio (48kHz PCM)', s_audio:'Optional 0ms codec delay audio to iPad quad speakers',
+    l_audio:'Low-Latency Audio (48kHz PCM)', s_audio:'Stream Windows audio to iPad',
     l_pen:'Apple Pencil Pro + 10-Finger Touch', s_pen:'Pressure / Tilt / Barrel Roll / Hover -> Windows Ink',
     l_oled:'Tandem OLED Burn-In Care', s_oled:'Pure black pixel-off on PC sleep/lock/idle',
-    lat_cap:'Capture', lat_conv:'GPU Conv', lat_enc:'NVENC', lat_net:'Wired', lat_dec:'Decode', lat_queue:'Decode queue wait', lat_ren:'Drawable present latency',
+    lat_cap:'Capture', lat_conv:'GPU Conv', lat_enc:'NVENC', lat_net:'Transport', lat_dec:'Decode', lat_queue:'Decode queue wait', lat_ren:'Drawable present latency',
     b_repair:'Restart virtual display driver', b_reconn:'Reconnect Now', b_vdd:'Install / Configure VDD', b_docs:'Open Docs & Troubleshooting', b_close:'Close',
     d_protocol:'Protocol path', d_phy:'Negotiated link rate', d_cable:'Cable physical capability', d_stream:'Compressed stream & output'
   }
@@ -355,6 +396,60 @@ function sendAction(act) {
   }
 }
 
+function saveDisplayPlacement() {
+  const mode = Number(document.getElementById('selPlacement').value);
+  if (window.chrome?.webview) window.chrome.webview.postMessage(JSON.stringify({cmd:'update_display_placement', mode}));
+}
+
+window.setDisplayPlacement = function(mode) {
+  document.getElementById('selPlacement').value = String(mode);
+};
+
+function updateDisplayPlacementControl() {
+  document.getElementById('selPlacement').disabled = document.getElementById('chkMirror').checked;
+}
+
+function pushWireless() {
+  const enabled = document.getElementById('chkWireless').checked;
+  const relay = document.getElementById('txtRelay').value.trim();
+  document.getElementById('wirelessRelayRow').hidden = !enabled;
+  document.getElementById('pairActions').hidden = !enabled;
+  if (window.chrome?.webview) window.chrome.webview.postMessage(JSON.stringify({cmd:'update_wireless', enabled, relay}));
+}
+
+window.wirelessConfigured = function(error, addresses) {
+  const enabled = document.getElementById('chkWireless').checked;
+  const relay = document.getElementById('txtRelay').value.trim();
+  const zh = lang === 'zh';
+  const status = document.getElementById('wirelessError');
+  if (error === 'address') {
+    status.textContent = zh ? '请输入主机名或 IPv4 地址，可加 :端口。' : 'Enter a hostname or IPv4 address with an optional :port.';
+    return;
+  }
+  if (error === 'key') {
+    status.textContent = zh ? '无法在 Windows 凭据管理器中保存配对密钥。' : 'Windows Credential Manager could not save the pairing key.';
+    return;
+  }
+  status.textContent = '';
+  localStorage.setItem('tetherxdr.wireless', JSON.stringify({enabled, relay}));
+  document.getElementById('wirelessHost').textContent = enabled && addresses
+    ? `${zh ? '本机直连地址' : 'Direct addresses'} · ${addresses} · TCP 27421`
+    : dict[lang].s_wireless;
+};
+
+window.showWirelessKey = function(key) {
+  const dialog = document.getElementById('wirelessDialog');
+  const field = document.getElementById('wirelessKey');
+  field.value = key;
+  if (!dialog.open) dialog.showModal();
+  field.select();
+};
+
+function replaceWirelessKey() {
+  if (confirm(lang === 'zh' ? '更新密钥后，原已配对的 iPad 需要重新配对。' : 'Replacing the key requires pairing your iPad again.'))
+    sendAction('rotate_wireless_key');
+}
+
 window.updateTelemetry = function(t) {
   const dot = document.getElementById('connDot');
   dot.className = t.connected ? 'dot ok' : 'dot';
@@ -375,7 +470,8 @@ window.updateTelemetry = function(t) {
   document.getElementById('mTot').textContent = t.has_client_stats ? `${tot.toFixed(1)} ms` : '-- ms';
   document.getElementById('mDec').textContent = t.has_client_stats ? (t.client_hw_decode ? 'HW VideoToolbox' : 'SW Fallback') : '—';
   document.getElementById('mBw').textContent = `${t.bitrate_mbps.toFixed(0)} Mbps`;
-  document.getElementById('dProtocol').textContent = t.connected ? `${t.active_transport} · TXDR v1 / TCP` : (lang === 'zh' ? '等待连接' : 'Waiting for connection');
+  const wireless = t.active_transport.startsWith('Wireless');
+  document.getElementById('dProtocol').textContent = t.connected ? `${t.active_transport} · ${wireless ? 'AES-GCM / TCP' : 'TXDR v1 / TCP'}` : (lang === 'zh' ? '等待连接' : 'Waiting for connection');
   const rateSource = t.active_transport === 'Wired NIC' ? (lang === 'zh' ? '本机网卡报告' : 'Local NIC report') : (lang === 'zh' ? 'USB 端口报告' : 'USB port report');
   const negotiated = t.negotiated_rate_known ? (t.negotiated_rate_state === 2 ? (lang === 'zh' ? `${rateSource} ≥ ${t.link_rate_mbps} Mb/s 级（准确值未公开）` : `${rateSource} ≥ ${t.link_rate_mbps} Mb/s class (exact value unavailable)`) : `${rateSource} ${t.link_rate_mbps} Mb/s`) : (lang === 'zh' ? '未由此传输报告' : 'Not reported by this transport');
   document.getElementById('dPhy').textContent = negotiated;
@@ -394,7 +490,9 @@ window.updateTelemetry = function(t) {
   document.getElementById('mDevSub').textContent = setup ? [t.active_transport, setup, problem].filter(Boolean).join(' · ') :
     t.connected ? t.active_transport :
     usbPresent ? (lang === 'zh' ? '请在 iPad 上打开 TetherXDR' : 'Open TetherXDR on iPad') :
-    (lang === 'zh' ? '插线自动连接' : 'Connect a USB cable');
+    (document.getElementById('chkWireless').checked
+      ? (zh ? '等待 USB 或已配对的无线设备' : 'Waiting for a wired or paired wireless device')
+      : (zh ? '插线自动连接' : 'Connect a USB cable'));
   document.getElementById('lCap').textContent = t.capture_ms.toFixed(1);
   document.getElementById('lConv').textContent = t.convert_ms.toFixed(1);
   document.getElementById('lEnc').textContent = t.encode_ms.toFixed(1);
@@ -408,8 +506,29 @@ window.updateTelemetry = function(t) {
     lb.scrollTop = lb.scrollHeight;
   }
 };
-document.addEventListener('DOMContentLoaded', updateResolutionInfo);
+document.addEventListener('DOMContentLoaded', () => {
+  updateResolutionInfo();
+  updateDisplayPlacementControl();
+  sendAction('get_display_placement');
+  try {
+    const saved = JSON.parse(localStorage.getItem('tetherxdr.wireless'));
+    if (saved) {
+      document.getElementById('chkWireless').checked = saved.enabled === true;
+      document.getElementById('txtRelay').value = typeof saved.relay === 'string' ? saved.relay : '';
+    }
+  } catch { }
+  pushWireless();
+});
 </script>
   <dialog id="resolutionDialog" aria-labelledby="resolutionTitle"><h3 id="resolutionTitle">可选分辨率与带宽参考 / Resolution & bandwidth reference</h3><div id="resolutionBody"></div><button class="btn" onclick="document.getElementById('resolutionDialog').close()" data-i18n="b_close">关闭</button></dialog>
+  <dialog id="wirelessDialog" aria-labelledby="wirelessTitle" onclose="document.getElementById('wirelessKey').value=''">
+    <h3 id="wirelessTitle" data-i18n="b_show_key">显示配对密钥</h3>
+    <input id="wirelessKey" aria-labelledby="wirelessTitle" readonly spellcheck="false" autocomplete="off">
+    <p>
+      <button class="btn" onclick="document.getElementById('wirelessKey').select()" data-i18n="b_select_key">选中密钥</button>
+      <button class="btn" onclick="replaceWirelessKey()" data-i18n="b_rotate_key">更新密钥</button>
+      <button class="btn" onclick="document.getElementById('wirelessDialog').close()" data-i18n="b_close">关闭</button>
+    </p>
+  </dialog>
 </body>
 </html>

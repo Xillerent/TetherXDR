@@ -1,0 +1,29 @@
+{
+  "version": "v0.1.0-alpha.18",
+  "status": "candidate-live-tested",
+  "ipadosCI": 47079192685,
+  "ipadosSource": "8312631d5868dbd34a52a83c0b683b251d0b4830",
+  "windowsExeSha256": "9afcdcd3371e250c9fdc2d26f822ffc0cd47f3c943030993797d4170d1629c18",
+  "artifacts": [
+    {
+      "file": "TetherXDR-iPadOS-v0.1.0-alpha.18-unsigned.ipa",
+      "bytes": 210058,
+      "sha256": "5c8a3791680b01df21ba7a03f731256a2d0ff6bcbbf226c2d9c5afcdbda2ec45"
+    },
+    {
+      "file": "TetherXDR-Windows-x64-v0.1.0-alpha.18.zip",
+      "bytes": 335666,
+      "sha256": "9529b61715c6e6a17d33c197dec501affdf2fddff3544f32ca06e051a89633aa"
+    }
+  ],
+  "hardwareVerification": {
+    "windowsBuild": 18,
+    "iPadClientBuild": 15,
+    "scrollMedianFPS": [
+      118.005,
+      120.0
+    ],
+    "iPad18Install": "verified",
+    "overlayAB": "windows/out/verification/alpha18/overlay-ab/summary.json"
+  }
+}

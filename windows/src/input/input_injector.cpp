@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace tetherxdr {
 
@@ -35,6 +37,10 @@ bool InputInjector::Initialize() {
 void InputInjector::Shutdown() {
     ResetActivePointers();
     std::lock_guard<std::mutex> lk(state_mu_);
+    if (zbrush_cleanup_pending_) CancelZBrushMaskStroke();
+    if (zbrush_cleanup_pending_) {
+        TXDR_LOG_WARN("Shutting down with ZBrush input cleanup still pending after retry.");
+    }
     if (pen_device_) {
         DestroySyntheticPointerDevice(pen_device_);
         pen_device_ = nullptr;
@@ -44,6 +50,173 @@ void InputInjector::Shutdown() {
         touch_device_ = nullptr;
     }
     active_touch_pointers_.clear();
+}
+
+HWND InputInjector::ForegroundZBrushWindow() const {
+    HWND window = GetForegroundWindow();
+    if (!window) return nullptr;
+    DWORD processId = 0;
+    if (!GetWindowThreadProcessId(window, &processId) || processId == 0) return nullptr;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process) return nullptr;
+
+    std::wstring imagePath(32768, L'\0');
+    DWORD pathLength = static_cast<DWORD>(imagePath.size());
+    const BOOL queried = QueryFullProcessImageNameW(process, 0, imagePath.data(), &pathLength);
+    CloseHandle(process);
+    if (!queried || pathLength == 0) return nullptr;
+    imagePath.resize(pathLength);
+    const size_t slash = imagePath.find_last_of(L"\\/");
+    const std::wstring_view imageName(imagePath.data() + (slash == std::wstring::npos ? 0 : slash + 1),
+                                      imagePath.size() - (slash == std::wstring::npos ? 0 : slash + 1));
+    return CompareStringOrdinal(imageName.data(), static_cast<int>(imageName.size()),
+                                L"ZBrush.exe", -1, TRUE) == CSTR_EQUAL ? window : nullptr;
+}
+
+bool InputInjector::SendZBrushMouseEvent(POINT screenPosition, DWORD mouseFlags) {
+    const int originX = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int originY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (width <= 1 || height <= 1) return false;
+
+    INPUT events[2]{};
+    events[0].type = INPUT_MOUSE;
+    events[0].mi.dx = MulDiv(screenPosition.x - originX, 65535, width - 1);
+    events[0].mi.dy = MulDiv(screenPosition.y - originY, 65535, height - 1);
+    events[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    if (mouseFlags == 0) return SendInput(1, events, sizeof(INPUT)) == 1;
+    events[1].type = INPUT_MOUSE;
+    events[1].mi.dwFlags = mouseFlags;
+    return SendInput(2, events, sizeof(INPUT)) == 2;
+}
+
+bool InputInjector::SendSyntheticControl(bool down) {
+    if (down == synthetic_ctrl_down_) return true;
+    INPUT event{};
+    event.type = INPUT_KEYBOARD;
+    event.ki.wVk = VK_LCONTROL;
+    event.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+    if (SendInput(1, &event, sizeof(event)) != 1) return false;
+    synthetic_ctrl_down_ = down;
+    return true;
+}
+
+void InputInjector::ReleaseSyntheticControl() {
+    if (synthetic_ctrl_down_ && !SendSyntheticControl(false)) {
+        TXDR_LOG_WARN("Could not release the iPad-synthesized Ctrl modifier; another cleanup event will retry.");
+    }
+}
+
+void InputInjector::TraceZBrushMask(const char* event) const {
+    wchar_t enabled[2]{};
+    if (GetEnvironmentVariableW(L"TETHERXDR_INPUT_TRACE", enabled, _countof(enabled)) != 0) {
+        TXDR_LOG_INFO(std::string("[input] ZBrush Ctrl+Pencil mask: ") + event);
+    }
+}
+
+void InputInjector::CancelZBrushMaskStroke() {
+    if (zbrush_mask_stroke_ || zbrush_mouse_down_) zbrush_refresh_pen_pending_ = true;
+    if (zbrush_mouse_down_) {
+        INPUT up{};
+        up.type = INPUT_MOUSE;
+        up.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        // Deliver a real global button-up without moving the cursor. If ZBrush
+        // retained mouse capture, Windows routes it there even after focus shifts.
+        if (SendInput(1, &up, sizeof(up)) == 1) zbrush_mouse_down_ = false;
+    }
+    // Keep iPad Ctrl held until the paired mouse-up is actually delivered; this
+    // preserves the window owner and permits the periodic validator to retry.
+    if (!zbrush_mouse_down_) ReleaseSyntheticControl();
+    zbrush_cleanup_pending_ = zbrush_mouse_down_ || synthetic_ctrl_down_;
+    if (zbrush_mask_stroke_ && !zbrush_cleanup_pending_)
+        TraceZBrushMask("stroke canceled/ended; compatibility state released");
+    zbrush_mask_stroke_ = false;
+    if (!zbrush_cleanup_pending_) {
+        zbrush_local_ctrl_ = false;
+        zbrush_mask_window_ = nullptr;
+        RefreshPenDeviceAfterZBrush();
+    }
+    zbrush_focus_watch_.store(zbrush_mask_stroke_ || zbrush_cleanup_pending_ || zbrush_pressure_scope_active_,
+                              std::memory_order_release);
+}
+
+bool InputInjector::IsPointInsideWindow(HWND window, POINT screenPosition) const {
+    if (!window || GetForegroundWindow() != window) return false;
+    POINT clientPosition = screenPosition;
+    RECT clientRect{};
+    if (!ScreenToClient(window, &clientPosition) || !GetClientRect(window, &clientRect) ||
+        !PtInRect(&clientRect, clientPosition)) return false;
+    const HWND hit = WindowFromPoint(screenPosition);
+    return hit && GetAncestor(hit, GA_ROOT) == window;
+}
+
+void InputInjector::TraceZBrushPressure(const std::string& event) const {
+    wchar_t enabled[2]{};
+    if (GetEnvironmentVariableW(L"TETHERXDR_INPUT_TRACE", enabled, _countof(enabled)) != 0) {
+        TXDR_LOG_INFO(std::string("[input] ZBrush pressure: ") + event);
+    }
+}
+
+void InputInjector::ClearZBrushPressureScope() {
+    zbrush_pressure_scope_active_ = false;
+    zbrush_pressure_window_ = nullptr;
+    zbrush_pressure_strength_percent_ = kPenPressureStrengthDefault;
+    zbrush_pressure_peak_raw_ = 0.0f;
+    zbrush_pressure_peak_scaled_ = 0.0f;
+    zbrush_focus_watch_.store(zbrush_mask_stroke_ || zbrush_cleanup_pending_, std::memory_order_release);
+}
+
+void InputInjector::CancelZBrushPressureStroke() {
+    if (!zbrush_pressure_scope_active_) return;
+    if (pen_device_ && pen_in_contact_) {
+        POINTER_TYPE_INFO canceled = last_pen_info_;
+        canceled.type = PT_PEN;
+        canceled.penInfo.pointerInfo.pointerType = PT_PEN;
+        canceled.penInfo.pointerInfo.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
+        if (!InjectSyntheticPointerInput(pen_device_, &canceled, 1)) {
+            TXDR_LOG_WARN("Could not cancel the scoped ZBrush pressure stroke; recreating PT_PEN.");
+            ClearZBrushPressureScope();
+            RecoverPenDevice();
+            return;
+        }
+        last_pen_info_ = canceled;
+    }
+    pen_in_contact_ = false;
+    pen_in_range_ = false;
+    TraceZBrushPressure("scoped stroke canceled after focus/target change peak_raw=" +
+        std::to_string(zbrush_pressure_peak_raw_) + " peak_injected=" +
+        std::to_string(zbrush_pressure_peak_scaled_));
+    ClearZBrushPressureScope();
+}
+
+void InputInjector::RefreshPenDeviceAfterZBrush() {
+    if (!zbrush_refresh_pen_pending_ || zbrush_cleanup_pending_) return;
+    zbrush_refresh_pen_pending_ = false;
+    if (pen_device_) DestroySyntheticPointerDevice(pen_device_);
+    pen_device_ = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+    pen_in_contact_ = false;
+    pen_in_range_ = false;
+    last_pen_info_ = {};
+    if (pen_device_) {
+        TraceZBrushMask("native PT_PEN device refreshed after compatibility drag");
+    } else {
+        TXDR_LOG_WARN("Could not recreate PT_PEN after ZBrush mouse compatibility; the next native event will retry.");
+    }
+}
+
+void InputInjector::ValidateActiveInputTarget() {
+    if (!zbrush_focus_watch_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(state_mu_);
+    if (zbrush_cleanup_pending_) {
+        CancelZBrushMaskStroke();
+    }
+    if (zbrush_pressure_scope_active_ && GetForegroundWindow() != zbrush_pressure_window_) {
+        CancelZBrushPressureStroke();
+    }
+    if (zbrush_mask_stroke_ && GetForegroundWindow() != zbrush_mask_window_) {
+        CancelZBrushMaskStroke();
+    }
 }
 
 void InputInjector::ResetActivePointers() {
@@ -81,10 +254,21 @@ void InputInjector::ResetActivePointers() {
         }
     }
     active_touch_pointers_.clear();
+    CancelZBrushMaskStroke();
+    CancelZBrushPressureStroke();
+    if (zbrush_mask_mode_enabled_) TraceZBrushMask("mode cleared by input reset");
+    zbrush_mask_mode_enabled_ = false;
 }
 
 void InputInjector::RecreateDevices() {
     std::lock_guard<std::mutex> lk(state_mu_);
+    CancelZBrushMaskStroke();
+    CancelZBrushPressureStroke();
+    if (zbrush_cleanup_pending_) {
+        TXDR_LOG_WARN("Deferring PT_PEN recreation until ZBrush mouse/Control cleanup succeeds.");
+        RecoverTouchDevice();
+        return;
+    }
     RecoverPenDevice();
     RecoverTouchDevice();
 }
@@ -92,6 +276,11 @@ void InputInjector::RecreateDevices() {
 // Destroying a synthetic device discards its OS-side pointer lifecycle. Rebuild
 // only the failed device so one rejected frame cannot strand all future input.
 void InputInjector::RecoverPenDevice() {
+    ClearZBrushPressureScope();
+    if (zbrush_mask_stroke_ || zbrush_cleanup_pending_ || zbrush_refresh_pen_pending_) {
+        CancelZBrushMaskStroke();
+        return; // Cancellation refreshes PT_PEN after all compatibility state is released.
+    }
     if (pen_device_) DestroySyntheticPointerDevice(pen_device_);
     pen_device_ = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
     pen_in_contact_ = false;
@@ -111,6 +300,8 @@ void InputInjector::SetTargetMonitorRect(const RECT& monitorRect) {
         EqualRect(&target_rect_, &monitorRect)) return;
     // An in-flight pointer was created on the old rectangle. End that lifecycle
     // before any Windows events can use coordinates from the new rectangle.
+    CancelZBrushMaskStroke();
+    CancelZBrushPressureStroke();
     if (pen_in_range_) RecoverPenDevice();
     if (!active_touch_pointers_.empty()) RecoverTouchDevice();
     target_rect_ = monitorRect;
@@ -182,6 +373,10 @@ void InputInjector::ExecuteCustomPenAction(PenActionCode action, LONG screenX, L
 
 void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
     std::lock_guard<std::mutex> lk(state_mu_);
+    if (zbrush_cleanup_pending_) {
+        CancelZBrushMaskStroke();
+        if (zbrush_cleanup_pending_) return;
+    }
     if (!std::isfinite(ev.norm_x) || !std::isfinite(ev.norm_y) || !std::isfinite(ev.pressure) ||
         !std::isfinite(ev.tilt_x_deg) || !std::isfinite(ev.tilt_y_deg) ||
         !std::isfinite(ev.roll_deg) || !std::isfinite(ev.hover_z)) return;
@@ -215,11 +410,135 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
     // Keep the local lifecycle in sync with the OS: failed injections must not
     // make a later UPDATE/UP look like it belongs to a pointer Windows never saw.
     const bool newPointer = !pen_in_range_ && (state == PenEventState::Hover || state == PenEventState::Down);
-    if ((pen_in_contact_ && (state == PenEventState::Hover || state == PenEventState::Leave ||
-                            state == PenEventState::Down)) ||
-        (!pen_in_contact_ && (state == PenEventState::Move || state == PenEventState::Up ||
-                             state == PenEventState::Cancel)) ||
-        (state == PenEventState::Leave && !pen_in_range_)) return;
+    if (!zbrush_mask_stroke_ &&
+        ((pen_in_contact_ && (state == PenEventState::Hover || state == PenEventState::Leave ||
+                             state == PenEventState::Down)) ||
+         (!pen_in_contact_ && (state == PenEventState::Move || state == PenEventState::Up ||
+                              state == PenEventState::Cancel)) ||
+         (state == PenEventState::Leave && !pen_in_range_))) return;
+
+    const POINT screenPosition{position.x + virtualOrigin.x, position.y + virtualOrigin.y};
+    const bool maskModeEnabled = (ev.reserved & kPenModifierZBrushMaskEnabled) != 0;
+    const bool ipadCtrl = (ev.reserved & kPenModifierCtrl) != 0;
+    if (maskModeEnabled != zbrush_mask_mode_enabled_) {
+        zbrush_mask_mode_enabled_ = maskModeEnabled;
+        TraceZBrushMask(maskModeEnabled ? "mode enabled" : "mode disabled");
+    }
+    const bool windowsCtrl = maskModeEnabled && (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+
+    if (zbrush_mask_stroke_) {
+        if (!maskModeEnabled || GetForegroundWindow() != zbrush_mask_window_) {
+            CancelZBrushMaskStroke();
+            return;
+        }
+        if (!IsPointInsideWindow(zbrush_mask_window_, screenPosition)) {
+            CancelZBrushMaskStroke();
+            return;
+        }
+        if (state == PenEventState::Move) {
+            if (zbrush_local_ctrl_ && !windowsCtrl && !ipadCtrl) {
+                CancelZBrushMaskStroke();
+                return;
+            }
+            if (ipadCtrl && !windowsCtrl && !synthetic_ctrl_down_ && !SendSyntheticControl(true)) {
+                CancelZBrushMaskStroke();
+                return;
+            }
+            if (!SendZBrushMouseEvent(screenPosition, 0)) {
+                CancelZBrushMaskStroke();
+                return;
+            }
+            last_zbrush_screen_position_ = screenPosition;
+            return;
+        }
+        if (state == PenEventState::Up) {
+            if ((ipadCtrl || zbrush_local_ctrl_) && !windowsCtrl && !synthetic_ctrl_down_)
+                SendSyntheticControl(true);
+            if (!SendZBrushMouseEvent(screenPosition, MOUSEEVENTF_LEFTUP)) {
+                CancelZBrushMaskStroke();
+                return;
+            }
+            zbrush_mouse_down_ = false;
+            last_zbrush_screen_position_ = screenPosition;
+            zbrush_refresh_pen_pending_ = true;
+            CancelZBrushMaskStroke();
+            return;
+        }
+        if (state == PenEventState::Cancel || state == PenEventState::Leave || state == PenEventState::Down) {
+            CancelZBrushMaskStroke();
+            return;
+        }
+    } else if (state == PenEventState::Down && maskModeEnabled) {
+        HWND zbrushWindow = ForegroundZBrushWindow();
+        if (zbrushWindow && (ipadCtrl || windowsCtrl)) {
+            const bool insideWindow = IsPointInsideWindow(zbrushWindow, screenPosition);
+            const bool physicalMouseDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+            if (!insideWindow || physicalMouseDown) {
+                TraceZBrushMask("compatibility stroke suppressed outside ZBrush client or during physical mouse input");
+                return; // Never forward a Ctrl stroke into an adjacent application.
+            }
+            if (pen_in_range_ && pen_device_) {
+                POINTER_TYPE_INFO leave = last_pen_info_;
+                leave.type = PT_PEN;
+                leave.penInfo.pointerInfo.pointerType = PT_PEN;
+                leave.penInfo.pointerInfo.pointerFlags = POINTER_FLAG_UPDATE;
+                if (!InjectSyntheticPointerInput(pen_device_, &leave, 1)) RecoverPenDevice();
+                pen_in_range_ = false;
+                pen_in_contact_ = false;
+            }
+            zbrush_refresh_pen_pending_ = true;
+            if (ipadCtrl && !windowsCtrl && !SendSyntheticControl(true)) {
+                TraceZBrushMask("could not synthesize iPad Control; stroke suppressed");
+                CancelZBrushMaskStroke();
+                return;
+            }
+            if (GetForegroundWindow() != zbrushWindow ||
+                !SendZBrushMouseEvent(screenPosition, MOUSEEVENTF_LEFTDOWN)) {
+                ReleaseSyntheticControl();
+                zbrush_cleanup_pending_ = synthetic_ctrl_down_;
+                zbrush_focus_watch_.store(zbrush_cleanup_pending_, std::memory_order_release);
+                if (zbrush_cleanup_pending_) zbrush_mask_window_ = zbrushWindow;
+                TraceZBrushMask("mouse drag start failed or ZBrush lost foreground; stroke suppressed");
+                if (!zbrush_cleanup_pending_) CancelZBrushMaskStroke();
+                return;
+            }
+            zbrush_mask_stroke_ = true;
+            zbrush_focus_watch_.store(true, std::memory_order_release);
+            zbrush_cleanup_pending_ = false;
+            zbrush_mouse_down_ = true;
+            zbrush_local_ctrl_ = windowsCtrl;
+            zbrush_mask_window_ = zbrushWindow;
+            last_zbrush_screen_position_ = screenPosition;
+            TraceZBrushMask(ipadCtrl ? "iPad Ctrl mask stroke started" : "Windows Ctrl mask stroke started");
+            return;
+        }
+    }
+
+    if (state == PenEventState::Down) {
+        ClearZBrushPressureScope();
+        global_pressure_strength_percent_ = DecodePenGlobalPressureStrengthPercent(ev.reserved);
+        const uint16_t requestedStrength = DecodePenPressureStrengthPercent(ev.reserved);
+        // Default strength takes the exact existing path without a process/window query.
+        if (requestedStrength != kPenPressureStrengthDefault) {
+            const HWND targetWindow = ForegroundZBrushWindow();
+            if (targetWindow && IsPointInsideWindow(targetWindow, screenPosition)) {
+                zbrush_pressure_scope_active_ = true;
+                zbrush_pressure_window_ = targetWindow;
+                zbrush_pressure_strength_percent_ = requestedStrength;
+                zbrush_focus_watch_.store(true, std::memory_order_release);
+            }
+        }
+    } else if (zbrush_pressure_scope_active_ &&
+               !IsPointInsideWindow(zbrush_pressure_window_, screenPosition)) {
+        CancelZBrushPressureStroke();
+        return;
+    }
+
+    const float globalPressureGain = static_cast<float>(global_pressure_strength_percent_) / 100.0f;
+    const float zbrushPressureGain = zbrush_pressure_scope_active_
+        ? static_cast<float>(zbrush_pressure_strength_percent_) / 100.0f : 1.0f;
+    const float pressureGain = globalPressureGain * zbrushPressureGain;
+    const float scaledPressure = std::clamp(ev.pressure * pressureGain, 0.0f, 1.0f);
     POINTER_FLAGS flags = POINTER_FLAG_NONE;
     switch (state) {
     case PenEventState::Hover:
@@ -253,7 +572,7 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
     }
 
     pen.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y | PEN_MASK_ROTATION;
-    pen.pressure = static_cast<UINT32>(std::clamp(ev.pressure, 0.0f, 1.0f) * 1024.0f);
+    pen.pressure = static_cast<UINT32>(scaledPressure * 1024.0f);
     pen.tiltX = static_cast<INT32>(std::clamp(ev.tilt_x_deg, -90.0f, 90.0f));
     pen.tiltY = static_cast<INT32>(std::clamp(ev.tilt_y_deg, -90.0f, 90.0f));
     int rot = static_cast<int>(std::lround(ev.roll_deg)) % 360;
@@ -272,6 +591,14 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
     }
 
     last_pen_info_ = info;
+    if (zbrush_pressure_scope_active_) {
+        zbrush_pressure_peak_raw_ = std::max(zbrush_pressure_peak_raw_, ev.pressure);
+        zbrush_pressure_peak_scaled_ = std::max(zbrush_pressure_peak_scaled_, scaledPressure);
+        if (state == PenEventState::Down) {
+            TraceZBrushPressure("stroke start strength=" + std::to_string(zbrush_pressure_strength_percent_) +
+                "% raw=" + std::to_string(ev.pressure) + " injected=" + std::to_string(scaledPressure));
+        }
+    }
     switch (state) {
     case PenEventState::Hover: pen_in_range_ = true; pen_in_contact_ = false; break;
     case PenEventState::Down:
@@ -279,6 +606,15 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
     case PenEventState::Up: pen_in_range_ = true; pen_in_contact_ = false; break;
     case PenEventState::Cancel:
     case PenEventState::Leave: pen_in_range_ = false; pen_in_contact_ = false; break;
+    }
+    if (state == PenEventState::Up) {
+        if (zbrush_pressure_scope_active_) {
+            TraceZBrushPressure("stroke complete peak_raw=" + std::to_string(zbrush_pressure_peak_raw_) +
+                " peak_injected=" + std::to_string(zbrush_pressure_peak_scaled_));
+        }
+        ClearZBrushPressureScope();
+    } else if (state == PenEventState::Cancel || state == PenEventState::Leave) {
+        ClearZBrushPressureScope();
     }
 }
 

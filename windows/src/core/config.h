@@ -6,6 +6,8 @@
 
 namespace tetherxdr {
 
+enum class VirtualDisplayPlacement : uint32_t { WindowsManaged, Remember, LeftOfPrimary };
+
 struct AppConfig {
     uint16_t width = 2420;
     uint16_t height = 1668;
@@ -15,10 +17,14 @@ struct AppConfig {
     ColorSpace color_space = ColorSpace::DisplayP3Sdr;   // Default: 10-bit Display P3 SDR (switchable to HDR10)
     TransportMode transport_mode = TransportMode::Auto;  // Default: Auto (Wired NIC first -> usbmuxd fallback)
     std::string wired_nic_ip = "";                       // Optional manual direct wired IP
+    std::string wireless_pairing_key;                    // Empty disables inbound wireless connections
+    std::string wireless_relay;                          // Optional relay hostname and port
+    bool wireless_session = false;                      // Only set on the effective streaming configuration
     uint16_t tcp_port = kDefaultTcpPort;
     uint32_t bitrate_mbps = 180;                         // 40..300 Mbps
     bool audio_enabled = false;                          // Optional low-latency 48kHz PCM audio
     bool mirror_mode = false;                            // false=Extend, true=Duplicate
+    VirtualDisplayPlacement display_placement = VirtualDisplayPlacement::LeftOfPrimary;
     bool auto_vdd_manage = true;                         // Auto create VDD on connect & remove on disconnect
     bool oled_protect = true;
     uint32_t oled_idle_seconds = 300;

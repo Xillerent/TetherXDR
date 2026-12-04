@@ -19,6 +19,7 @@ WiredTransport::WiredTransport() {
 
 WiredTransport::~WiredTransport() {
     Disconnect();
+    StopWireless();
     if (winsock_ok_) WSACleanup();
 }
 
@@ -163,23 +164,22 @@ SOCKET WiredTransport::TryConnectWiredNic(const std::string& manualIp, uint16_t 
     return INVALID_SOCKET;
 }
 
-bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTransport, bool* usbDevicePresent,
-                              int32_t* connectedUsbId, int32_t retainedUsbId) {
+bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTransport, bool* usbDevicePresent) {
     if (usbDevicePresent) *usbDevicePresent = false;
-    if (connectedUsbId) *connectedUsbId = 0;
     Disconnect();
     std::lock_guard<std::mutex> lifecycle(lifecycle_mu_);
     if (!winsock_ok_) return false;
 
     SOCKET s = INVALID_SOCKET;
     outActiveTransport = "None";
+    ActiveTransport type = ActiveTransport::None;
 
-    // Auto mode: Wired NIC first -> instant fallback to usbmuxd USB tunnel
-    if (retainedUsbId == 0 &&
-        (cfg.transport_mode == TransportMode::Auto || cfg.transport_mode == TransportMode::WiredNic)) {
+    // Give an available wired listener priority over a queued wireless handshake.
+    if (cfg.transport_mode == TransportMode::Auto || cfg.transport_mode == TransportMode::WiredNic) {
         s = TryConnectWiredNic(cfg.wired_nic_ip, cfg.tcp_port);
         if (s != INVALID_SOCKET) {
             outActiveTransport = "Wired NIC";
+            type = ActiveTransport::WiredNic;
             active_nic_index_.store(LocalEthernetIndex(s));
         }
     }
@@ -188,18 +188,29 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
         (cfg.transport_mode == TransportMode::Auto || cfg.transport_mode == TransportMode::UsbMuxOnly)) {
         auto devs = UsbMuxClient::ListUsbDevices();
         for (const auto& d : devs) {
-            if (retainedUsbId != 0 && d.device_id != retainedUsbId) continue;
             if (usbDevicePresent) *usbDevicePresent = true;
             s = UsbMuxClient::ConnectToDevicePort(d.device_id, cfg.tcp_port);
             if (s != INVALID_SOCKET) {
-                if (connectedUsbId) *connectedUsbId = d.device_id;
                 outActiveTransport = "USB usbmuxd";
+                type = ActiveTransport::Usb;
                 TXDR_LOG_INFO("Connected via USB usbmuxd tunnel.");
                 break;
             }
         }
     }
 
+    auto wireless = std::unique_ptr<WirelessCrypto>{};
+    if (s == INVALID_SOCKET) {
+        bool viaRelay = false;
+        s = wireless_acceptor_.Poll(cfg.wireless_pairing_key, cfg.wireless_relay, wireless, viaRelay);
+        if (s != INVALID_SOCKET) {
+            type = viaRelay ? ActiveTransport::WirelessRelay : ActiveTransport::WirelessDirect;
+            outActiveTransport = viaRelay ? "Wireless Relay" : "Wireless Direct";
+            TXDR_LOG_INFO("Authenticated iPad over " + outActiveTransport + ".");
+        }
+    } else {
+        wireless_acceptor_.Stop();
+    }
     if (s == INVALID_SOCKET) {
         return false;
     }
@@ -207,6 +218,8 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
     {
         std::lock_guard<std::mutex> sendLock(send_mu_);
         sock_ = s;
+        wireless_crypto_ = std::move(wireless);
+        active_type_.store(type);
         connected_.store(true);
     }
     recv_thread_ = std::thread(&WiredTransport::RecvLoop, this, s);
@@ -230,6 +243,11 @@ void WiredTransport::Disconnect() {
         // can safely wait for it to observe shutdown and exit.
         if (std::this_thread::get_id() != recv_thread_.get_id()) recv_thread_.join();
     }
+    {
+        std::lock_guard<std::mutex> sendLock(send_mu_);
+        wireless_crypto_.reset();
+        active_type_.store(ActiveTransport::None);
+    }
     if (wasConnected) {
         TXDR_LOG_INFO("WiredTransport disconnected.");
     }
@@ -241,6 +259,17 @@ void WiredTransport::BreakSocketLocked() {
 }
 
 bool WiredTransport::SendBuffersLocked(WSABUF* buffers, DWORD count, DWORD expected) {
+    if (wireless_crypto_) {
+        wireless_send_buffer_.clear();
+        wireless_send_buffer_.reserve(expected);
+        for (DWORD i = 0; i < count; ++i) {
+            const auto* first = reinterpret_cast<const uint8_t*>(buffers[i].buf);
+            if (buffers[i].len) wireless_send_buffer_.insert(wireless_send_buffer_.end(), first, first + buffers[i].len);
+        }
+        if (wireless_crypto_->Send(sock_, wireless_send_buffer_)) return true;
+        BreakSocketLocked();
+        return false;
+    }
     DWORD remaining = expected;
     DWORD index = 0;
     while (remaining && index < count) {
@@ -362,13 +391,22 @@ void WiredTransport::RecvLoop(SOCKET socket) {
         return got == len;
     };
 
+    std::vector<uint8_t> record;
+    std::vector<uint8_t> payload;
     while (connected_.load()) {
         PacketHeader hdr{};
-        if (!recvExact(&hdr, sizeof(hdr))) break;
+        if (wireless_crypto_) {
+            if (!wireless_crypto_->Receive(socket, record) || record.size() < sizeof(hdr)) break;
+            std::memcpy(&hdr, record.data(), sizeof(hdr));
+        } else if (!recvExact(&hdr, sizeof(hdr))) break;
         if (hdr.magic != kProtocolMagic || hdr.version != kProtocolVersion || hdr.payload_size > 16 * 1024 * 1024) break;
-
-        std::vector<uint8_t> payload(hdr.payload_size);
-        if (hdr.payload_size > 0 && !recvExact(payload.data(), hdr.payload_size)) break;
+        if (wireless_crypto_) {
+            if (hdr.payload_size != record.size() - sizeof(hdr)) break;
+            payload.assign(record.begin() + sizeof(hdr), record.end());
+        } else {
+            payload.resize(hdr.payload_size);
+            if (hdr.payload_size > 0 && !recvExact(payload.data(), hdr.payload_size)) break;
+        }
 
         if (on_packet_) {
             on_packet_(hdr, payload);

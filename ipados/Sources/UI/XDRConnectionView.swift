@@ -1,0 +1,128 @@
+import SwiftUI
+
+struct XDRConnectionView: View {
+    let chinese: Bool
+    let fpsLimit: Int
+    @State var preferences: ConnectionPreferences
+    @State private var saveFailed = false
+    @State private var pairingFailed = false
+    @State private var readingPairing = false
+    let apply: (ConnectionPreferences) -> Bool
+    let cancel: () -> Void
+    let requestPairing: ((@escaping (WirelessPairingDetails?) -> Void) -> Void)?
+
+    init(chinese: Bool, fpsLimit: Int, preferences: ConnectionPreferences,
+         requestPairing: ((@escaping (WirelessPairingDetails?) -> Void) -> Void)?,
+         apply: @escaping (ConnectionPreferences) -> Bool, cancel: @escaping () -> Void) {
+        self.chinese = chinese
+        self.fpsLimit = fpsLimit
+        _preferences = State(initialValue: preferences)
+        self.apply = apply
+        self.cancel = cancel
+        self.requestPairing = requestPairing
+    }
+
+    private func text(_ zh: String, _ en: String) -> String { chinese ? zh : en }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Picker(text("连接模式", "Connection mode"), selection: $preferences.wireless) {
+                    Text(text("有线", "Wired")).tag(false)
+                    Text(text("无线", "Wireless")).tag(true)
+                }
+                .pickerStyle(.segmented)
+
+                if preferences.wireless {
+                    Section(text("连接 Windows", "Connect to Windows")) {
+                        if let requestPairing {
+                            Button(readingPairing ? text("正在读取…", "Reading…") : text("从 USB 读取配对信息", "Read pairing details from USB")) {
+                                readingPairing = true
+                                requestPairing { details in
+                                    readingPairing = false
+                                    guard let details else { pairingFailed = true; return }
+                                    preferences.key = details.key
+                                    preferences.viaRelay = !details.relayAddress.isEmpty
+                                    preferences.address = preferences.viaRelay ? details.relayAddress : details.directAddress
+                                }
+                            }
+                            .disabled(readingPairing)
+                        }
+                        Picker(text("网络路径", "Network route"), selection: $preferences.viaRelay) {
+                            Text(text("直连", "Direct")).tag(false)
+                            Text(text("跨网中继", "Internet relay")).tag(true)
+                        }
+                        TextField(preferences.viaRelay ? text("中继地址", "Relay address") : text("Windows IP 或主机名", "Windows IP or hostname"), text: $preferences.address)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                        SecureField(text("Windows 配对密钥", "Windows pairing key"), text: $preferences.key)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .onChange(of: preferences.key) { _, value in
+                                let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if value != clean { preferences.key = clean }
+                            }
+                        Text(preferences.viaRelay
+                             ? text("在 Windows 和 iPad 填写同一个可访问的中继地址。", "Enter the same reachable relay address in Windows and on iPad.")
+                             : text("在 Windows 端启用无线连接并复制配对密钥。", "Enable wireless on Windows and copy the pairing key."))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+
+                    Section {
+                        Picker(text("清晰度", "Resolution"), selection: $preferences.profile.quality) {
+                            Text(text("省流 · 1080p", "Data saver · 1080p")).tag(0)
+                            Text(text("高清 · 1080p", "HD · 1080p")).tag(1)
+                            Text(text("超清 · 1440p", "Ultra · 1440p")).tag(2)
+                            Text(text("原画", "Native resolution")).tag(3)
+                        }
+                        Picker(text("帧率", "Frame rate"), selection: $preferences.profile.fps) {
+                            ForEach([30, 60, 90, 120].filter { $0 <= fpsLimit }, id: \.self) { fps in
+                                Text("\(fps) FPS").tag(fps)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        Picker(text("码率", "Bitrate"), selection: $preferences.profile.custom) {
+                            Text(text("预设码率", "Preset bitrate")).tag(false)
+                            Text(text("自定义码率", "Custom bitrate")).tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        if preferences.profile.custom {
+                            Slider(value: Binding(get: { Double(preferences.profile.customMbps) },
+                                                  set: { preferences.profile.customMbps = Int($0) }),
+                                   in: 3...80, step: 1) { Text(text("目标视频码率", "Target video bitrate")) }
+                        }
+                        LabeledContent(text("目标视频码率", "Target video bitrate"), value: "\(preferences.profile.bitrate) Mbps")
+                    } header: {
+                        Text(text("串流画质", "Stream quality"))
+                    } footer: {
+                        let estimate = Double(preferences.profile.bitrate) * 7.5
+                        Text(text("视频约 \(Int(estimate.rounded())) MB/分钟，实际用量随画面和网络变化。",
+                                  "About \(Int(estimate.rounded())) MB/min for video. Actual usage varies."))
+                    }
+                }
+            }
+            .navigationTitle(text("连接与画质", "Connection and Quality"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(text("取消", "Cancel"), action: cancel) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(text("应用", "Apply")) { saveFailed = !apply(preferences) }
+                        .disabled(preferences.wireless && preferences.destination == nil)
+                }
+            }
+            .alert(text("无法保存配对密钥", "Could not save pairing key"), isPresented: $saveFailed) {
+                Button(text("确定", "OK"), role: .cancel) { }
+            }
+            .alert(text("未收到 USB 配对信息", "No USB pairing details received"), isPresented: $pairingFailed) {
+                Button(text("确定", "OK"), role: .cancel) { }
+            } message: {
+                Text(text("请确认 USB 串流已连接，并在 Windows 端启用无线连接。",
+                          "Make sure USB streaming is connected and wireless is enabled on Windows."))
+            }
+            .onAppear {
+                if preferences.profile.fps > fpsLimit { preferences.profile.fps = min(fpsLimit, 60) }
+            }
+        }
+    }
+}

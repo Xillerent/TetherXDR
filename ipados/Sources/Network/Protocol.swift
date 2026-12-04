@@ -6,6 +6,8 @@ enum TxdrProtocol {
     static let version: UInt16 = 0x0001
     static let defaultTcpPort: UInt16 = 27420
     static let defaultUdpPort: UInt16 = 27421
+    static let wirelessTcpPort: UInt16 = 27421
+    static let relayTcpPort: UInt16 = 27422
 
     static let headerSize = 32
     static let videoMetaSize = 48
@@ -17,8 +19,9 @@ enum TxdrProtocol {
     static let penEventSize = 40
     static let touchBatchHeaderSize = 4
     static let touchPointSize = 28
-    static let clientStatsSize = 24
+    static let clientStatsSize = 45
     static let displayStateSize = 8
+    static let linkDiagnosticsSize = 32
 }
 
 enum TxdrPacketType: UInt16 {
@@ -32,8 +35,17 @@ enum TxdrPacketType: UInt16 {
     case audioPacket  = 0x0020
     case inputPen     = 0x0030
     case inputTouch   = 0x0031
+    case inputReset   = 0x0032
     case clientStats  = 0x0040
+    case setupStatus = 0x0052
+    case clientBackground = 0x0053
+    case hostDisconnectReq = 0x0054
+    case hostDisconnectAck = 0x0055
+    case wirelessProfile = 0x0056
+    case wirelessPairingReq = 0x0057
+    case wirelessPairingInfo = 0x0058
     case displayState = 0x0050
+    case linkDiagnostics = 0x0051
 }
 
 enum TxdrVideoCodec: UInt8 {
@@ -147,6 +159,7 @@ struct TxdrHelloAck {
     var colorSpace: TxdrColorSpace
     var audioEnabled: Bool
     var transportActive: UInt8
+    var supportsManualDisconnect: Bool
     var targetBitrateKbps: UInt32
     var hostTimeUs: UInt64
 
@@ -160,8 +173,53 @@ struct TxdrHelloAck {
         self.colorSpace = TxdrColorSpace(rawValue: data[data.startIndex + 8]) ?? .displayP3Sdr
         self.audioEnabled = data[data.startIndex + 9] != 0
         self.transportActive = data[data.startIndex + 10]
+        self.supportsManualDisconnect = data[data.startIndex + 11] & 1 != 0
         self.targetBitrateKbps = data.readLE(UInt32.self, at: 12)
         self.hostTimeUs = data.readLE(UInt64.self, at: 16)
+    }
+}
+
+struct TxdrLinkDiagnostics {
+    var transportActive: UInt8
+    var negotiatedRateState: UInt8
+    var negotiatedRateKnown: Bool { negotiatedRateState != 0 }
+    var physicalCapabilityKnown: Bool
+    var codec: TxdrVideoCodec
+    var streamWidth: UInt16
+    var streamHeight: UInt16
+    var refreshHz: UInt16
+    var colorSpace: TxdrColorSpace
+    var chromaMode: TxdrChromaMode
+    var targetBitrateKbps: UInt32
+    var measuredPayloadKbps: UInt32
+    var linkRateMbps: UInt32
+    var physicalRateMbps: UInt32
+    var hostOutputFps: Float
+    var verdictState: UInt8 = 0
+    var verdictReasons: UInt16 = 0
+    var hasCanonicalVerdict = false
+
+    init?(data: Data) {
+        guard data.count >= TxdrProtocol.linkDiagnosticsSize else { return nil }
+        transportActive = data[data.startIndex]
+        negotiatedRateState = data[data.startIndex + 1]
+        physicalCapabilityKnown = data[data.startIndex + 2] != 0
+        codec = TxdrVideoCodec(rawValue: data[data.startIndex + 3]) ?? .hevc10Bit
+        streamWidth = data.readLE(UInt16.self, at: 4)
+        streamHeight = data.readLE(UInt16.self, at: 6)
+        refreshHz = data.readLE(UInt16.self, at: 8)
+        colorSpace = TxdrColorSpace(rawValue: data[data.startIndex + 10]) ?? .displayP3Sdr
+        chromaMode = TxdrChromaMode(rawValue: data[data.startIndex + 11]) ?? .yuv420
+        targetBitrateKbps = data.readLE(UInt32.self, at: 12)
+        measuredPayloadKbps = data.readLE(UInt32.self, at: 16)
+        linkRateMbps = data.readLE(UInt32.self, at: 20)
+        physicalRateMbps = data.readLE(UInt32.self, at: 24)
+        hostOutputFps = Float(bitPattern: data.readLE(UInt32.self, at: 28))
+        if data.count >= 36 {
+            hasCanonicalVerdict = true
+            verdictState = data[data.startIndex + 32]
+            verdictReasons = data.readLE(UInt16.self, at: 34)
+        }
     }
 }
 
@@ -230,6 +288,8 @@ struct TxdrPenEvent {
     var state: UInt16
     var buttons: UInt16
     var actionCode: UInt32
+    /// PenEventPayload.reserved metadata: modifier bits, ZBrush pressure bits 8–16, global pressure bits 17–25.
+    var modifiers: UInt32 = 0
 
     func encode() -> Data {
         var d = Data(capacity: TxdrProtocol.penEventSize)
@@ -243,8 +303,33 @@ struct TxdrPenEvent {
         d.appendLE(state)
         d.appendLE(buttons)
         d.appendLE(actionCode)
-        d.appendLE(UInt32(0))
+        d.appendLE(modifiers)
         return d
+    }
+}
+
+enum TxdrPenModifierFlags {
+    static let control: UInt32 = 1 << 0
+    static let zBrushMaskEnabled: UInt32 = 1 << 1
+    static let zBrushPressureRange: ClosedRange<Int> = 50...300
+    static let defaultZBrushPressurePercent = 100
+    static let zBrushPressureShift = 8
+    static let zBrushPressureMask: UInt32 = 0x0001FF00
+    static let globalPressureRange: ClosedRange<Int> = 50...300
+    static let defaultGlobalPressurePercent = 100
+    static let globalPressureShift = 17
+    static let globalPressureMask: UInt32 = 0x03FE0000
+
+    static func pressurePercent(_ percent: Int, combinedWith flags: UInt32 = 0) -> UInt32 {
+        let bounded = min(max(percent, zBrushPressureRange.lowerBound), zBrushPressureRange.upperBound)
+        let pressureBits = UInt32(bounded) << zBrushPressureShift
+        return (flags & ~zBrushPressureMask) | (pressureBits & zBrushPressureMask)
+    }
+
+    static func globalPressurePercent(_ percent: Int, combinedWith flags: UInt32 = 0) -> UInt32 {
+        let bounded = min(max(percent, globalPressureRange.lowerBound), globalPressureRange.upperBound)
+        let pressureBits = UInt32(bounded) << globalPressureShift
+        return (flags & ~globalPressureMask) | (pressureBits & globalPressureMask)
     }
 }
 
@@ -277,6 +362,14 @@ struct TxdrClientStats {
     var droppedFrames: UInt32
     var decoderIsHw: UInt8
     var thermalState: UInt8
+    var outputFlags: UInt16
+    var outputWidth: UInt16
+    var outputHeight: UInt16
+    var vsyncHz: Float
+    var decodedFps: Float
+    var submittedFps: Float
+    var lowPowerMode: Bool
+    var queueWaitUs: UInt32
 
     func encode() -> Data {
         var d = Data(capacity: TxdrProtocol.clientStatsSize)
@@ -287,7 +380,14 @@ struct TxdrClientStats {
         d.appendLE(droppedFrames)
         d.append(decoderIsHw)
         d.append(thermalState)
-        d.appendLE(UInt16(0))
+        d.appendLE(outputFlags)
+        d.appendLE(outputWidth)
+        d.appendLE(outputHeight)
+        d.appendLE(vsyncHz.bitPattern)
+        d.appendLE(decodedFps.bitPattern)
+        d.appendLE(submittedFps.bitPattern)
+        d.append(lowPowerMode ? 1 : 0)
+        d.appendLE(queueWaitUs)
         return d
     }
 }

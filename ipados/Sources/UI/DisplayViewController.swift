@@ -1,4 +1,5 @@
 import UIKit
+import SwiftUI
 import QuartzCore
 import CoreVideo
 
@@ -11,17 +12,40 @@ final class TelemetryState {
     var refreshHz: UInt16 = 120
     var chromaMode: TxdrChromaMode = .yuv420
     var colorSpace: TxdrColorSpace = .displayP3Sdr
+    var codec: TxdrVideoCodec = .hevc10Bit
     var isHardwareDecode: Bool = true
     var decodedFormat: String = ""
     var fps: Double = 0
+    var vsyncHz: Double = 0
+    var decodedFps: Double = 0
+    var submittedFps: Double = 0
     var bitrateMbps: Double = 0
     var captureMs: Double = 0
     var convertMs: Double = 0
     var encodeMs: Double = 0
     var transferMs: Double = 0
     var decodeMs: Double = 0
+    var queueWaitMs: Double = 0
     var renderMs: Double = 0
-    var totalMs: Double { captureMs + convertMs + encodeMs + transferMs + decodeMs + renderMs }
+    var totalMs: Double { captureMs + convertMs + encodeMs + transferMs + decodeMs + queueWaitMs + renderMs }
+    var targetBitrateMbps: Double = 0
+    var measuredPayloadMbps: Double = 0
+    var hasLinkDiagnostics = false
+    var hostOutputFps: Double = 0
+    var negotiatedRateMbps: UInt32 = 0
+    var negotiatedRateKnown = false
+    var negotiatedRateState: UInt8 = 0
+    var physicalRateMbps: UInt32 = 0
+    var physicalCapabilityKnown = false
+    var decodedWidth: UInt16 = 0
+    var decodedHeight: UInt16 = 0
+    var renderedChroma444 = false
+    var presentedOutputFlags: UInt16 = 0
+    var presentedWidth: UInt16 = 0
+    var presentedHeight: UInt16 = 0
+    var verdictState: UInt8 = 0
+    var verdictReasons: UInt16 = 0
+    var hasCanonicalVerdict = false
 }
 
 final class DisplayViewController: UIViewController {
@@ -34,31 +58,65 @@ final class DisplayViewController: UIViewController {
 
     private var displayLink: CADisplayLink?
     private var hudTimer: Timer?
+    private var backgroundTransition: UIBackgroundTaskIdentifier = .invalid
+    private var backgroundGeneration: UInt64 = 0
     private let telemetry = TelemetryState()
     private let statsLock = NSLock()
     private var lastPixelFormat: OSType = 0
     private var presentedFramesInWindow: Int = 0
+    private var decodedFramesInWindow: Int = 0
+    private var submittedFramesInWindow: Int = 0
+    private var queueWaitUsInWindow: UInt64 = 0
+    private var vsyncCallbacksInWindow: Int = 0
+    private var lastHudSampleTime: CFTimeInterval = CACurrentMediaTime()
     private var lastRenderUs: UInt32 = 0
     private var lastDecodeUs: UInt32 = 0
     private var lastTransferUs: UInt32 = 0
     private var lastVideoFrameTime: CFTimeInterval = CACurrentMediaTime()
 
     // UI Preferences
-    private var isChinese: Bool = true
-    private var hudVisible: Bool = true
-    private var oledProtectEnabled: Bool = true
+    private var isChinese = UserDefaults.standard.object(forKey: "TetherXDR.isChinese") as? Bool ?? true
+    private var hudVisible = UserDefaults.standard.object(forKey: "TetherXDR.hudVisible") as? Bool ?? true
+    private var oledProtectEnabled = UserDefaults.standard.object(forKey: "TetherXDR.oledProtectEnabled") as? Bool ?? true
+    private var inputCaptureEnabled = UserDefaults.standard.object(forKey: "TetherXDR.inputCaptureEnabled") as? Bool ?? true
+    private var followsSystemGlass = UserDefaults.standard.object(forKey: "TetherXDR.followsSystemGlass") as? Bool ?? true
+    private var glassTransparency = UserDefaults.standard.object(forKey: "TetherXDR.glassTransparency") as? Float ?? 0.65
+    private var lightweightStreamOverlays = UserDefaults.standard.bool(forKey: "TetherXDR.lightweightStreamOverlays")
+    private var zbrushMaskEnabled = UserDefaults.standard.bool(forKey: "TetherXDR.zbrushMaskEnabled")
+    private var zBrushPressurePercent: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "TetherXDR.zBrushPressurePercent")
+        return TxdrPenModifierFlags.zBrushPressureRange.contains(saved)
+            ? saved : TxdrPenModifierFlags.defaultZBrushPressurePercent
+    }()
+    private var customGestureBindings = CustomGestureBindings.load()
+    private var customGestureRecognizers: [CustomGestureID: UITapGestureRecognizer] = [:]
+    private var manuallyDisconnected = UserDefaults.standard.bool(forKey: "TetherXDR.manuallyDisconnected")
+    private var connectionPreferences = ConnectionPreferences.load()
+    private var wirelessContentSize: CGSize?
+    private var activeTransport: UInt8 = 0
+    private var awaitingDisconnect = false
+    private var disconnectMessage: String?
     private var oledIdleTimeoutSec: TimeInterval = 300 // 5 minutes idle -> pure black OLED protect
     private var isOledBlackActive: Bool = false
 
     // Overlay Views
-    private let idleCard = UIView()
+    private let idleCard = GlassSurfaceView(radius: 26)
     private let idleTitleLabel = UILabel()
     private let idleSubLabel = UILabel()
-    private let hudContainer = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+    private let hudContainer = GlassSurfaceView(radius: 20)
     private let hudLabel = UILabel()
     private let pillButton = UIButton(type: .system)
-    private let settingsPanel = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
-    private var settingsVisible = false
+    private let pillSurface = GlassSurfaceView(radius: 16, capsule: true)
+    private let hudPositionEditor = GlassSurfaceView(radius: 24)
+    private let hudPositionHint = UILabel()
+    private let hudPositionReset = UIButton(type: .system)
+    private let hudPositionDone = UIButton(type: .system)
+    private var editorTopConstraint: NSLayoutConstraint?
+    private var editorBottomConstraint: NSLayoutConstraint?
+    private var editingHudPosition = false
+    private var pillPosition = FloatingOverlayPosition.load("XDRPosition", fallback: .topRight)
+    private var hudPosition = FloatingOverlayPosition.load("hudPosition", fallback: .topLeft)
+    private var dragStart: FloatingOverlayPosition?
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
@@ -68,20 +126,68 @@ final class DisplayViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .black
         UIApplication.shared.isIdleTimerDisabled = true
+        metalTouchView.inputCaptureEnabled = false
+        metalTouchView.palmRejectionEnabled = UserDefaults.standard.object(forKey: "TetherXDR.palmRejectionEnabled") as? Bool ?? true
+        metalTouchView.ctrlPencilMaskEnabled = zbrushMaskEnabled
+        metalTouchView.zBrushPressurePercent = zBrushPressurePercent
 
         setupMetalView()
         setupOverlays()
         setupBindings()
         startDisplayLink()
         startHudTimer()
-        server.startListening()
+        NotificationCenter.default.addObserver(self, selector: #selector(updateGlassAppearance),
+                                               name: UIAccessibility.reduceTransparencyStatusDidChangeNotification,
+                                               object: nil)
+    }
+
+    func resumeListener() {
+        finishBackgroundTransition(generation: backgroundGeneration)
+        updateInputForwarding()
+        displayLink?.isPaused = false
+        lastHudSampleTime = CACurrentMediaTime()
+        if !manuallyDisconnected { startSelectedConnection() }
+    }
+
+    func suspendListener() {
+        metalTouchView.setInputCaptureEnabled(false)
+        displayLink?.isPaused = true
+        guard !manuallyDisconnected || awaitingDisconnect else { return }
+        finishBackgroundTransition(generation: backgroundGeneration)
+        backgroundGeneration &+= 1
+        let generation = backgroundGeneration
+        backgroundTransition = UIApplication.shared.beginBackgroundTask(withName: "Pause TetherXDR display") { [weak self] in
+            self?.finishBackgroundTransition(generation: generation)
+        }
+        guard !manuallyDisconnected else { return }
+        server.suspend { [weak self] in
+            DispatchQueue.main.async { self?.finishBackgroundTransition(generation: generation) }
+        }
+        server.onConnectionStateChanged?(false, "Waiting for Windows")
+    }
+
+    private func finishBackgroundTransition(generation: UInt64) {
+        guard generation == backgroundGeneration, backgroundTransition != .invalid else { return }
+        let previous = backgroundTransition
+        backgroundTransition = .invalid
+        UIApplication.shared.endBackgroundTask(previous)
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        metalTouchView.frame = view.bounds
+        let bounds = view.bounds
+        if let size = wirelessContentSize, bounds.width > 0, bounds.height > 0 {
+            let fit = min(bounds.width / size.width, bounds.height / size.height)
+            let width = size.width * fit
+            let height = size.height * fit
+            metalTouchView.frame = CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2,
+                                          width: width, height: height)
+        } else {
+            metalTouchView.frame = bounds
+        }
         let scale = view.window?.screen.nativeScale ?? UIScreen.main.nativeScale
-        renderer?.updateDrawableSize(bounds: view.bounds, scale: scale)
+        renderer?.updateDrawableSize(bounds: metalTouchView.bounds, scale: scale)
+        layoutFloatingOverlays()
     }
 
     deinit {
@@ -96,35 +202,47 @@ final class DisplayViewController: UIViewController {
         metalTouchView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(metalTouchView)
         renderer?.attach(to: metalTouchView.metalLayer)
+        // Disjoint touch counts avoid recognizer failure chains and added latency.
+        // Root-level recognizers also see touches over the waiting card and overlays.
+        for gesture in CustomGestureID.allCases {
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleCustomGesture(_:)))
+            tap.numberOfTouchesRequired = gesture.touchCount
+            tap.numberOfTapsRequired = 2
+            tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            tap.cancelsTouchesInView = false
+            tap.delaysTouchesBegan = false
+            tap.delaysTouchesEnded = false
+            tap.isEnabled = customGestureBindings[gesture].isEnabled
+            view.addGestureRecognizer(tap)
+            customGestureRecognizers[gesture] = tap
+        }
     }
 
     private func setupOverlays() {
         // Standby / Waiting Card
-        idleCard.backgroundColor = UIColor(white: 0.08, alpha: 0.92)
-        idleCard.layer.cornerRadius = 20
-        idleCard.layer.borderWidth = 1
-        idleCard.layer.borderColor = UIColor(white: 1.0, alpha: 0.14).cgColor
         idleCard.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(idleCard)
 
         idleTitleLabel.font = .systemFont(ofSize: 28, weight: .bold)
-        idleTitleLabel.textColor = .white
+        idleTitleLabel.textColor = .label
         idleTitleLabel.textAlignment = .center
         idleTitleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         idleSubLabel.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
-        idleSubLabel.textColor = UIColor(white: 0.78, alpha: 1.0)
+        idleSubLabel.textColor = .secondaryLabel
         idleSubLabel.numberOfLines = 0
         idleSubLabel.textAlignment = .center
         idleSubLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        idleCard.addSubview(idleTitleLabel)
-        idleCard.addSubview(idleSubLabel)
+        idleCard.contentView.addSubview(idleTitleLabel)
+        idleCard.contentView.addSubview(idleSubLabel)
 
         NSLayoutConstraint.activate([
             idleCard.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             idleCard.centerYAnchor.constraint(equalTo: view.centerYAnchor),
             idleCard.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
+            idleCard.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            idleCard.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
             idleTitleLabel.topAnchor.constraint(equalTo: idleCard.topAnchor, constant: 28),
             idleTitleLabel.leadingAnchor.constraint(equalTo: idleCard.leadingAnchor, constant: 32),
             idleTitleLabel.trailingAnchor.constraint(equalTo: idleCard.trailingAnchor, constant: -32),
@@ -134,129 +252,454 @@ final class DisplayViewController: UIViewController {
             idleSubLabel.bottomAnchor.constraint(equalTo: idleCard.bottomAnchor, constant: -28)
         ])
 
-        // Compact Performance HUD (top-left)
-        hudContainer.layer.cornerRadius = 12
-        hudContainer.clipsToBounds = true
-        hudContainer.layer.borderWidth = 0.5
-        hudContainer.layer.borderColor = UIColor(white: 1.0, alpha: 0.18).cgColor
-        hudContainer.translatesAutoresizingMaskIntoConstraints = false
+        // The HUD passes input through except while its position is being edited.
+        hudContainer.layer.cornerRadius = 20
+        hudContainer.layer.cornerCurve = .continuous
         hudContainer.isUserInteractionEnabled = false
+        hudContainer.isHidden = !hudVisible
         view.addSubview(hudContainer)
 
         hudLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .medium)
-        hudLabel.textColor = UIColor(red: 0.85, green: 0.96, blue: 1.0, alpha: 1.0)
+        hudLabel.textColor = .label
         hudLabel.numberOfLines = 0
+        hudLabel.lineBreakMode = .byCharWrapping
         hudLabel.translatesAutoresizingMaskIntoConstraints = false
         hudContainer.contentView.addSubview(hudLabel)
-
         NSLayoutConstraint.activate([
-            hudContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            hudContainer.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
-            hudLabel.topAnchor.constraint(equalTo: hudContainer.contentView.topAnchor, constant: 8),
-            hudLabel.bottomAnchor.constraint(equalTo: hudContainer.contentView.bottomAnchor, constant: -8),
-            hudLabel.leadingAnchor.constraint(equalTo: hudContainer.contentView.leadingAnchor, constant: 10),
-            hudLabel.trailingAnchor.constraint(equalTo: hudContainer.contentView.trailingAnchor, constant: -10)
+            hudLabel.topAnchor.constraint(equalTo: hudContainer.contentView.topAnchor, constant: 10),
+            hudLabel.bottomAnchor.constraint(equalTo: hudContainer.contentView.bottomAnchor, constant: -10),
+            hudLabel.leadingAnchor.constraint(equalTo: hudContainer.contentView.leadingAnchor, constant: 14),
+            hudLabel.trailingAnchor.constraint(equalTo: hudContainer.contentView.trailingAnchor, constant: -14)
         ])
 
-        // Subtle Floating Control Pill (top-right)
         pillButton.setTitle("XDR", for: .normal)
         pillButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-        pillButton.tintColor = UIColor(white: 1.0, alpha: 0.85)
-        pillButton.backgroundColor = UIColor(white: 0.1, alpha: 0.55)
-        pillButton.layer.cornerRadius = 14
-        pillButton.layer.borderWidth = 0.5
-        pillButton.layer.borderColor = UIColor(white: 1.0, alpha: 0.2).cgColor
-        pillButton.translatesAutoresizingMaskIntoConstraints = false
-        pillButton.addTarget(self, action: #selector(toggleSettingsPanel), for: .touchUpInside)
+        pillButton.overrideUserInterfaceStyle = .dark
+        pillButton.tintColor = .label
+        pillSurface.isUserInteractionEnabled = false
+        pillSurface.frame = pillButton.bounds
+        pillSurface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        pillButton.insertSubview(pillSurface, at: 0)
+        pillButton.accessibilityIdentifier = "xdrMenu"
+        pillButton.addTarget(self, action: #selector(showXDRMenu), for: .touchUpInside)
         view.addSubview(pillButton)
 
+        for overlay in [pillButton as UIView, hudContainer] {
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(dragOverlay(_:)))
+            pan.allowedTouchTypes = [UITouch.TouchType.direct, .pencil, .indirectPointer].map {
+                NSNumber(value: $0.rawValue)
+            }
+            overlay.addGestureRecognizer(pan)
+        }
+
+        hudPositionEditor.isHidden = true
+        hudPositionEditor.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(hudPositionEditor)
+
+        hudPositionHint.font = .systemFont(ofSize: 14, weight: .medium)
+        hudPositionHint.textColor = .label
+        hudPositionHint.numberOfLines = 0
+        for button in [hudPositionReset, hudPositionDone] {
+            button.tintColor = UIColor(red: 0.62, green: 0.86, blue: 1, alpha: 1)
+            button.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        }
+        hudPositionReset.addTarget(self, action: #selector(resetHudPosition), for: .touchUpInside)
+        hudPositionDone.addTarget(self, action: #selector(finishEditingHudPosition), for: .touchUpInside)
+        let editControls = UIStackView(arrangedSubviews: [hudPositionHint, hudPositionReset, hudPositionDone])
+        editControls.alignment = .center
+        editControls.spacing = 16
+        editControls.translatesAutoresizingMaskIntoConstraints = false
+        hudPositionEditor.contentView.addSubview(editControls)
+        let guide = view.safeAreaLayoutGuide
+        editorTopConstraint = hudPositionEditor.topAnchor.constraint(equalTo: guide.topAnchor, constant: 12)
+        editorBottomConstraint = hudPositionEditor.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -12)
+        editorBottomConstraint?.isActive = true
         NSLayoutConstraint.activate([
-            pillButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            pillButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
-            pillButton.widthAnchor.constraint(equalToConstant: 52),
-            pillButton.heightAnchor.constraint(equalToConstant: 28)
+            hudPositionEditor.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
+            hudPositionEditor.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 14),
+            hudPositionEditor.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -14),
+            editControls.topAnchor.constraint(equalTo: hudPositionEditor.contentView.topAnchor, constant: 2),
+            editControls.bottomAnchor.constraint(equalTo: hudPositionEditor.contentView.bottomAnchor, constant: -2),
+            editControls.leadingAnchor.constraint(equalTo: hudPositionEditor.contentView.leadingAnchor, constant: 16),
+            editControls.trailingAnchor.constraint(equalTo: hudPositionEditor.contentView.trailingAnchor, constant: -16)
         ])
 
-        // Quick Settings Drawer
-        settingsPanel.layer.cornerRadius = 16
-        settingsPanel.clipsToBounds = true
-        settingsPanel.isHidden = true
-        settingsPanel.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(settingsPanel)
-
-        let stack = UIStackView()
-        stack.axis = .vertical
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        settingsPanel.contentView.addSubview(stack)
-
-        stack.addArrangedSubview(makeActionButton(tag: 1, title: "HUD 性能浮窗：开 / 关"))
-        stack.addArrangedSubview(makeActionButton(tag: 2, title: "防误触 (Palm Rejection)：开 / 关"))
-        stack.addArrangedSubview(makeActionButton(tag: 3, title: "OLED 烧屏护屏：开 / 关"))
-        stack.addArrangedSubview(makeActionButton(tag: 4, title: "请求刷新关键帧 (IDR)"))
-        stack.addArrangedSubview(makeActionButton(tag: 5, title: "语言切换：中文 / English"))
-
-        NSLayoutConstraint.activate([
-            settingsPanel.topAnchor.constraint(equalTo: pillButton.bottomAnchor, constant: 8),
-            settingsPanel.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
-            settingsPanel.widthAnchor.constraint(equalToConstant: 250),
-            stack.topAnchor.constraint(equalTo: settingsPanel.contentView.topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: settingsPanel.contentView.bottomAnchor, constant: -12),
-            stack.leadingAnchor.constraint(equalTo: settingsPanel.contentView.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: settingsPanel.contentView.trailingAnchor, constant: -12)
-        ])
-
+        for overlay in [idleCard, hudContainer, hudPositionEditor] { overlay.overrideUserInterfaceStyle = .dark }
         refreshLocalizedTexts()
     }
 
-    private func makeActionButton(tag: Int, title: String) -> UIButton {
-        let btn = UIButton(type: .system)
-        btn.tag = tag
-        btn.setTitle(title, for: .normal)
-        btn.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
-        btn.tintColor = .white
-        btn.backgroundColor = UIColor(white: 1.0, alpha: 0.12)
-        btn.layer.cornerRadius = 10
-        btn.heightAnchor.constraint(equalToConstant: 36).isActive = true
-        btn.addTarget(self, action: #selector(handleSettingButton(_:)), for: .touchUpInside)
-        return btn
+    private var floatingBounds: CGRect {
+        view.bounds.inset(by: view.safeAreaInsets).insetBy(dx: 14, dy: 12)
     }
 
-    @objc private func toggleSettingsPanel() {
-        settingsVisible.toggle()
-        settingsPanel.isHidden = !settingsVisible
-    }
-
-    @objc private func handleSettingButton(_ sender: UIButton) {
-        switch sender.tag {
-        case 1:
-            hudVisible.toggle()
-            hudContainer.isHidden = !hudVisible
-        case 2:
-            metalTouchView.palmRejectionEnabled.toggle()
-        case 3:
-            oledProtectEnabled.toggle()
-            if !oledProtectEnabled {
-                isOledBlackActive = false
-                renderer?.setOledBlack(false)
+    private func layoutFloatingOverlays() {
+        let area = floatingBounds
+        guard area.width > 28, area.height > 30 else { return }
+        pillButton.frame = pillPosition.frame(size: CGSize(width: 52, height: 30), in: area)
+        if !hudContainer.isHidden {
+            let labelSize = hudLabel.sizeThatFits(CGSize(width: area.width - 28, height: .greatestFiniteMagnitude))
+            let size = CGSize(width: min(ceil(labelSize.width) + 28, area.width),
+                              height: min(ceil(labelSize.height) + 20, area.height))
+            hudContainer.frame = hudPosition.frame(size: size, in: area)
+            if editingHudPosition {
+                let editorAtTop = hudContainer.frame.midY > area.midY
+                if editorTopConstraint?.isActive != editorAtTop {
+                    editorTopConstraint?.isActive = false
+                    editorBottomConstraint?.isActive = false
+                    (editorAtTop ? editorTopConstraint : editorBottomConstraint)?.isActive = true
+                }
             }
-        case 4:
-            server.sendKeyframeRequest()
-        case 5:
-            isChinese.toggle()
-            refreshLocalizedTexts()
+        }
+    }
+
+    @objc private func dragOverlay(_ gesture: UIPanGestureRecognizer) {
+        guard let overlay = gesture.view else { return }
+        let isPill = overlay === pillButton
+        switch gesture.state {
+        case .began:
+            dragStart = isPill ? pillPosition : hudPosition
+        case .changed, .ended, .cancelled:
+            guard let start = dragStart else { return }
+            let position = gesture.state == .cancelled ? start :
+                start.moved(by: gesture.translation(in: view), size: overlay.bounds.size, in: floatingBounds)
+            if isPill {
+                pillPosition = position
+            } else {
+                hudPosition = position
+            }
+            layoutFloatingOverlays()
+            if gesture.state != .changed {
+                dragStart = nil
+                position.save(isPill ? "XDRPosition" : "hudPosition")
+            }
         default:
             break
         }
     }
 
-    private func setupBindings() {
-        metalTouchView.onToggleHudGesture = { [weak self] in
-            guard let self else { return }
-            self.hudVisible.toggle()
-            self.hudContainer.isHidden = !self.hudVisible
-        }
+    private func editHudPosition() {
+        editingHudPosition = true
+        hudPositionEditor.isHidden = false
+        hudContainer.isUserInteractionEnabled = true
+        hudContainer.layer.borderWidth = 1.5
+        hudContainer.layer.borderColor = UIColor(red: 0.40, green: 0.78, blue: 1, alpha: 1).cgColor
+        view.bringSubviewToFront(hudContainer)
+        view.bringSubviewToFront(hudPositionEditor)
+        updateInputForwarding()
+        updateHudVisibility()
+    }
 
+    @objc private func resetHudPosition() {
+        hudPosition = .topLeft
+        hudPosition.save("hudPosition")
+        layoutFloatingOverlays()
+    }
+
+    @objc private func finishEditingHudPosition() {
+        editingHudPosition = false
+        hudPositionEditor.isHidden = true
+        hudContainer.isUserInteractionEnabled = false
+        hudContainer.layer.borderWidth = 0
+        view.bringSubviewToFront(pillButton)
+        updateInputForwarding()
+        updateHudVisibility()
+    }
+
+    private func updateInputForwarding() {
+        metalTouchView.setInputCaptureEnabled(inputCaptureEnabled && telemetry.connected &&
+                                             !manuallyDisconnected && !editingHudPosition)
+    }
+
+    private func resetInputForwarding() {
+        metalTouchView.setInputCaptureEnabled(false)
+        server.sendInputReset()
+        updateInputForwarding()
+    }
+
+    private func toggleHud() {
+        guard !editingHudPosition else { return }
+        hudVisible.toggle()
+        UserDefaults.standard.set(hudVisible, forKey: "TetherXDR.hudVisible")
+        updateHudVisibility()
+    }
+
+    private func updateHudVisibility() {
+        hudContainer.isHidden = !hudVisible && !editingHudPosition
+        updateHudLabel()
+        view.setNeedsLayout()
+    }
+
+    private func refreshOverlayLabels() {
+        pillButton.accessibilityHint = isChinese ? "拖动可移动按钮" : "Drag to move"
+        hudPositionHint.text = isChinese ? "拖动性能浮窗调整位置" : "Drag the HUD to move it"
+        hudPositionReset.setTitle(isChinese ? "恢复默认" : "Reset", for: .normal)
+        hudPositionDone.setTitle(isChinese ? "完成" : "Done", for: .normal)
+    }
+
+    @objc private func updateGlassAppearance() {
+        let transparency = followsSystemGlass ? nil : min(max(glassTransparency, 0), 1)
+        let liveStreamGlass = !telemetry.connected || !lightweightStreamOverlays
+        for surface in [pillSurface, hudContainer] {
+            surface.applyAppearance(transparency: transparency, liveMaterial: liveStreamGlass)
+        }
+        for surface in [idleCard, hudPositionEditor] {
+            surface.applyAppearance(transparency: transparency)
+        }
+    }
+
+    private func showSettings() {
+        let values = XDRSettingsValues(followsSystemGlass: followsSystemGlass,
+                                       glassTransparency: glassTransparency,
+                                       hudVisible: hudVisible,
+                                       oledProtectEnabled: oledProtectEnabled,
+                                       lightweightStreamOverlays: lightweightStreamOverlays,
+                                       inputCaptureEnabled: inputCaptureEnabled,
+                                       palmRejectionEnabled: metalTouchView.palmRejectionEnabled,
+                                       zbrushMaskEnabled: zbrushMaskEnabled,
+                                       zBrushPressurePercent: zBrushPressurePercent,
+                                       customGestureBindings: customGestureBindings)
+        let form = XDRSettingsView(chinese: isChinese, values: values, onChange: { [weak self] latest in
+            self?.applySettings(latest)
+        }, onAction: { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .editHudPosition:
+                self.dismiss(animated: true) { [weak self] in self?.editHudPosition() }
+            case .requestKeyframe:
+                self.server.sendKeyframeRequest()
+            case .switchLanguage:
+                self.isChinese.toggle()
+                UserDefaults.standard.set(self.isChinese, forKey: "TetherXDR.isChinese")
+                self.refreshLocalizedTexts()
+                self.dismiss(animated: true)
+            case .close:
+                self.dismiss(animated: true)
+            }
+        })
+        let sheet = UIHostingController(rootView: form)
+        sheet.modalPresentationStyle = .formSheet
+        sheet.preferredContentSize = CGSize(width: 580, height: 680)
+        present(sheet, animated: true)
+    }
+
+    private func applySettings(_ values: XDRSettingsValues) {
+        let defaults = UserDefaults.standard
+        if customGestureBindings != values.customGestureBindings {
+            customGestureBindings = values.customGestureBindings
+            customGestureBindings.save(to: defaults)
+            for gesture in CustomGestureID.allCases {
+                customGestureRecognizers[gesture]?.isEnabled = customGestureBindings[gesture].isEnabled
+            }
+        }
+        if followsSystemGlass != values.followsSystemGlass || glassTransparency != values.glassTransparency {
+            followsSystemGlass = values.followsSystemGlass
+            glassTransparency = values.glassTransparency
+            defaults.set(values.followsSystemGlass, forKey: "TetherXDR.followsSystemGlass")
+            defaults.set(values.glassTransparency, forKey: "TetherXDR.glassTransparency")
+            updateGlassAppearance()
+        }
+        if lightweightStreamOverlays != values.lightweightStreamOverlays {
+            lightweightStreamOverlays = values.lightweightStreamOverlays
+            defaults.set(lightweightStreamOverlays, forKey: "TetherXDR.lightweightStreamOverlays")
+            updateGlassAppearance()
+        }
+        if hudVisible != values.hudVisible { toggleHud() }
+        if oledProtectEnabled != values.oledProtectEnabled {
+            oledProtectEnabled = values.oledProtectEnabled
+            defaults.set(oledProtectEnabled, forKey: "TetherXDR.oledProtectEnabled")
+            if !oledProtectEnabled { wakeFromOledBlack() }
+        }
+        if inputCaptureEnabled != values.inputCaptureEnabled {
+            inputCaptureEnabled = values.inputCaptureEnabled
+            defaults.set(inputCaptureEnabled, forKey: "TetherXDR.inputCaptureEnabled")
+            updateInputForwarding()
+        }
+        if metalTouchView.palmRejectionEnabled != values.palmRejectionEnabled {
+            metalTouchView.palmRejectionEnabled = values.palmRejectionEnabled
+            defaults.set(values.palmRejectionEnabled, forKey: "TetherXDR.palmRejectionEnabled")
+        }
+        if zbrushMaskEnabled != values.zbrushMaskEnabled {
+            zbrushMaskEnabled = values.zbrushMaskEnabled
+            defaults.set(zbrushMaskEnabled, forKey: "TetherXDR.zbrushMaskEnabled")
+            metalTouchView.ctrlPencilMaskEnabled = zbrushMaskEnabled
+        }
+        if zBrushPressurePercent != values.zBrushPressurePercent {
+            zBrushPressurePercent = values.zBrushPressurePercent
+            defaults.set(zBrushPressurePercent, forKey: "TetherXDR.zBrushPressurePercent")
+            metalTouchView.zBrushPressurePercent = zBrushPressurePercent
+        }
+    }
+
+    @objc private func handleCustomGesture(_ recognizer: UITapGestureRecognizer) {
+        guard let gesture = customGestureRecognizers.first(where: { $0.value === recognizer })?.key else { return }
+        switch customGestureBindings[gesture].action {
+        case .toggleHUD:
+            toggleHud()
+        case .openSettings:
+            guard presentedViewController == nil else { return }
+            showSettings()
+        case .requestKeyframe:
+            // This local action is intentionally a no-op while waiting or manually disconnected.
+            guard telemetry.connected, !manuallyDisconnected else { return }
+            server.sendKeyframeRequest()
+        case .toggleOLEDProtection:
+            oledProtectEnabled.toggle()
+            UserDefaults.standard.set(oledProtectEnabled, forKey: "TetherXDR.oledProtectEnabled")
+            if !oledProtectEnabled { wakeFromOledBlack() }
+        }
+    }
+
+    @objc private func showXDRMenu() {
+        guard !editingHudPosition, presentedViewController == nil else { return }
+        typealias Item = XDRMenuController.Item
+        let appInfo = Item(title: isChinese ? "软件信息" : "About TetherXDR", icon: "info.circle") { [weak self] in
+            self?.showAppInformation()
+        }
+        let settings = Item(title: isChinese ? "设置" : "Settings", icon: "gearshape", opensPage: true) { [weak self] in
+            self?.showSettings()
+        }
+        let connection = Item(title: isChinese ? "连接与画质" : "Connection and Quality",
+                              icon: "wifi", enabled: !awaitingDisconnect, opensPage: true) { [weak self] in
+            self?.showConnectionPreferences()
+        }
+        let recoverInput = Item(title: isChinese ? "恢复笔和触控" : "Recover Pen and Touch", icon: "pencil") { [weak self] in
+            self?.resetInputForwarding()
+        }
+        let menu = XDRMenuController(items: [connection, appInfo, settings, recoverInput, connectionAction()])
+        menu.popoverPresentationController?.sourceView = pillButton
+        menu.popoverPresentationController?.sourceRect = pillButton.bounds
+        present(menu, animated: true)
+    }
+
+    private func showConnectionPreferences() {
+        let requestPairing: ((@escaping (WirelessPairingDetails?) -> Void) -> Void)? = telemetry.connected && activeTransport == 1
+            ? { [server] completion in server.requestUsbPairing(completion) } : nil
+        let form = XDRConnectionView(chinese: isChinese, fpsLimit: min(120, UIScreen.main.maximumFramesPerSecond),
+                                     preferences: connectionPreferences, requestPairing: requestPairing, apply: { [weak self] next in
+            guard let self, next.save() else { return false }
+            let previous = self.connectionPreferences
+            self.connectionPreferences = next
+            if self.manuallyDisconnected {
+                self.reconnectDisplay()
+            } else if previous.wireless != next.wireless || previous.destination != next.destination {
+                self.endStream()
+                self.startSelectedConnection(rebindWired: true)
+            } else if next.wireless && previous.profile != next.profile {
+                self.server.updateWirelessProfile(next.profile)
+            } else if !next.wireless && !self.telemetry.connected {
+                self.server.startListening(rebind: true)
+            }
+            self.refreshLocalizedTexts()
+            self.dismiss(animated: true)
+            return true
+        }, cancel: { [weak self] in self?.dismiss(animated: true) })
+        let sheet = UIHostingController(rootView: form)
+        sheet.modalPresentationStyle = .formSheet
+        sheet.preferredContentSize = CGSize(width: 580, height: 720)
+        present(sheet, animated: true)
+    }
+
+    private func startSelectedConnection(rebindWired: Bool = false) {
+        if !connectionPreferences.wireless {
+            server.startListening(rebind: rebindWired)
+        } else if let destination = connectionPreferences.destination {
+            server.startWireless(destination, profile: connectionPreferences.profile)
+        } else {
+            server.stop()
+            telemetry.statusText = isChinese ? "请在 XDR → 连接与画质中填写配对信息。" : "Enter pairing details in Connection and Quality."
+        }
+    }
+
+    private func showAppInformation() {
+        let bundle = Bundle.main
+        let version = bundle.object(forInfoDictionaryKey: "TetherXDRReleaseVersion") as? String
+            ?? bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
+        let osVersion = UIDevice.current.systemVersion
+        let protocolVersion = TxdrProtocol.version
+        let message = isChinese
+            ? "TetherXDR · Windows 扩展显示\n版本 \(version) · 构建 \(build)\niPadOS \(osVersion) · TXDR 协议 v\(protocolVersion)\nUSB-C、有线网卡、无线直连或跨网中继"
+            : "TetherXDR · Windows display extension\nVersion \(version) · Build \(build)\niPadOS \(osVersion) · TXDR protocol v\(protocolVersion)\nUSB-C, wired Ethernet, wireless direct or internet relay"
+        let alert = UIAlertController(title: isChinese ? "软件信息" : "About TetherXDR",
+                                      message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: isChinese ? "完成" : "Done", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    private func connectionAction() -> XDRMenuController.Item {
+        if manuallyDisconnected {
+            let title = awaitingDisconnect
+                ? (isChinese ? "正在断开连接…" : "Disconnecting…")
+                : (isChinese ? "重新连接" : "Reconnect")
+            return .init(title: title, icon: "link", enabled: !awaitingDisconnect) { [weak self] in
+                self?.reconnectDisplay()
+            }
+        }
+        return .init(title: isChinese ? "手动断开连接" : "Disconnect",
+                     icon: "link", destructive: true) { [weak self] in
+            self?.disconnectDisplay()
+        }
+    }
+
+    private func disconnectDisplay() {
+        guard !manuallyDisconnected else { return }
+        manuallyDisconnected = true
+        awaitingDisconnect = true
+        disconnectMessage = nil
+        UserDefaults.standard.set(true, forKey: "TetherXDR.manuallyDisconnected")
+        endStream()
+        refreshLocalizedTexts()
+        server.disconnectDisplay { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.awaitingDisconnect = false
+                self.endStream()
+                switch result {
+                case .removed: break
+                case .removalFailed:
+                    self.disconnectMessage = self.isChinese
+                        ? "Windows 撤除扩展屏失败，可重新连接后重试。"
+                        : "Windows could not remove the display. Reconnect to retry."
+                case .unconfirmed:
+                    self.disconnectMessage = self.isChinese
+                        ? "本机已断开，尚未收到 Windows 的撤屏确认。"
+                        : "Disconnected locally. Windows display removal is unconfirmed."
+                }
+                self.finishBackgroundTransition(generation: self.backgroundGeneration)
+                self.refreshLocalizedTexts()
+            }
+        }
+    }
+
+    private func reconnectDisplay() {
+        guard manuallyDisconnected, !awaitingDisconnect else { return }
+        manuallyDisconnected = false
+        disconnectMessage = nil
+        UserDefaults.standard.set(false, forKey: "TetherXDR.manuallyDisconnected")
+        telemetry.statusText = isChinese ? "正在等待 Windows" : "Waiting for Windows"
+        refreshLocalizedTexts()
+        startSelectedConnection()
+    }
+
+    private func endStream() {
+        telemetry.connected = false
+        wirelessContentSize = nil
+        view.setNeedsLayout()
+        idleCard.isHidden = false
+        updateInputForwarding()
+        // Keep VideoToolbox teardown ordered with packet decoding.
+        decodeQueue.async { [weak self] in
+            self?.decoder.reset()
+            self?.renderer?.reset()
+        }
+        audioPlayer.stop()
+        isOledBlackActive = false
+        renderer?.setOledBlack(false)
+    }
+
+    private func setupBindings() {
         metalTouchView.onPenEvent = { [weak self] ev in
             self?.wakeFromOledBlack()
             self?.server.sendPenEvent(ev)
@@ -267,29 +710,51 @@ final class DisplayViewController: UIViewController {
             self?.server.sendTouchBatch(pts, palmRejected: palm)
         }
 
-        renderer?.onFramePresented = { [weak self] renderUs in
+        renderer?.onFramePresented = { [weak self] renderUs, outputFlags, outputWidth, outputHeight in
             guard let self else { return }
             self.statsLock.lock()
             self.presentedFramesInWindow += 1
             self.lastRenderUs = renderUs
+            self.telemetry.presentedOutputFlags = outputFlags
+            self.telemetry.presentedWidth = outputWidth
+            self.telemetry.presentedHeight = outputHeight
+            self.statsLock.unlock()
+        }
+
+        renderer?.onFrameSubmitted = { [weak self] queueWaitUs in
+            guard let self else { return }
+            self.statsLock.lock()
+            self.submittedFramesInWindow += 1
+            self.queueWaitUsInWindow += UInt64(queueWaitUs)
             self.statsLock.unlock()
         }
 
         server.onConnectionStateChanged = { [weak self] connected, msg in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, !self.manuallyDisconnected else { return }
                 self.telemetry.connected = connected
                 self.telemetry.statusText = msg
                 self.idleCard.isHidden = connected
                 if !connected {
-                    // Keep VideoToolbox session teardown ordered with packet decoding.
-                    self.decodeQueue.async { [weak self] in
-                        self?.decoder.reset()
-                    }
-                    self.audioPlayer.stop()
-                    self.isOledBlackActive = false
-                    self.renderer?.setOledBlack(false)
+                    self.endStream()
+                } else {
+                    self.updateInputForwarding()
                 }
+                self.refreshLocalizedTexts()
+            }
+        }
+
+        server.onSetupFailure = { [weak self] stage, code in
+            DispatchQueue.main.async {
+                guard let self, !self.manuallyDisconnected else { return }
+                let names = self.isChinese ? ["Windows", "虚拟显示驱动", "桌面捕获", "视频编码"] :
+                                             ["Windows", "virtual display driver", "desktop capture", "video encoder"]
+                let name = names.indices.contains(Int(stage)) ? names[Int(stage)] : "Windows"
+                let detail = code == 0 ? "" : " · Code \(code)"
+                self.telemetry.connected = false
+                self.telemetry.statusText = self.isChinese ? "已连上 Windows · 等待\(name)\(detail)" : "Windows connected · waiting for \(name)\(detail)"
+                self.idleCard.isHidden = false
+                self.updateInputForwarding()
                 self.refreshLocalizedTexts()
             }
         }
@@ -300,16 +765,65 @@ final class DisplayViewController: UIViewController {
                 self.telemetry.width = ack.streamWidth
                 self.telemetry.height = ack.streamHeight
                 self.telemetry.refreshHz = ack.refreshHz
+                self.telemetry.fps = 0
+                self.telemetry.hostOutputFps = 0
+                self.telemetry.hasLinkDiagnostics = false
+                self.telemetry.decodedWidth = 0
+                self.telemetry.decodedHeight = 0
+                self.telemetry.decodedFormat = ""
+                self.telemetry.negotiatedRateKnown = false
+                self.telemetry.negotiatedRateState = 0
                 self.telemetry.chromaMode = ack.chromaMode
                 self.telemetry.colorSpace = ack.colorSpace
-                self.telemetry.transportLabel = (ack.transportActive == 2) ? "Wired NIC" : "USB usbmuxd"
+                self.telemetry.transportLabel = self.transportLabel(ack.transportActive)
+                self.activeTransport = ack.transportActive
+                if ack.transportActive >= 3 && ack.streamWidth > 0 && ack.streamHeight > 0 {
+                    self.wirelessContentSize = CGSize(width: CGFloat(ack.streamWidth), height: CGFloat(ack.streamHeight))
+                } else {
+                    self.wirelessContentSize = nil
+                }
+                self.view.setNeedsLayout()
+                let limit = Float(min(120, UIScreen.main.maximumFramesPerSecond))
+                let maxFps = ack.transportActive >= 3 ? min(limit, Float(ack.refreshHz)) : limit
+                self.displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: maxFps, maximum: maxFps, preferred: maxFps)
+                self.telemetry.targetBitrateMbps = Double(ack.targetBitrateKbps) / 1000.0
             }
         }
 
-        server.onVideoPacket = { [weak self] meta, payload, transferUs in
-            guard let self else { return }
+        server.onLinkDiagnostics = { [weak self] diagnostic in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.telemetry.transportLabel = self.transportLabel(diagnostic.transportActive) + " / TXDR TCP"
+                self.telemetry.width = diagnostic.streamWidth
+                self.telemetry.height = diagnostic.streamHeight
+                self.telemetry.refreshHz = diagnostic.refreshHz
+                self.telemetry.colorSpace = diagnostic.colorSpace
+                self.telemetry.chromaMode = diagnostic.chromaMode
+                self.telemetry.targetBitrateMbps = Double(diagnostic.targetBitrateKbps) / 1000.0
+                self.telemetry.measuredPayloadMbps = Double(diagnostic.measuredPayloadKbps) / 1000.0
+                self.telemetry.hasLinkDiagnostics = true
+                self.telemetry.hostOutputFps = Double(diagnostic.hostOutputFps)
+                self.telemetry.negotiatedRateKnown = diagnostic.negotiatedRateKnown
+                self.telemetry.negotiatedRateState = diagnostic.negotiatedRateState
+                self.telemetry.negotiatedRateMbps = diagnostic.linkRateMbps
+                self.telemetry.physicalCapabilityKnown = diagnostic.physicalCapabilityKnown
+                self.telemetry.physicalRateMbps = diagnostic.physicalRateMbps
+                self.telemetry.verdictState = diagnostic.verdictState
+                self.telemetry.verdictReasons = diagnostic.verdictReasons
+                self.telemetry.hasCanonicalVerdict = diagnostic.hasCanonicalVerdict
+            }
+        }
+
+        server.onVideoPacket = { [weak self] meta, payload, transferUs, completion in
+            guard let self else {
+                completion()
+                return
+            }
             self.decodeQueue.async {
-                self.decoder.processVideoPacket(meta: meta, payload: payload) { baseBuf, chromaBuf, frameMeta, decodeUs in
+                self.decoder.processVideoPacket(meta: meta, payload: payload, completion: completion) { baseBuf, chromaBuf, frameMeta, decodeUs in
+                    self.statsLock.lock()
+                    self.decodedFramesInWindow += 1
+                    self.statsLock.unlock()
                     self.lastVideoFrameTime = CACurrentMediaTime()
                     if self.isOledBlackActive {
                         self.isOledBlackActive = false
@@ -335,6 +849,10 @@ final class DisplayViewController: UIViewController {
                     self.telemetry.isHardwareDecode = self.decoder.isHardwareAccelerated
                     self.telemetry.colorSpace = frameMeta.colorSpace
                     self.telemetry.chromaMode = frameMeta.chromaMode
+                    self.telemetry.codec = frameMeta.codec
+                    self.telemetry.decodedWidth = UInt16(clamping: CVPixelBufferGetWidth(baseBuf))
+                    self.telemetry.decodedHeight = UInt16(clamping: CVPixelBufferGetHeight(baseBuf))
+                    self.telemetry.renderedChroma444 = chromaBuf != nil || frameMeta.chromaMode == .singleStream444
                     self.statsLock.unlock()
                 }
             }
@@ -375,22 +893,49 @@ final class DisplayViewController: UIViewController {
     }
 
     @objc private func onVSync() {
+        statsLock.lock()
+        vsyncCallbacksInWindow += 1
+        statsLock.unlock()
         renderer?.renderOnVSync(screen: view.window?.screen ?? UIScreen.main)
     }
 
     private func startHudTimer() {
         hudTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self else { return }
+            let now = CACurrentMediaTime()
             self.statsLock.lock()
-            let fps = Double(self.presentedFramesInWindow) * 2.0
+            let elapsed = now - self.lastHudSampleTime
+            let rates = MeasuredDisplayRates(
+                vsyncCallbacks: self.vsyncCallbacksInWindow,
+                decodedFrames: self.decodedFramesInWindow,
+                submittedFrames: self.submittedFramesInWindow,
+                presentedFrames: self.presentedFramesInWindow,
+                elapsed: elapsed
+            )
+            let fps = rates.contentFps
             self.presentedFramesInWindow = 0
+            self.decodedFramesInWindow = 0
+            let meanQueueWaitUs = self.submittedFramesInWindow > 0
+                ? UInt32(clamping: self.queueWaitUsInWindow / UInt64(self.submittedFramesInWindow))
+                : 0
+            self.queueWaitUsInWindow = 0
+            self.submittedFramesInWindow = 0
+            self.vsyncCallbacksInWindow = 0
+            self.lastHudSampleTime = now
             let renderUs = self.lastRenderUs
             let pixelFormat = self.lastPixelFormat
             let decodeUs = self.lastDecodeUs
             let transferUs = self.lastTransferUs
             self.telemetry.fps = fps
+            self.telemetry.vsyncHz = rates.vsyncHz
+            self.telemetry.decodedFps = rates.decodedFps
+            self.telemetry.submittedFps = rates.submittedFps
+            self.telemetry.queueWaitMs = Double(meanQueueWaitUs) / 1000.0
             self.telemetry.renderMs = Double(renderUs) / 1000.0
             let isHw = self.telemetry.isHardwareDecode
+            let outputWidth = self.telemetry.presentedWidth
+            let outputHeight = self.telemetry.presentedHeight
+            let outputFlags = self.telemetry.presentedOutputFlags
             self.statsLock.unlock()
 
             if pixelFormat != 0 {
@@ -406,7 +951,15 @@ final class DisplayViewController: UIViewController {
                     transferUs: transferUs,
                     droppedFrames: 0,
                     decoderIsHw: isHw ? 1 : 0,
-                    thermalState: UInt8(ProcessInfo.processInfo.thermalState.rawValue)
+                    thermalState: UInt8(ProcessInfo.processInfo.thermalState.rawValue),
+                    outputFlags: outputFlags,
+                    outputWidth: outputWidth,
+                    outputHeight: outputHeight,
+                    vsyncHz: Float(rates.vsyncHz),
+                    decodedFps: Float(rates.decodedFps),
+                    submittedFps: Float(rates.submittedFps),
+                    lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
+                    queueWaitUs: meanQueueWaitUs
                 )
                 self.server.sendClientStats(stats)
 
@@ -427,12 +980,25 @@ final class DisplayViewController: UIViewController {
         let w = Int(max(native.width, native.height))
         let h = Int(min(native.width, native.height))
         let hz = UIScreen.main.maximumFramesPerSecond
-        if isChinese {
+        if manuallyDisconnected {
+            idleTitleLabel.text = awaitingDisconnect
+                ? (isChinese ? "正在断开连接" : "Disconnecting Display")
+                : (isChinese ? "TetherXDR · 已手动断开" : "TetherXDR · Disconnected")
+            idleSubLabel.text = awaitingDisconnect
+                ? (isChinese ? "正在等待 Windows 撤除扩展显示屏。" : "Waiting for Windows to remove the extended display.")
+                : (disconnectMessage.map { $0 + "\n" } ?? "") +
+                    (isChinese ? "需要恢复时，选择 XDR → 重新连接。" : "Choose Reconnect in the XDR menu to resume.")
+        } else if connectionPreferences.wireless {
+            idleTitleLabel.text = isChinese ? "TetherXDR · 无线连接" : "TetherXDR · Wireless"
+            idleSubLabel.text = isChinese
+                ? "\(connectionPreferences.viaRelay ? "跨网中继" : "直连") · \(connectionPreferences.address)\n状态：\(telemetry.statusText)"
+                : "\(connectionPreferences.viaRelay ? "Internet relay" : "Direct") · \(connectionPreferences.address)\nStatus: \(telemetry.statusText)"
+        } else if isChinese {
             idleTitleLabel.text = "TetherXDR · 等待有线连接"
             idleSubLabel.text = """
             已就绪（原生 \(w)×\(h) @ \(hz)Hz · Ultra Retina XDR）
-            请用雷电 5 / USB 3.2 数据线连接 Windows 电脑并启动 TetherXDR。
-            三指双击可随时开关性能悬浮窗，右上角 XDR 按钮可调整护屏与防误触。
+            请用支持数据传输的 USB-C 线连接 Windows 电脑并启动 TetherXDR。
+            三指或四指双击可执行自定义操作，可在设置中分别绑定或关闭。拖动 XDR 按钮可移动位置。
             当前状态：\(telemetry.statusText)
             """
         } else {
@@ -440,44 +1006,100 @@ final class DisplayViewController: UIViewController {
             idleSubLabel.text = """
             Native \(w)×\(h) @ \(hz)Hz · Ultra Retina XDR
             Connect your Windows PC with USB-C / Thunderbolt cable and launch TetherXDR.
-            3-finger double-tap toggles HUD · Tap XDR pill for OLED & Palm settings.
+            Double-tap with three or four fingers to run custom actions. Bind or disable each in Settings. Drag XDR to move it.
             Status: \(telemetry.statusText)
             """
         }
+        refreshOverlayLabels()
+        updateGlassAppearance()
         updateHudLabel()
     }
 
+    private func transportLabel(_ active: UInt8) -> String {
+        switch active {
+        case 2: return "Wired NIC"
+        case 3: return isChinese ? "无线直连" : "Wireless Direct"
+        case 4: return isChinese ? "跨网中继" : "Wireless Relay"
+        default: return "USB usbmuxd"
+        }
+    }
+
     private func updateHudLabel() {
-        guard hudVisible else { return }
+        guard hudVisible || editingHudPosition else { return }
+        defer { view.setNeedsLayout() }
         if !telemetry.connected {
-            hudLabel.text = isChinese ? "TetherXDR | 待机监听 :27420" : "TetherXDR | Listening :27420"
+            hudLabel.text = manuallyDisconnected
+                ? (isChinese ? "TetherXDR | 已暂停连接" : "TetherXDR | Connection paused")
+                : (isChinese ? "TetherXDR | 待机监听 :27420" : "TetherXDR | Listening :27420")
             return
         }
         let chromaStr = (telemetry.chromaMode == .dualHw444BaseY || telemetry.chromaMode == .dualHw444ChromaUV) ? "4:4:4" : "4:2:0"
         let colorStr: String
         switch telemetry.colorSpace {
         case .srgbRec709: colorStr = "sRGB"
-        case .displayP3Sdr: colorStr = "10b P3"
-        case .bt2020PqHdr10: colorStr = "HDR10"
+        case .displayP3Sdr: colorStr = (telemetry.codec == .hevc10Bit || telemetry.codec == .av110Bit) ? "10-bit P3 stream" : "P3 stream"
+        case .bt2020PqHdr10: colorStr = (telemetry.codec == .hevc10Bit || telemetry.codec == .av110Bit) ? "HDR10 stream" : "HDR stream"
         }
         let decTag = [telemetry.isHardwareDecode ? "HW" : "SW", telemetry.decodedFormat]
             .filter { !$0.isEmpty }.joined(separator: " ")
+        let linkSource = telemetry.transportLabel.contains("Wired NIC") ? (isChinese ? "Windows 本机网卡报告" : "Windows NIC report") : (isChinese ? "Windows USB 端口报告" : "Windows USB port report")
+        let linkRate: String
+        if telemetry.negotiatedRateState == 2 {
+            linkRate = isChinese ? "\(linkSource) ≥\(telemetry.negotiatedRateMbps) Mb/s 级 (准确值未公开)" : "\(linkSource) ≥\(telemetry.negotiatedRateMbps) Mb/s class (exact rate unavailable)"
+        } else if telemetry.negotiatedRateState == 1 {
+            linkRate = isChinese ? "\(linkSource) \(telemetry.negotiatedRateMbps) Mb/s" : "\(linkSource) \(telemetry.negotiatedRateMbps) Mb/s"
+        } else {
+            linkRate = isChinese ? "协商速率未提供" : "PHY rate unavailable"
+        }
+        let cableRate = telemetry.physicalCapabilityKnown ? "\(telemetry.physicalRateMbps) Mbps cable" : (isChinese ? "线材能力未知" : "Cable capability unknown")
+        var verdictState = telemetry.verdictState
+        var verdictReasons = telemetry.verdictReasons
+        if !telemetry.hasCanonicalVerdict && telemetry.hasLinkDiagnostics {
+            // Older hosts have no verdict extension. Preserve only limitations
+            // directly established by their stream settings/measurements.
+            let native = UIScreen.main.nativeBounds
+            let nativeW = Int(max(native.width, native.height)), nativeH = Int(min(native.width, native.height))
+            let streamW = Int(max(telemetry.width, telemetry.height)), streamH = Int(min(telemetry.width, telemetry.height))
+            if streamW != nativeW || streamH != nativeH { verdictReasons |= 1 << 0 }
+            if telemetry.refreshHz != 120 { verdictReasons |= 1 << 1 }
+            if telemetry.hostOutputFps > 0 && telemetry.hostOutputFps < 114 { verdictReasons |= 1 << 2 }
+            if telemetry.codec != .hevc10Bit && telemetry.codec != .av110Bit { verdictReasons |= 1 << 4 }
+            if telemetry.colorSpace != .displayP3Sdr && telemetry.colorSpace != .bt2020PqHdr10 { verdictReasons |= 1 << 5 }
+            if telemetry.chromaMode != .dualHw444BaseY { verdictReasons |= 1 << 6 }
+            verdictState = verdictReasons == 0 ? 0 : 1
+        }
+        var outputLimits: [String] = []
+        if verdictReasons & (1 << 0) != 0 { outputLimits.append(isChinese ? "分辨率低于原生" : "Below native resolution") }
+        if verdictReasons & (1 << 1) != 0 { outputLimits.append(isChinese ? "配置刷新 \(telemetry.refreshHz)Hz（需 120Hz）" : "Configured refresh \(telemetry.refreshHz)Hz (120Hz required)") }
+        if verdictReasons & (1 << 2) != 0 { outputLimits.append(isChinese ? "主机实测 \(telemetry.hostOutputFps.formatted(.number.precision(.fractionLength(0)))) FPS（需 ≥114）" : "Host measured below 114 FPS") }
+        if verdictReasons & (1 << 3) != 0 { outputLimits.append(isChinese ? "iPad 已呈现 \(telemetry.fps.formatted(.number.precision(.fractionLength(0)))) FPS（需 ≥114）" : "iPad presented below 114 FPS") }
+        if verdictReasons & (1 << 4) != 0 { outputLimits.append(isChinese ? "未确认 10-bit 解码" : "10-bit decode not confirmed") }
+        if verdictReasons & (1 << 5) != 0 { outputLimits.append(isChinese ? "未确认 P3/宽色域元数据" : "P3/wide-gamut metadata not confirmed") }
+        if verdictReasons & (1 << 6) != 0 { outputLimits.append(isChinese ? "未确认完整双流 4:4:4 呈现" : "Complete dual-stream 4:4:4 presentation not confirmed") }
+        if verdictReasons & (1 << 7) != 0 { outputLimits.append(isChinese ? "协商链路速率低于目标码率" : "Negotiated link rate below target bitrate") }
+        let outputStatus = verdictState == 0
+            ? (isChinese ? "输出状态：证据不足" : "Output status: insufficient evidence")
+            : verdictState == 2
+                ? (isChinese ? "完全输出：原生分辨率 · 120Hz · ≥114 FPS · 10-bit P3/宽色域元数据 · 双流 4:4:4 已呈现；面板扫描与色准未测" : "Full output: native resolution · 120Hz · ≥114 FPS · 10-bit P3/wide-gamut metadata · dual-stream 4:4:4 presented; panel scanout and calibration not measured")
+                : "\(isChinese ? "限制输出" : "Limited output"): \(outputLimits.joined(separator: " / "))"
 
         if isChinese {
             hudLabel.text = String(
-                format: "%.0f FPS | %dx%d %@ %@ | %@ %.0f Mbps [%@]\n采集 %.1f | 转换 %.1f | 编码 %.1f | 传输 %.1f | 解码 %.1f | 渲染 %.1f | 总 %.1f ms",
-                telemetry.fps, telemetry.width, telemetry.height, colorStr, chromaStr,
-                telemetry.transportLabel, telemetry.bitrateMbps, decTag,
+                format: "TXDR v1 · 同步 %.0f Hz · 实测内容 %.0f FPS (主机 %.0f)\n输出 %dx%d %@ %@ | %@ 实测 %.1f Mbps (目标 %.0f)\n%@ · %@ | 解码 %@\n%@\n采集 %.1f | 转换 %.1f | 编码 %.1f | 传输 %.1f | 解码 %.1f | 排队 %.1f | 渲染 %.1f | 总 %.1f ms",
+                telemetry.vsyncHz, telemetry.fps, telemetry.hostOutputFps, telemetry.width, telemetry.height, colorStr, chromaStr,
+                telemetry.transportLabel, telemetry.hasLinkDiagnostics ? telemetry.measuredPayloadMbps : telemetry.bitrateMbps, telemetry.targetBitrateMbps,
+                linkRate, cableRate, decTag, outputStatus,
                 telemetry.captureMs, telemetry.convertMs, telemetry.encodeMs,
-                telemetry.transferMs, telemetry.decodeMs, telemetry.renderMs, telemetry.totalMs
+                telemetry.transferMs, telemetry.decodeMs, telemetry.queueWaitMs, telemetry.renderMs, telemetry.totalMs
             )
         } else {
             hudLabel.text = String(
-                format: "%.0f FPS | %dx%d %@ %@ | %@ %.0f Mbps [%@]\nCap %.1f | Conv %.1f | Enc %.1f | Net %.1f | Dec %.1f | Ren %.1f | Tot %.1f ms",
-                telemetry.fps, telemetry.width, telemetry.height, colorStr, chromaStr,
-                telemetry.transportLabel, telemetry.bitrateMbps, decTag,
+                format: "TXDR v1 · VSync %.0f Hz · Measured content %.0f FPS (host %.0f)\nOutput %dx%d %@ %@ | %@ measured %.1f Mbps (target %.0f)\n%@ · %@ | Decoder %@\n%@\nCap %.1f | Conv %.1f | Enc %.1f | Net %.1f | Dec %.1f | Queue %.1f | Ren %.1f | Tot %.1f ms",
+                telemetry.vsyncHz, telemetry.fps, telemetry.hostOutputFps, telemetry.width, telemetry.height, colorStr, chromaStr,
+                telemetry.transportLabel, telemetry.hasLinkDiagnostics ? telemetry.measuredPayloadMbps : telemetry.bitrateMbps, telemetry.targetBitrateMbps,
+                linkRate, cableRate, decTag, outputStatus,
                 telemetry.captureMs, telemetry.convertMs, telemetry.encodeMs,
-                telemetry.transferMs, telemetry.decodeMs, telemetry.renderMs, telemetry.totalMs
+                telemetry.transferMs, telemetry.decodeMs, telemetry.queueWaitMs, telemetry.renderMs, telemetry.totalMs
             )
         }
     }

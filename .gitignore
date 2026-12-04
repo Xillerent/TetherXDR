@@ -21,6 +21,9 @@ windows/vdd/downloaded/*
 
 # Keep archived release metadata & notes tracked; large local binaries ignored by default unless explicitly added
 releases/*/binaries/
+releases/*/build/
+releases/*/runtime/
+releases/*/candidate/*.zip
 
 # macOS / Xcode
 .DS_Store
@@ -34,3 +37,7 @@ ipados/build/
 .vscode/
 .idea/
 CMakeUserPresets.json
+
+# Python bytecode
+__pycache__/
+*.py[cod]

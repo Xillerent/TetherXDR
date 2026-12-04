@@ -208,11 +208,11 @@ std::vector<UsbIosDevice> UsbMuxClient::ListUsbDevices() {
         try {
             const long id = std::stol(mId[1].str());
             if (id <= 0 || id > std::numeric_limits<int32_t>::max()) continue;
-            if (!seenDeviceIds.insert(id).second) continue;
             UsbIosDevice d{};
             d.device_id = static_cast<int32_t>(id);
             if (std::regex_search(chunk, mType, typeRe)) d.connection_type = XmlUnescape(mType[1].str());
-            if (d.connection_type == "USB" || d.connection_type.empty()) devices.push_back(std::move(d));
+            if ((d.connection_type == "USB" || d.connection_type.empty()) && seenDeviceIds.insert(id).second)
+                devices.push_back(std::move(d));
         } catch (...) { /* malformed device entry: skip it */ }
     }
     return devices;

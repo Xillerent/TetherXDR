@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -67,6 +68,42 @@ bool SameTopology(const std::vector<ActiveDisplayState>& a, const std::vector<Ac
     return true;
 }
 
+bool IsMttVdd(const ActiveDisplayState& display) {
+    return CompareStringOrdinal(display.deviceId.c_str(), static_cast<int>(display.deviceId.size()),
+                                L"Root\\MttVDD", -1, TRUE) == CSTR_EQUAL;
+}
+
+bool SamePhysicalDisplays(const std::vector<ActiveDisplayState>& before,
+                          const std::vector<ActiveDisplayState>& during) {
+    std::vector<ActiveDisplayState> beforePhysical, duringPhysical;
+    std::copy_if(before.begin(), before.end(), std::back_inserter(beforePhysical),
+                 [](const auto& d) { return !IsMttVdd(d); });
+    std::copy_if(during.begin(), during.end(), std::back_inserter(duringPhysical),
+                 [](const auto& d) { return !IsMttVdd(d); });
+    return SameTopology(beforePhysical, duringPhysical);
+}
+
+bool SavedTopologyExcludesMttVdd() {
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_DATABASE_CURRENT, &pathCount, &modeCount) != ERROR_SUCCESS) return false;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    DISPLAYCONFIG_TOPOLOGY_ID topology{};
+    if (QueryDisplayConfig(QDC_DATABASE_CURRENT, &pathCount, paths.data(), &modeCount,
+                           modes.data(), &topology) != ERROR_SUCCESS || pathCount == 0) return false;
+
+    for (UINT32 i = 0; i < pathCount; ++i) {
+        DISPLAYCONFIG_TARGET_DEVICE_NAME name{};
+        name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        name.header.size = sizeof(name);
+        name.header.adapterId = paths[i].targetInfo.adapterId;
+        name.header.id = paths[i].targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS) return false;
+        if (CompareStringOrdinal(name.monitorFriendlyDeviceName, -1, L"VDD by MTT", -1, TRUE) == CSTR_EQUAL) return false;
+    }
+    return true;
+}
+
 void PrintDisplays(const wchar_t* heading, const std::vector<ActiveDisplayState>& displays) {
     std::wcout << heading << L" (" << displays.size() << L" active display(s)):\n";
     for (const auto& d : displays) {
@@ -92,6 +129,12 @@ int wmain(int argc, wchar_t** argv) {
         std::wcerr << L"The MttVDD control pipe did not accept a harmless PING write.\n";
         return 4;
     }
+    std::wstring vddInstanceId;
+    DWORD vddProblemCode = 0;
+    if (!manager.GetDriverDeviceInfo(vddInstanceId, vddProblemCode) || vddProblemCode != 0) {
+        std::wcerr << L"Cannot identify a healthy MttVDD PnP instance for topology isolation.\n";
+        return 4;
+    }
     if (manager.PingPipe()) {
         std::wcout << L"MttVDD PING reply: PONG\n";
     } else {
@@ -103,7 +146,11 @@ int wmain(int argc, wchar_t** argv) {
         std::wcerr << L"Cannot test restoration because Windows reports no active display paths.\n";
         return 5;
     }
-    PrintDisplays(L"Before activation", before);
+    PrintDisplays(L"Before idle cleanup", before);
+    if (!manager.EnsureVirtualDisplayDetached() || !SavedTopologyExcludesMttVdd()) {
+        std::wcerr << L"Could not save the idle topology without MttVDD.\n";
+        return 6;
+    }
 
     tetherxdr::AppConfig cfg{};
     cfg.width = 2420;
@@ -124,15 +171,26 @@ int wmain(int argc, wchar_t** argv) {
         std::wcerr << L"MttVDD activation failed.\n";
     }
 
-    // Always restore even when activation returned an unexpected mode.
+    const auto during = CaptureActiveDisplays();
+    const bool physicalDisplaysPreserved = SamePhysicalDisplays(before, during);
+    if (!physicalDisplaysPreserved) {
+        std::wcerr << L"VDD activation changed a non-MttVDD display or re-enabled a previously disconnected display.\n";
+        PrintDisplays(L"During activation", during);
+    }
+
+    const bool attachmentWasTemporary = SavedTopologyExcludesMttVdd();
+    if (!attachmentWasTemporary) std::wcerr << L"The saved boot topology contains the session display.\n";
+
+    // Always remove the session display even when activation returned an unexpected mode.
     const bool restored = manager.DeactivateVirtualDisplay();
     const auto after = CaptureActiveDisplays();
     PrintDisplays(L"After restoration", after);
-    const bool topologyRestored = SameTopology(before, after);
-    if (!topologyRestored) std::wcerr << L"Active display topology or mode differs from the pre-test snapshot.\n";
+    const bool topologyRestored = SamePhysicalDisplays(before, after) &&
+        std::none_of(after.begin(), after.end(), IsMttVdd) && SavedTopologyExcludesMttVdd();
+    if (!topologyRestored) std::wcerr << L"MttVDD remains attached or a non-MttVDD display changed.\n";
     if (!restored) std::wcerr << L"VddManager reported an error while restoring prior driver/topology state.\n";
 
-    const bool passed = activationValid && restored && topologyRestored;
+    const bool passed = activationValid && physicalDisplaysPreserved && attachmentWasTemporary && restored && topologyRestored;
     std::wcout << (passed ? L"VDD lifecycle smoke test PASSED.\n" : L"VDD lifecycle smoke test FAILED.\n");
     return passed ? 0 : 1;
 }

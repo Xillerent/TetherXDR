@@ -1,0 +1,25 @@
+{
+  "version": "v0.1.0-alpha.19",
+  "status": "candidate-live-tested",
+  "ipadosCI": 47085189593,
+  "ipadosSource": "faf7fe90835b5c0df3b77278cc54476e09cd75c3",
+  "windowsExeSha256": "9503a7f389b0320bd67098d68fd72ebbdb255633f4c61e7bde56309e48a312a5",
+  "artifacts": [
+    {
+      "file": "TetherXDR-iPadOS-v0.1.0-alpha.19-unsigned.ipa",
+      "bytes": 215116,
+      "sha256": "7e16027acd4c5fb947a090ba09afc1d5eaa771919fd33fb4a1dd456327c2c216"
+    },
+    {
+      "file": "TetherXDR-Windows-x64-v0.1.0-alpha.19.zip",
+      "bytes": 338213,
+      "sha256": "594d967ba4537c53c50a5cb0e6e4f2324df3a8a03d43285eb2676e108dcf4897"
+    }
+  ],
+  "hardwareVerification": {
+    "iPadBuild": 19,
+    "windowsBuild": 19,
+    "nativeZBrushStrokeCount": 36,
+    "photoshopPressure": "mock exactness"
+  }
+}

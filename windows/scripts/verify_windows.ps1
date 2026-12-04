@@ -1,10 +1,16 @@
-param([ValidateSet("Debug", "Release")][string]$Config = "Release")
+param(
+    [ValidateSet("Debug", "Release")][string]$Config = "Release",
+    [string]$BuildDir = "",
+    [string]$OutputDir = ""
+)
 
 $ErrorActionPreference = "Stop"
 $windows = Split-Path -Parent $PSScriptRoot
-$output = Join-Path $windows "out\verification"
-$bin = Join-Path $windows "build\$Config"
+$output = if ($OutputDir) { [IO.Path]::GetFullPath($OutputDir) } else { Join-Path $windows "out\verification" }
+if (-not $BuildDir) { $BuildDir = Join-Path $windows "out\build-release" }
+$bin = Join-Path ([IO.Path]::GetFullPath($BuildDir)) $Config
 $streams = Join-Path $output "hevc"
+New-Item -ItemType Directory -Force -Path $output | Out-Null
 New-Item -ItemType Directory -Force -Path $streams | Out-Null
 
 foreach ($name in "tetherxdr_transport_loopback", "tetherxdr_gpu_smoke") {

@@ -23,36 +23,49 @@ public:
     ~VddManager();
 
     bool IsDriverInstalled() const;
+    // Returns the present Root\\MttVDD device's PnP instance ID and CM problem code.
+    bool GetDriverDeviceInfo(std::wstring& instanceId, DWORD& problemCode) const;
     // True if the exact MttVDD named pipe accepted a harmless PING write. This does not imply a reply.
     bool IsPipeWritable() const;
     bool PingPipe() const;
 
-    // Captures current active monitor topology before adding virtual display
-    bool SaveDisplayTopologySnapshot();
-    bool RestoreDisplayTopologySnapshot();
-
-    // Activates only the MttVDD output, preserving existing driver configuration and restoring prior state on shutdown.
+    // Attach MttVDD temporarily for a negotiated session and persist its idle detachment.
     bool ActivateVirtualDisplay(const AppConfig& cfg, MonitorTargetInfo& outTarget);
     bool DeactivateVirtualDisplay();
-
-    // Updates the current-session mode and topology (resolution, Hz, Extend/Mirror).
-    bool ApplyDisplayMode(const AppConfig& cfg, MonitorTargetInfo& outTarget);
+    bool EnsureVirtualDisplayDetached(bool requireTarget = false);
 
     // Locates the active MttVDD virtual display output
     MonitorTargetInfo FindVirtualMonitor() const;
+    // Reads only current physical desktop bounds for a cached GDI name; no PnP or mode enumeration.
+    bool RefreshVirtualMonitorRect(const std::wstring& deviceName, RECT& outRect) const;
+
+    // Applies a position to the MttVDD output only. Remember coordinates are supplied/stored by
+    // the caller so the preference can live in the app's per-user settings. No physical display
+    // is moved. Positions that would overlap an attached display (including a mirror) are rejected.
+    bool ApplyVirtualDisplayPlacement(VirtualDisplayPlacement placement,
+                                      const std::wstring& deviceName,
+                                      const POINT* rememberedPosition = nullptr,
+                                      POINT* appliedPosition = nullptr);
 
 private:
     bool SendPipeCommand(const std::wstring& cmd, std::wstring* response = nullptr) const;
-    bool ReadConfiguredMonitorCount(int& monitorCount) const;
-    bool SetDisplayModeWin32(const std::wstring& deviceName, uint16_t width, uint16_t height, uint16_t hz) const;
-    bool SetMirrorTopology(bool enableMirror) const;
+    bool SetDisplayModeWin32(const std::wstring& deviceName, uint16_t width, uint16_t height, uint16_t hz);
+    bool SetMirrorTopology();
+    bool CaptureDisplayConfig(std::vector<DISPLAYCONFIG_PATH_INFO>& paths,
+                              std::vector<DISPLAYCONFIG_MODE_INFO>& modes) const;
+    bool AttachVirtualDisplayPath(const std::wstring& deviceName);
+    bool SaveDetachedTopology(const std::wstring& deviceName) const;
+    bool RestoreMirrorTopologyIfUnchanged();
+    MonitorTargetInfo FindVirtualMonitor(bool requireAttached) const;
+    bool ApplyDisplayMode(const AppConfig& cfg, MonitorTargetInfo& outTarget);
 
-    bool has_snapshot_ = false;
-    std::vector<DISPLAYCONFIG_PATH_INFO> saved_paths_;
-    std::vector<DISPLAYCONFIG_MODE_INFO> saved_modes_;
-    bool vdd_activated_by_us_ = false;
-    bool topology_changed_by_us_ = false;
-    int original_monitor_count_ = -1;
+    bool session_display_owned_ = false;
+    bool detached_topology_saved_ = false;
+    std::vector<DISPLAYCONFIG_PATH_INFO> mirror_original_paths_;
+    std::vector<DISPLAYCONFIG_MODE_INFO> mirror_original_modes_;
+    std::vector<DISPLAYCONFIG_PATH_INFO> mirror_applied_paths_;
+    std::vector<DISPLAYCONFIG_MODE_INFO> mirror_applied_modes_;
+    bool mirror_topology_changed_ = false;
 };
 
 } // namespace tetherxdr

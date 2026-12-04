@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <vdd_settings>
     <monitors>
-        <count>0</count>
+        <count>1</count>
     </monitors>
     <gpu>
         <friendlyname>NVIDIA GeForce RTX 4080 Laptop GPU</friendlyname>

@@ -1,0 +1,20 @@
+{
+  "version": "v0.1.0-alpha.20",
+  "status": "candidate",
+  "buildNumber": 21,
+  "ipadosCI": 47125109812,
+  "ipadosSource": "a7819850144f5a4430b3dfdb77815419097be835",
+  "windowsExeSha256": "de43935548661cafe1bcd7dbbc004115e463a5e03ed2ed70888f27b2e9f9acf1",
+  "artifacts": [
+    {
+      "file": "TetherXDR-iPadOS-v0.1.0-alpha.20-build21-unsigned.ipa",
+      "bytes": 298796,
+      "sha256": "dc8abbe08ca998fd204a0d9584294d5068ddd5d3f699d413b71ebbd945255e86"
+    },
+    {
+      "file": "TetherXDR-Windows-x64-v0.1.0-alpha.20.zip",
+      "bytes": 361414,
+      "sha256": "c547b72ccbae2d105eb77d1e1503e1d6133319613d692d76723eaf466e3097bb"
+    }
+  ]
+}

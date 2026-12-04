@@ -3,8 +3,8 @@
 .SYNOPSIS
     Installs the bundled, signed MttVDD 25.7.23 package without replacing an existing VDD configuration.
 .DESCRIPTION
-    This script installs only the explicitly identified Root\MttVDD display device. It does not enable
-    any virtual monitors; a fresh project configuration starts with a monitor count of zero.
+    This script installs only the explicitly identified Root\MttVDD display device. The packaged
+    host saves the detached Windows topology so the driver is ready for temporary session use.
 #>
 [CmdletBinding()]
 param([string]$LogPath)
@@ -128,7 +128,16 @@ try {
         throw 'NefCon exited successfully, but no display device reports the exact Root\MttVDD hardware ID. Inspect Device Manager before retrying.'
     }
     $devices | Format-Table Status, FriendlyName, InstanceId -AutoSize
-    Write-Host "MttVDD package installed. Existing config preserved; no virtual monitor was enabled by this script." -ForegroundColor Green
+    $hostExe = Join-Path (Split-Path $scriptDir -Parent) 'TetherXDR.exe'
+    if (Test-Path -LiteralPath $hostExe -PathType Leaf) {
+        $initialize = Start-Process -FilePath $hostExe -ArgumentList '--initialize-display' -Wait -PassThru -WindowStyle Hidden
+        if ($initialize.ExitCode -ne 0) {
+            throw 'MttVDD was installed, but the Windows idle topology could not be saved. Open TetherXDR in your desktop session to retry.'
+        }
+    } else {
+        Write-Warning 'Open the built TetherXDR host once to save the detached Windows display topology.'
+    }
+    Write-Host "MttVDD package installed. Existing driver configuration preserved." -ForegroundColor Green
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {

@@ -56,7 +56,7 @@ public:
     ~NvencSession() { Close(); }
 
     bool Open(ApiHolder* sharedApi, ID3D11Device* device, uint32_t width, uint32_t height,
-              uint32_t fps, uint32_t bitrate, std::string& error) {
+              uint32_t fps, uint32_t bitrate, GUID presetGuid, std::string& error) {
         api_ = sharedApi;
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open{};
         open.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
@@ -69,7 +69,7 @@ public:
         preset.version = NV_ENC_PRESET_CONFIG_VER;
         preset.presetCfg.version = NV_ENC_CONFIG_VER;
         if (!Check(api_->api.nvEncGetEncodePresetConfigEx(encoder_, NV_ENC_CODEC_HEVC_GUID,
-                    NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset), error,
+                    presetGuid, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset), error,
                     "nvEncGetEncodePresetConfigEx")) return false;
         NV_ENC_CONFIG config = preset.presetCfg;
         config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN10_GUID;
@@ -89,7 +89,7 @@ public:
         NV_ENC_INITIALIZE_PARAMS init{};
         init.version = NV_ENC_INITIALIZE_PARAMS_VER;
         init.encodeGUID = NV_ENC_CODEC_HEVC_GUID;
-        init.presetGUID = NV_ENC_PRESET_P4_GUID;
+        init.presetGUID = presetGuid;
         init.encodeWidth = width; init.encodeHeight = height;
         init.darWidth = width; init.darHeight = height;
         init.frameRateNum = fps; init.frameRateDen = 1;
@@ -108,33 +108,44 @@ public:
 
     bool Encode(ID3D11Texture2D* texture, bool forceIdr, uint64_t frameIndex,
                 std::vector<uint8_t>& bytes, bool& keyframe, std::string& error) {
+        if (!Submit(texture, forceIdr, frameIndex, error)) return false;
+        return Complete(bytes, keyframe, error);
+    }
+
+    // Submit keeps the mapped input alive until Complete has locked the output.
+    // This lets dual-stream mode queue both independent sessions before waiting
+    // for either bitstream, while retaining synchronous NVENC semantics.
+    bool Submit(ID3D11Texture2D* texture, bool forceIdr, uint64_t frameIndex,
+                std::string& error) {
+        if (submission_pending_) { error = "NVENC session already has an outstanding frame."; return false; }
         if (!texture || !encoder_) { error = "Encode called with no texture or initialized NVENC session."; return false; }
         D3D11_TEXTURE2D_DESC desc{}; texture->GetDesc(&desc);
         if (desc.Width != width_ || desc.Height != height_ || desc.Format != DXGI_FORMAT_P010) {
             error = "NVENC input texture must be P010 and match the configured dimensions."; return false;
         }
 
-        NV_ENC_REGISTER_RESOURCE reg{};
-        reg.version = NV_ENC_REGISTER_RESOURCE_VER;
-        reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
-        reg.width = width_; reg.height = height_;
-        reg.resourceToRegister = texture;
-        reg.bufferFormat = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
-        if (!Check(api_->api.nvEncRegisterResource(encoder_, &reg), error, "nvEncRegisterResource")) return false;
+        if (registered_texture_.Get() != texture) {
+            if (registered_resource_) {
+                if (!Check(api_->api.nvEncUnregisterResource(encoder_, registered_resource_), error,
+                           "nvEncUnregisterResource")) return false;
+                registered_resource_ = nullptr;
+                registered_texture_.Reset();
+            }
+            NV_ENC_REGISTER_RESOURCE reg{};
+            reg.version = NV_ENC_REGISTER_RESOURCE_VER;
+            reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+            reg.width = width_; reg.height = height_;
+            reg.resourceToRegister = texture;
+            reg.bufferFormat = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+            if (!Check(api_->api.nvEncRegisterResource(encoder_, &reg), error, "nvEncRegisterResource")) return false;
+            registered_resource_ = reg.registeredResource;
+            registered_texture_ = texture;
+        }
 
         NV_ENC_MAP_INPUT_RESOURCE map{};
         map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
-        map.registeredResource = reg.registeredResource;
-        bool mapped = false, locked = false;
-        auto cleanup = [&]() {
-            if (locked) api_->api.nvEncUnlockBitstream(encoder_, bitstream_);
-            if (mapped) api_->api.nvEncUnmapInputResource(encoder_, map.mappedResource);
-            api_->api.nvEncUnregisterResource(encoder_, reg.registeredResource);
-        };
-        if (!Check(api_->api.nvEncMapInputResource(encoder_, &map), error, "nvEncMapInputResource")) {
-            api_->api.nvEncUnregisterResource(encoder_, reg.registeredResource); return false;
-        }
-        mapped = true;
+        map.registeredResource = registered_resource_;
+        if (!Check(api_->api.nvEncMapInputResource(encoder_, &map), error, "nvEncMapInputResource")) return false;
         NV_ENC_PIC_PARAMS pic{};
         pic.version = NV_ENC_PIC_PARAMS_VER;
         pic.inputWidth = width_; pic.inputHeight = height_;
@@ -146,27 +157,57 @@ public:
         pic.inputTimeStamp = frameIndex;
         if (forceIdr || frameIndex % gop_ == 0) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         NVENCSTATUS status = api_->api.nvEncEncodePicture(encoder_, &pic);
-        if (status != NV_ENC_SUCCESS) { error = "nvEncEncodePicture failed: " + StatusText(status); cleanup(); return false; }
+        if (status != NV_ENC_SUCCESS) {
+            error = "nvEncEncodePicture failed: " + StatusText(status);
+            api_->api.nvEncUnmapInputResource(encoder_, map.mappedResource);
+            return false;
+        }
+        mapped_resource_ = map.mappedResource;
+        submission_pending_ = true;
+        return true;
+    }
 
+    bool Complete(std::vector<uint8_t>& bytes, bool& keyframe, std::string& error) {
+        if (!submission_pending_) { error = "NVENC session has no outstanding frame to complete."; return false; }
         NV_ENC_LOCK_BITSTREAM lock{};
         lock.version = NV_ENC_LOCK_BITSTREAM_VER;
         lock.outputBitstream = bitstream_;
         lock.doNotWait = 0;
-        status = api_->api.nvEncLockBitstream(encoder_, &lock);
-        if (!Check(status, error, "nvEncLockBitstream")) { cleanup(); return false; }
-        locked = true;
+        NVENCSTATUS status = api_->api.nvEncLockBitstream(encoder_, &lock);
+        if (!Check(status, error, "nvEncLockBitstream")) {
+            api_->api.nvEncUnmapInputResource(encoder_, mapped_resource_);
+            mapped_resource_ = nullptr;
+            submission_pending_ = false;
+            return false;
+        }
         const auto* data = static_cast<const uint8_t*>(lock.bitstreamBufferPtr);
         bytes.assign(data, data + lock.bitstreamSizeInBytes);
         keyframe = lock.pictureType == NV_ENC_PIC_TYPE_IDR;
-        cleanup();
-        return true;
+        const bool unlocked = Check(api_->api.nvEncUnlockBitstream(encoder_, bitstream_), error, "nvEncUnlockBitstream");
+        const bool unmapped = Check(api_->api.nvEncUnmapInputResource(encoder_, mapped_resource_), error,
+                                    "nvEncUnmapInputResource");
+        mapped_resource_ = nullptr;
+        submission_pending_ = false;
+        return unlocked && unmapped;
     }
 
     void Close() {
         if (encoder_ && api_) {
+            if (submission_pending_) {
+                NV_ENC_LOCK_BITSTREAM lock{};
+                lock.version = NV_ENC_LOCK_BITSTREAM_VER;
+                lock.outputBitstream = bitstream_;
+                lock.doNotWait = 0;
+                if (api_->api.nvEncLockBitstream(encoder_, &lock) == NV_ENC_SUCCESS)
+                    api_->api.nvEncUnlockBitstream(encoder_, bitstream_);
+                if (mapped_resource_) api_->api.nvEncUnmapInputResource(encoder_, mapped_resource_);
+            }
+            if (registered_resource_) api_->api.nvEncUnregisterResource(encoder_, registered_resource_);
             if (bitstream_) api_->api.nvEncDestroyBitstreamBuffer(encoder_, bitstream_);
             api_->api.nvEncDestroyEncoder(encoder_);
         }
+        registered_texture_.Reset();
+        registered_resource_ = nullptr; mapped_resource_ = nullptr; submission_pending_ = false;
         bitstream_ = nullptr; encoder_ = nullptr; api_ = nullptr;
     }
 
@@ -174,6 +215,10 @@ private:
     ApiHolder* api_ = nullptr;
     void* encoder_ = nullptr;
     NV_ENC_OUTPUT_PTR bitstream_ = nullptr;
+    NV_ENC_REGISTERED_PTR registered_resource_ = nullptr;
+    NV_ENC_INPUT_PTR mapped_resource_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> registered_texture_;
+    bool submission_pending_ = false;
     uint32_t width_ = 0, height_ = 0, gop_ = 240;
 };
 
@@ -197,12 +242,25 @@ bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t 
     const uint64_t total = static_cast<uint64_t>(bitrateMbps) * 1000000ULL;
     const uint64_t divisor = dual444 ? 3ULL : 1ULL;
     const uint32_t baseRate = static_cast<uint32_t>(std::min<uint64_t>(total / divisor, UINT32_MAX));
-    if (!base_->Open(&api, device, width, height, refreshHz, baseRate, last_error_)) { Shutdown(); return false; }
+    // P1 favors throughput for the two-session 4:4:4 path at high refresh.
+    // Keep P4 as the quality-oriented default for single-stream and lower rates.
+    GUID presetGuid = NV_ENC_PRESET_P4_GUID;
+    if (dual444 && refreshHz >= 100) {
+        presetGuid = NV_ENC_PRESET_P1_GUID;
+        // Allows an apples-to-apples P4/P1 live comparison without changing
+        // resolution, color, bitrate, or the selected 4:4:4 mode.
+        wchar_t presetOverride[16]{};
+        const DWORD chars = GetEnvironmentVariableW(L"TETHERXDR_NVENC_DUAL120_PRESET",
+                                                     presetOverride, ARRAYSIZE(presetOverride));
+        if (chars > 0 && chars < ARRAYSIZE(presetOverride) && _wcsicmp(presetOverride, L"P4") == 0)
+            presetGuid = NV_ENC_PRESET_P4_GUID;
+    }
+    if (!base_->Open(&api, device, width, height, refreshHz, baseRate, presetGuid, last_error_)) { Shutdown(); return false; }
     if (dual444) {
         chroma_ = std::make_unique<NvencSession>();
         const uint32_t chromaRate = static_cast<uint32_t>(std::min<uint64_t>(total * 2ULL / 3ULL, UINT32_MAX));
         if (!chroma_->Open(&api, device, width, static_cast<uint32_t>(height) * 2u,
-                           refreshHz, chromaRate, last_error_)) { Shutdown(); return false; }
+                           refreshHz, chromaRate, presetGuid, last_error_)) { Shutdown(); return false; }
     }
     width_ = width; height_ = height; refresh_hz_ = refreshHz; dual_ = dual444;
     return true;
@@ -215,17 +273,40 @@ void DualNvEncEngine::Shutdown() {
 
 bool DualNvEncEngine::EncodeFrame(ID3D11Texture2D* baseP010, ID3D11Texture2D* chromaP010,
                                  bool forceIdr, DualEncodedResult& result) {
-    result = {};
+    const auto clearResult = [&result] {
+        result.base_bitstream.clear();
+        result.chroma_bitstream.clear();
+        result.is_keyframe = false;
+        result.encode_us = 0;
+    };
+    clearResult();
     if (!base_) { last_error_ = "NVENC encoder has not been initialized."; return false; }
     const auto start = Clock::now();
     bool baseKey = false, chromaKey = false;
     const uint64_t frameIndex = frame_index_++;
-    if (!base_->Encode(baseP010, forceIdr, frameIndex, result.base_bitstream, baseKey, last_error_)) return false;
+    if (!base_->Submit(baseP010, forceIdr, frameIndex, last_error_)) return false;
     if (dual_) {
-        if (!chromaP010 || !chroma_ || !chroma_->Encode(chromaP010, forceIdr, frameIndex,
-                result.chroma_bitstream, chromaKey, last_error_)) {
-            result = {}; return false;
+        std::string chromaError;
+        if (!chromaP010 || !chroma_ || !chroma_->Submit(chromaP010, forceIdr, frameIndex, chromaError)) {
+            std::vector<uint8_t> discarded;
+            bool discardedKey = false;
+            std::string drainError;
+            const bool drained = base_->Complete(discarded, discardedKey, drainError);
+            last_error_ = chromaError.empty() ? "Chroma NVENC session is unavailable." : chromaError;
+            if (!drained) last_error_ += " Base submission cleanup also failed: " + drainError;
+            clearResult();
+            return false;
         }
+    }
+    std::string baseError, chromaError;
+    const bool baseOk = base_->Complete(result.base_bitstream, baseKey, baseError);
+    bool chromaOk = true;
+    if (dual_) chromaOk = chroma_->Complete(result.chroma_bitstream, chromaKey, chromaError);
+    if (!baseOk || !chromaOk) {
+        last_error_ = !baseOk ? baseError : chromaError;
+        if (!baseOk && !chromaOk) last_error_ += " Chroma completion also failed: " + chromaError;
+        clearResult();
+        return false;
     }
     result.is_keyframe = baseKey && (!dual_ || chromaKey);
     result.encode_us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());

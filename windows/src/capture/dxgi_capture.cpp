@@ -36,9 +36,7 @@ SamplerState linSampler : register(s0);
 
 RWTexture2D<unorm float>  baseYOut    : register(u0);
 RWTexture2D<unorm float>  chromaYOut  : register(u1); // W x (2*H): top=Cb, bottom=Cr
-
-RWTexture2D<unorm float2> baseUVOut   : register(u0);
-RWTexture2D<unorm float2> chromaUVOut : register(u1);
+RWTexture2D<unorm float2> baseUVOut   : register(u2);
 
 float3 LinearToSrgb(float3 c) {
     c = saturate(c);
@@ -101,29 +99,20 @@ float3 RgbToYCbCr(float3 rgb) {
 void CS_LumaAndDual444(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= outW || tid.y >= outH) return;
     float2 uv = (float2(tid.xy) + 0.5) / float2(outW, outH);
-    float3 ycc = RgbToYCbCr(SampleEncodedRgb(uv));
+    float3 ycc = RgbToYCbCr(CompositeCursor(SampleEncodedRgb(uv), tid.xy));
 
     baseYOut[tid.xy] = ycc.x;
+    // Match CS_ChromaUV's sample point exactly: its UV is the odd pixel
+    // coordinate divided by the full dimensions (without the luma +0.5).
+    // Folding this write into the luma dispatch avoids a second dispatch.
+    if ((tid.x & 1) != 0 && (tid.y & 1) != 0) {
+        float2 chromaUv = float2(tid.xy) / float2(outW, outH);
+        float3 chromaYcc = RgbToYCbCr(CompositeCursor(SampleEncodedRgb(chromaUv), tid.xy));
+        baseUVOut[uint2(tid.x / 2, tid.y / 2)] = chromaYcc.yz;
+    }
     if (dual444 != 0) {
         chromaYOut[uint2(tid.x, tid.y)] = ycc.y;
         chromaYOut[uint2(tid.x, tid.y + outH)] = ycc.z;
-    }
-}
-
-[numthreads(16, 16, 1)]
-void CS_ChromaUV(uint3 tid : SV_DispatchThreadID) {
-    uint uvW = outW / 2;
-    uint uvH = outH / 2;
-    if (tid.x >= uvW || tid.y >= uvH) return;
-
-    float2 uv = (float2(tid.xy * 2) + 1.0) / float2(outW, outH);
-    float3 ycc = RgbToYCbCr(SampleEncodedRgb(uv));
-    baseUVOut[tid.xy] = float2(ycc.y, ycc.z);
-
-    if (dual444 != 0) {
-        // Neutral UV (0.5, 0.5) for the stacked Cb/Cr luma-carrier stream
-        chromaUVOut[uint2(tid.x, tid.y)] = float2(0.5, 0.5);
-        chromaUVOut[uint2(tid.x, tid.y + uvH)] = float2(0.5, 0.5);
     }
 }
 )";
@@ -134,6 +123,7 @@ DxgiCapture::~DxgiCapture() {
 
 void DxgiCapture::Shutdown() {
     duplication_.Reset();
+    cursor_.Reset();
     acquired_srv_.Reset();
     acquired_copy_.Reset();
     base_y_uav_.Reset();
@@ -143,7 +133,6 @@ void DxgiCapture::Shutdown() {
     chroma_uv_uav_.Reset();
     chroma_p010_.Reset();
     cs_p010_luma_dual_.Reset();
-    cs_p010_uv_.Reset();
     cb_params_.Reset();
     linear_sampler_.Reset();
     context_.Reset();
@@ -247,6 +236,11 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
         return false;
     }
 
+    if (!cursor_.Initialize(device_.Get())) {
+        TXDR_LOG_ERR("D3D11 cursor overlay constant buffer initialization failed.");
+        return false;
+    }
+
     ComPtr<ID3D11Multithread> mt;
     if (SUCCEEDED(context_.As(&mt))) {
         mt->SetMultithreadProtected(TRUE);
@@ -285,8 +279,9 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
 bool DxgiCapture::CreateComputeShaders() {
     auto compileCs = [&](const char* entry, ComPtr<ID3D11ComputeShader>& outCs) -> bool {
         ComPtr<ID3DBlob> blob, err;
+        const std::string shaderSource = std::string(CursorCompositor::ShaderSource()) + kConvertHlsl;
         HRESULT hr = D3DCompile(
-            kConvertHlsl, strlen(kConvertHlsl), "tetherxdr_convert.hlsl",
+            shaderSource.data(), shaderSource.size(), "tetherxdr_convert.hlsl",
             nullptr, nullptr, entry, "cs_5_0",
             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
         if (FAILED(hr)) {
@@ -299,7 +294,6 @@ bool DxgiCapture::CreateComputeShaders() {
     };
 
     if (!compileCs("CS_LumaAndDual444", cs_p010_luma_dual_)) return false;
-    if (!compileCs("CS_ChromaUV", cs_p010_uv_)) return false;
 
     D3D11_BUFFER_DESC cbd{};
     cbd.ByteWidth = sizeof(ConvertParamsCB);
@@ -366,6 +360,12 @@ bool DxgiCapture::CreateOutputTextures() {
         if (!createP010(out_width_, static_cast<uint32_t>(out_height_) * 2, chroma_p010_, chroma_y_uav_, chroma_uv_uav_)) {
             return false;
         }
+        // The auxiliary HEVC stream carries Cb and Cr in its luma plane.
+        // Its UV plane remains neutral for this texture's entire lifetime.
+        // Center the clear inside the R16_UNORM bin for P010 neutral (512 << 6).
+        constexpr float neutralUv = (32768.0f + 0.5f) / 65535.0f;
+        const float neutral[4] = { neutralUv, neutralUv, 0.0f, 0.0f };
+        context_->ClearUnorderedAccessViewFloat(chroma_uv_uav_.Get(), neutral);
     }
     return true;
 }
@@ -388,6 +388,41 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
         return -1;
     }
 
+    // DXGI reports pointer-only updates through AcquireNextFrame too. Position is
+    // meaningful only when LastMouseUpdateTime is nonzero; shape bytes are sent
+    // only when the system cursor shape changes.
+    const bool previouslyVisible = cursor_.IsVisible() && cursor_.GetShapeView();
+    const POINT previousPosition = cursor_.GetTopLeft();
+    if (frameInfo.LastMouseUpdateTime.QuadPart != 0) {
+        cursor_.UpdatePosition(frameInfo.PointerPosition);
+    }
+    if (frameInfo.PointerShapeBufferSize != 0) {
+        constexpr UINT kMaxPointerShapeBytes = 64u * 1024u * 1024u;
+        UINT bufferSize = frameInfo.PointerShapeBufferSize;
+        if (bufferSize <= kMaxPointerShapeBytes) {
+            std::vector<uint8_t> shapeBytes(bufferSize);
+            UINT required = 0;
+            DXGI_OUTDUPL_POINTER_SHAPE_INFO shapeInfo{};
+            hr = duplication_->GetFramePointerShape(bufferSize, shapeBytes.data(), &required, &shapeInfo);
+            if (hr == DXGI_ERROR_MORE_DATA && required > bufferSize && required <= kMaxPointerShapeBytes) {
+                shapeBytes.resize(required);
+                hr = duplication_->GetFramePointerShape(required, shapeBytes.data(), &required, &shapeInfo);
+            }
+            if (SUCCEEDED(hr) && required <= shapeBytes.size() &&
+                cursor_.UpdateShape(device_.Get(), shapeInfo, shapeBytes.data(), required)) {
+                // Shape cache updated; it is retained across position-only frames.
+            } else {
+                DXGI_OUTDUPL_POINTER_SHAPE_INFO invalid{};
+                cursor_.UpdateShape(device_.Get(), invalid, nullptr, 0);
+                TXDR_LOG_WARN("DXGI returned an unsupported or invalid cursor shape; cursor overlay disabled until the next shape update.");
+            }
+        } else {
+            DXGI_OUTDUPL_POINTER_SHAPE_INFO invalid{};
+            cursor_.UpdateShape(device_.Get(), invalid, nullptr, 0);
+            TXDR_LOG_WARN("DXGI cursor shape exceeded the 64 MiB safety limit; cursor overlay disabled until the next shape update.");
+        }
+    }
+
     ComPtr<ID3D11Texture2D> srcTex;
     hr = desktopRes.As(&srcTex);
     if (FAILED(hr) || !srcTex) {
@@ -398,7 +433,22 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
 
     D3D11_TEXTURE2D_DESC srcDesc{};
     srcTex->GetDesc(&srcDesc);
-    if (!acquired_copy_ || acquired_w_ != srcDesc.Width || acquired_h_ != srcDesc.Height || acquired_format_ != srcDesc.Format) {
+    const bool cached = acquired_srv_ && acquired_w_ == srcDesc.Width &&
+        acquired_h_ == srcDesc.Height && acquired_format_ == srcDesc.Format;
+    const bool pointerOnly = cached && frameInfo.LastPresentTime.QuadPart == 0 &&
+        frameInfo.AccumulatedFrames == 0 && frameInfo.TotalMetadataBufferSize == 0;
+    if (pointerOnly) {
+        const bool visible = cursor_.IsVisible() && cursor_.GetShapeView();
+        const POINT position = cursor_.GetTopLeft();
+        const bool pointerChanged = visible != previouslyVisible ||
+            (visible && (position.x != previousPosition.x || position.y != previousPosition.y ||
+                         frameInfo.PointerShapeBufferSize != 0));
+        if (!pointerChanged) {
+            duplication_->ReleaseFrame();
+            return 0;
+        }
+    }
+    if (!cached) {
         acquired_copy_.Reset();
         acquired_srv_.Reset();
         D3D11_TEXTURE2D_DESC cpDesc = srcDesc;
@@ -416,7 +466,7 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
         acquired_format_ = srcDesc.Format;
     }
 
-    context_->CopyResource(acquired_copy_.Get(), srcTex.Get());
+    if (!pointerOnly) context_->CopyResource(acquired_copy_.Get(), srcTex.Get());
     duplication_->ReleaseFrame();
     uint64_t t1 = MonotonicClock::NowMicros();
 
@@ -435,30 +485,31 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
     cb->dual444 = dual_444_ ? 1u : 0u;
     context_->Unmap(cb_params_.Get(), 0);
 
-    ID3D11ShaderResourceView* srvs[] = { acquired_srv_.Get() };
-    ID3D11SamplerState* samplers[] = { linear_sampler_.Get() };
-    ID3D11Buffer* cbs[] = { cb_params_.Get() };
-    context_->CSSetShaderResources(0, 1, srvs);
-    context_->CSSetSamplers(0, 1, samplers);
-    context_->CSSetConstantBuffers(0, 1, cbs);
+    if (!cursor_.UpdateConstantBuffer(context_.Get(), out_width_, out_height_, srcDesc.Width, srcDesc.Height)) {
+        TXDR_LOG_ERR("Updating DXGI cursor overlay parameters failed.");
+        return -1;
+    }
 
-    // Pass 1: Luma Y (+ Full-Res Cb/Cr if Dual-Stream 4:4:4)
-    ID3D11UnorderedAccessView* yUavs[] = { base_y_uav_.Get(), dual_444_ ? chroma_y_uav_.Get() : nullptr };
-    context_->CSSetUnorderedAccessViews(0, 2, yUavs, nullptr);
+    ID3D11ShaderResourceView* srvs[] = { acquired_srv_.Get(), cursor_.GetShapeView() };
+    ID3D11SamplerState* samplers[] = { linear_sampler_.Get() };
+    ID3D11Buffer* cbs[] = { cb_params_.Get(), cursor_.GetConstantBuffer() };
+    context_->CSSetShaderResources(0, ARRAYSIZE(srvs), srvs);
+    context_->CSSetSamplers(0, 1, samplers);
+    context_->CSSetConstantBuffers(0, ARRAYSIZE(cbs), cbs);
+
+    // Single pass: luma Y, 4:2:0 UV, and optional full-resolution Cb/Cr.
+    ID3D11UnorderedAccessView* yUavs[] = {
+        base_y_uav_.Get(), dual_444_ ? chroma_y_uav_.Get() : nullptr, base_uv_uav_.Get()
+    };
+    context_->CSSetUnorderedAccessViews(0, ARRAYSIZE(yUavs), yUavs, nullptr);
     context_->CSSetShader(cs_p010_luma_dual_.Get(), nullptr, 0);
     context_->Dispatch((out_width_ + 15) / 16, (out_height_ + 15) / 16, 1);
 
-    // Pass 2: 4:2:0 UV (+ Neutral UV for Chroma stream)
-    ID3D11UnorderedAccessView* uvUavs[] = { base_uv_uav_.Get(), dual_444_ ? chroma_uv_uav_.Get() : nullptr };
-    context_->CSSetUnorderedAccessViews(0, 2, uvUavs, nullptr);
-    context_->CSSetShader(cs_p010_uv_.Get(), nullptr, 0);
-    context_->Dispatch(((out_width_ / 2) + 15) / 16, ((out_height_ / 2) + 15) / 16, 1);
-
     // Unbind UAVs so NVENC can read P010 textures cleanly
-    ID3D11UnorderedAccessView* nullUavs[2] = { nullptr, nullptr };
-    ID3D11ShaderResourceView* nullSrvs[1] = { nullptr };
-    context_->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
-    context_->CSSetShaderResources(0, 1, nullSrvs);
+    ID3D11UnorderedAccessView* nullUavs[3] = { nullptr, nullptr, nullptr };
+    ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
+    context_->CSSetUnorderedAccessViews(0, ARRAYSIZE(nullUavs), nullUavs, nullptr);
+    context_->CSSetShaderResources(0, ARRAYSIZE(nullSrvs), nullSrvs);
     context_->Flush();
 
     uint64_t t2 = MonotonicClock::NowMicros();

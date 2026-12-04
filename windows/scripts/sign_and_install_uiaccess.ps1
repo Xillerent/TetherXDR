@@ -6,7 +6,7 @@
     Photoshop / Clip Studio Paint / Maya / Blender windows without UIPI blocking.
 #>
 param(
-    [string]$SourceDir = "e:\Antigravity\TetherXDR\windows\build\Release",
+    [string]$SourceDir = (Join-Path $PSScriptRoot "..\out\build-release\Release"),
     [string]$InstallDir = "C:\Program Files\TetherXDR"
 )
 

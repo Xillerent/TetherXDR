@@ -24,15 +24,27 @@ permissions:
 
 jobs:
   build-ipados-ipa:
-    runs-on: macos-15-intel
+    runs-on: macos-26
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Show Xcode version
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Test customizable gesture bindings
+        working-directory: ipados
+        run: |
+          swiftc -swift-version 5 \
+            Sources/UI/CustomGestureBinding.swift \
+            Tests/CustomGestureBindingTests.swift \
+            -o "$RUNNER_TEMP/custom-gesture-tests"
+          "$RUNNER_TEMP/custom-gesture-tests"
 
       - name: Run stream readiness regression tests
         working-directory: ipados
@@ -41,9 +53,22 @@ jobs:
             Sources/Video/RenderSubmissionGate.swift \
             Sources/Video/HEVCAnnexBParser.swift \
             Sources/Video/DualStreamFramePairer.swift \
+            Sources/Network/VideoReceiveBudget.swift \
+            Sources/UI/MeasuredDisplayRates.swift \
             Tests/StreamReadinessTests.swift \
             -o "$RUNNER_TEMP/stream-readiness-tests"
           "$RUNNER_TEMP/stream-readiness-tests" Tests/Fixtures/first-frame-main10.hevc
+
+      - name: Test bounded Pencil pressure corrections
+        working-directory: ipados
+        run: |
+          swiftc -swift-version 5 \
+            Sources/Network/Protocol.swift \
+            Sources/Input/GlobalPencilPressureSettings.swift \
+            Sources/Input/PencilPressureBuffer.swift \
+            Tests/PencilPressureBufferTests.swift \
+            -o "$RUNNER_TEMP/pencil-pressure-tests"
+          "$RUNNER_TEMP/pencil-pressure-tests"
 
       - name: Decode Windows color bars with VideoToolbox
         working-directory: ipados
@@ -96,7 +121,7 @@ jobs:
 
       - name: Upload Unsigned IPA Artifact
         if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: TetherXDR-iPad-unsigned-${{ github.event.inputs.version_tag || 'latest' }}
           path: ipados/TetherXDR-iPad-unsigned.ipa

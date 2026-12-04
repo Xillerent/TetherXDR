@@ -17,6 +17,20 @@ struct VirtualKeyboardButton: Identifiable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey { case id, usages, x, y, size, customLabel, widthScale, heightScale, cornerRadius }
 
+    init(id: UUID = UUID(), usages: [UInt8], x: Double, y: Double, size: Double,
+         customLabel: String? = nil, widthScale: Double = 1, heightScale: Double = 1,
+         cornerRadius: Double = 14) {
+        self.id = id
+        self.usages = usages
+        self.x = x
+        self.y = y
+        self.size = size
+        self.customLabel = customLabel
+        self.widthScale = widthScale
+        self.heightScale = heightScale
+        self.cornerRadius = cornerRadius
+    }
+
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         id = try values.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()

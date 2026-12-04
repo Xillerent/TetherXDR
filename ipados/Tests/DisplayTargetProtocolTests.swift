@@ -30,8 +30,8 @@ struct DisplayTargetProtocolTests {
         reply.append(0)
         let status = TxdrDisplayTargetStatus(data: reply)!
         precondition(status.selection == selection && status.result == .active)
-        let size = status.presentationSize(in: CGSize(width: 1210, height: 834), nativeScale: 2)
-        precondition(size == CGSize(width: 640, height: 360))
+        let size = status.presentationSize(in: CGSize(width: 1210, height: 834), nativeScale: 2)!
+        precondition(size.width == 640 && size.height == 360)
         let smaller = status.presentationSize(in: CGSize(width: 300, height: 120), nativeScale: 2)!
         precondition(abs(smaller.height - 120) < 0.01)
         precondition(abs(smaller.width / smaller.height - 16.0 / 9.0) < 0.001)

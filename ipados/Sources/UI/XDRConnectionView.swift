@@ -52,7 +52,7 @@ struct XDRConnectionView: View {
                             Text(text("直连", "Direct")).tag(false)
                             Text(text("跨网中继", "Internet relay")).tag(true)
                         }
-                        TextField(preferences.viaRelay ? text("中继地址", "Relay address") : text("Windows IP 或主机名", "Windows IP or hostname"), text: $preferences.address)
+                        TextField(preferences.viaRelay ? text("中继地址", "Relay address") : text("Windows 直连地址", "Windows direct address"), text: $preferences.address)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
@@ -65,7 +65,7 @@ struct XDRConnectionView: View {
                             }
                         Text(preferences.viaRelay
                              ? text("在 Windows 和 iPad 填写同一个可访问的中继地址。", "Enter the same reachable relay address in Windows and on iPad.")
-                             : text("在 Windows 端启用无线连接并复制配对密钥。", "Enable wireless on Windows and copy the pairing key."))
+                             : text("同一 Tailscale 网络下，请填 Windows 的 Tailscale IPv4（100.x），不要填局域网 IP。配对密钥仍需从 Windows 获取。", "On the same Tailscale network, enter the Windows Tailscale IPv4 (100.x), not its LAN address. Get the pairing key from Windows."))
                             .font(.footnote).foregroundStyle(.secondary)
                     }
 

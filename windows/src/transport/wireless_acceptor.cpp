@@ -147,15 +147,28 @@ std::vector<std::string> WirelessHostAddresses() {
     if (GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size) != NO_ERROR) return {};
     std::vector<std::string> addresses;
     for (auto* adapter = adapters; adapter; adapter = adapter->Next) {
-        if (adapter->OperStatus != IfOperStatusUp || (adapter->IfType != IF_TYPE_ETHERNET_CSMACD &&
-            adapter->IfType != IF_TYPE_IEEE80211)) continue;
+        if (adapter->OperStatus != IfOperStatusUp) continue;
         for (auto* entry = adapter->FirstUnicastAddress; entry; entry = entry->Next) {
             auto* address = reinterpret_cast<const sockaddr_in*>(entry->Address.lpSockaddr);
             char buffer[INET_ADDRSTRLEN];
             if (!address || address->sin_family != AF_INET || !inet_ntop(AF_INET, &address->sin_addr, buffer, sizeof(buffer))) continue;
-            addresses.emplace_back(buffer);
+            const auto host = ntohl(address->sin_addr.s_addr);
+            const bool tailscale = (host & 0xffc00000u) == 0x64400000u; // Tailscale CGNAT range: 100.64.0.0/10.
+            const bool localNetwork = adapter->IfType == IF_TYPE_ETHERNET_CSMACD || adapter->IfType == IF_TYPE_IEEE80211;
+            if (localNetwork || tailscale) addresses.emplace_back(buffer);
         }
     }
+    // Keep a physical LAN address first for the existing USB pairing payload;
+    // the UI lists any Tailscale address separately for manual selection.
+    std::stable_sort(addresses.begin(), addresses.end(), [](const auto& a, const auto& b) {
+        const auto isTailscale = [](const std::string& value) {
+            IN_ADDR parsed{};
+            if (inet_pton(AF_INET, value.c_str(), &parsed) != 1) return false;
+            const auto host = ntohl(parsed.s_addr);
+            return (host & 0xffc00000u) == 0x64400000u;
+        };
+        return !isTailscale(a) && isTailscale(b);
+    });
     return addresses;
 }
 

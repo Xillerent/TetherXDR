@@ -79,6 +79,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var pencilCursorSettings = PencilCursorSettings.load()
     private var isChinese = UserDefaults.standard.object(forKey: "TetherXDR.isChinese") as? Bool ?? true
     private var hudVisible = UserDefaults.standard.object(forKey: "TetherXDR.hudVisible") as? Bool ?? true
+    private var hudMetrics = PerformanceHUDSettings.load()
     private var oledProtectEnabled = UserDefaults.standard.object(forKey: "TetherXDR.oledProtectEnabled") as? Bool ?? true
     private var inputCaptureEnabled = UserDefaults.standard.object(forKey: "TetherXDR.inputCaptureEnabled") as? Bool ?? true
     private var followsSystemGlass = UserDefaults.standard.object(forKey: "TetherXDR.followsSystemGlass") as? Bool ?? true
@@ -574,9 +575,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func updateHudVisibility() {
-        hudContainer.isHidden = !hudVisible && !editingHudPosition
         updateHudLabel()
-        view.setNeedsLayout()
     }
 
     private func refreshOverlayLabels() {
@@ -604,6 +603,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                                        followsSystemGlass: followsSystemGlass,
                                        glassTransparency: glassTransparency,
                                        hudVisible: hudVisible,
+                                       hudMetrics: hudMetrics,
                                        oledProtectEnabled: oledProtectEnabled,
                                        lightweightStreamOverlays: lightweightStreamOverlays,
                                        inputCaptureEnabled: inputCaptureEnabled,
@@ -698,6 +698,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             lightweightStreamOverlays = values.lightweightStreamOverlays
             defaults.set(lightweightStreamOverlays, forKey: "TetherXDR.lightweightStreamOverlays")
             updateGlassAppearance()
+        }
+        if hudMetrics != values.hudMetrics {
+            hudMetrics = values.hudMetrics
+            hudMetrics.save(to: defaults)
+            updateHudVisibility()
         }
         if hudVisible != values.hudVisible { toggleHud() }
         if oledProtectEnabled != values.oledProtectEnabled {
@@ -1117,6 +1122,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.telemetry.decodedWidth = 0
                 self.telemetry.decodedHeight = 0
                 self.telemetry.decodedFormat = ""
+                self.statsLock.lock()
+                self.telemetry.presentedWidth = 0
+                self.telemetry.presentedHeight = 0
+                self.telemetry.presentedOutputFlags = 0
+                self.statsLock.unlock()
                 self.telemetry.negotiatedRateKnown = false
                 self.telemetry.negotiatedRateState = 0
                 self.telemetry.chromaMode = ack.chromaMode
@@ -1370,9 +1380,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     (isChinese ? "需要恢复时，选择 XDR → 重新连接。" : "Choose Reconnect in the XDR menu to resume.")
         } else if connectionPreferences.wireless {
             idleTitleLabel.text = isChinese ? "TetherXDR · 无线连接" : "TetherXDR · Wireless"
+            let route = connectionPreferences.isTailscaleAddress ? "Tailscale" :
+                connectionPreferences.viaRelay ? (isChinese ? "跨网中继" : "Internet relay") :
+                (isChinese ? "直连" : "Direct")
             idleSubLabel.text = isChinese
-                ? "\(connectionPreferences.viaRelay ? "跨网中继" : "直连") · \(connectionPreferences.address)\n状态：\(telemetry.statusText)"
-                : "\(connectionPreferences.viaRelay ? "Internet relay" : "Direct") · \(connectionPreferences.address)\nStatus: \(telemetry.statusText)"
+                ? "\(route) · \(connectionPreferences.address)\n状态：\(telemetry.statusText)"
+                : "\(route) · \(connectionPreferences.address)\nStatus: \(telemetry.statusText)"
         } else if isChinese {
             idleTitleLabel.text = "TetherXDR · 等待有线连接"
             idleSubLabel.text = """
@@ -1398,40 +1411,130 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private func transportLabel(_ active: UInt8) -> String {
         switch active {
         case 2: return "Wired NIC"
-        case 3: return isChinese ? "无线直连" : "Wireless Direct"
+        case 3: return connectionPreferences.isTailscaleAddress ? "Tailscale" :
+            (isChinese ? "无线直连" : "Wireless Direct")
         case 4: return isChinese ? "跨网中继" : "Wireless Relay"
         default: return "USB usbmuxd"
         }
     }
 
     private func updateHudLabel() {
-        guard hudVisible || editingHudPosition else { return }
-        defer { view.setNeedsLayout() }
-        if !telemetry.connected {
-            hudLabel.text = manuallyDisconnected
-                ? (isChinese ? "TetherXDR | 已暂停连接" : "TetherXDR | Connection paused")
-                : (isChinese ? "TetherXDR | 待机监听 :27420" : "TetherXDR | Listening :27420")
+        guard hudVisible || editingHudPosition else {
+            hudContainer.isHidden = true
             return
         }
-        let chromaStr = (telemetry.chromaMode == .dualHw444BaseY || telemetry.chromaMode == .dualHw444ChromaUV) ? "4:4:4" : "4:2:0"
+        let text = performanceHUDText() ??
+            (editingHudPosition ? (isChinese ? "性能浮窗" : "Performance HUD") : nil)
+        let hidden = text == nil
+        guard hudLabel.text != text || hudContainer.isHidden != hidden else { return }
+        hudLabel.text = text
+        hudContainer.isHidden = hidden
+        view.setNeedsLayout()
+    }
+
+    private func performanceHUDText() -> String? {
+        func text(_ zh: String, _ en: String) -> String { isChinese ? zh : en }
+        func decimal(_ value: Double, places: Int = 0) -> String {
+            value.formatted(.number.precision(.fractionLength(places)).grouping(.never))
+        }
+        func ms(_ label: String, _ value: Double) -> String { "\(label) \(decimal(value, places: 1)) ms" }
+
+        let process = ProcessInfo.processInfo
+        let thermal: String
+        switch process.thermalState {
+        case .nominal: thermal = text("正常", "Nominal")
+        case .fair: thermal = text("偏热", "Fair")
+        case .serious: thermal = text("高温", "Serious")
+        case .critical: thermal = text("过热", "Critical")
+        @unknown default: thermal = text("未知", "Unknown")
+        }
+        let lowPower = process.isLowPowerModeEnabled ? text("开启", "On") : text("关闭", "Off")
+        let deviceLine = hudMetrics.line([
+            (.thermalState, text("温度 \(thermal)", "Thermal \(thermal)")),
+            (.lowPowerMode, text("低电量模式 \(lowPower)", "Low Power Mode \(lowPower)"))
+        ])
+
+        if !telemetry.connected {
+            let status = manuallyDisconnected ? text("已暂停连接", "Connection paused")
+                : connectionPreferences.isTailscaleAddress ? text("等待 Tailscale 连接", "Waiting for Tailscale")
+                : connectionPreferences.wireless ? text("等待无线连接", "Waiting for wireless connection")
+                : text("待机监听 :27420", "Listening :27420")
+            let lines = [hudMetrics.line([(.connection, "TetherXDR · \(status)")]), deviceLine].compactMap { $0 }
+            return lines.isEmpty ? nil : lines.joined(separator: "\n")
+        }
+        let chroma = (telemetry.chromaMode == .dualHw444BaseY || telemetry.chromaMode == .dualHw444ChromaUV) ? "4:4:4" : "4:2:0"
+        let tenBit = telemetry.codec == .hevc10Bit || telemetry.codec == .av110Bit
         let colorStr: String
         switch telemetry.colorSpace {
         case .srgbRec709: colorStr = "sRGB"
-        case .displayP3Sdr: colorStr = (telemetry.codec == .hevc10Bit || telemetry.codec == .av110Bit) ? "10-bit P3 stream" : "P3 stream"
-        case .bt2020PqHdr10: colorStr = (telemetry.codec == .hevc10Bit || telemetry.codec == .av110Bit) ? "HDR10 stream" : "HDR stream"
+        case .displayP3Sdr: colorStr = tenBit ? "10-bit P3" : "P3"
+        case .bt2020PqHdr10: colorStr = tenBit ? "HDR10" : "HDR"
         }
         let decTag = [telemetry.isHardwareDecode ? "HW" : "SW", telemetry.decodedFormat]
             .filter { !$0.isEmpty }.joined(separator: " ")
-        let linkSource = telemetry.transportLabel.contains("Wired NIC") ? (isChinese ? "Windows 本机网卡报告" : "Windows NIC report") : (isChinese ? "Windows USB 端口报告" : "Windows USB port report")
+        let linkSource = activeTransport == 2 ? text("Windows 网卡", "Windows NIC") : text("Windows USB 端口", "Windows USB port")
         let linkRate: String
         if telemetry.negotiatedRateState == 2 {
-            linkRate = isChinese ? "\(linkSource) ≥\(telemetry.negotiatedRateMbps) Mb/s 级 (准确值未公开)" : "\(linkSource) ≥\(telemetry.negotiatedRateMbps) Mb/s class (exact rate unavailable)"
+            linkRate = text("\(linkSource) ≥\(telemetry.negotiatedRateMbps) Mb/s 级", "\(linkSource) ≥\(telemetry.negotiatedRateMbps) Mb/s class")
         } else if telemetry.negotiatedRateState == 1 {
-            linkRate = isChinese ? "\(linkSource) \(telemetry.negotiatedRateMbps) Mb/s" : "\(linkSource) \(telemetry.negotiatedRateMbps) Mb/s"
+            linkRate = "\(linkSource) \(telemetry.negotiatedRateMbps) Mb/s"
         } else {
-            linkRate = isChinese ? "协商速率未提供" : "PHY rate unavailable"
+            linkRate = text("协商速率未提供", "PHY rate unavailable")
         }
-        let cableRate = telemetry.physicalCapabilityKnown ? "\(telemetry.physicalRateMbps) Mbps cable" : (isChinese ? "线材能力未知" : "Cable capability unknown")
+        let cableRate = telemetry.physicalCapabilityKnown
+            ? text("线材 \(telemetry.physicalRateMbps) Mb/s", "\(telemetry.physicalRateMbps) Mb/s cable")
+            : text("线材能力未知", "Cable capability unknown")
+        let measured = telemetry.hasLinkDiagnostics ? telemetry.measuredPayloadMbps : telemetry.bitrateMbps
+        let hostFPS = telemetry.hostOutputFps > 0 ? "\(decimal(telemetry.hostOutputFps)) FPS" : "—"
+        statsLock.lock()
+        let presentedWidth = telemetry.presentedWidth
+        let presentedHeight = telemetry.presentedHeight
+        statsLock.unlock()
+        let presentedSize = presentedWidth > 0 && presentedHeight > 0 ? "\(presentedWidth)×\(presentedHeight)" : "—"
+        let lines = [
+            hudMetrics.line([
+                (.syncRate, text("同步 \(decimal(telemetry.vsyncHz)) Hz", "VSync \(decimal(telemetry.vsyncHz)) Hz")),
+                (.presentedFPS, text("呈现 \(decimal(telemetry.fps)) FPS", "Presented \(decimal(telemetry.fps)) FPS")),
+                (.hostFPS, text("主机 \(hostFPS)", "Host \(hostFPS)"))
+            ]),
+            hudMetrics.line([
+                (.streamSize, text("串流 \(telemetry.width)×\(telemetry.height)", "Stream \(telemetry.width)×\(telemetry.height)")),
+                (.streamColor, colorStr),
+                (.streamChroma, chroma),
+                (.configuredRefresh, text("配置 \(telemetry.refreshHz) Hz", "Configured \(telemetry.refreshHz) Hz"))
+            ]),
+            hudMetrics.line([
+                (.decoder, text("解码器 \(decTag)", "Decoder \(decTag)")),
+                (.pipelineFPS, text("解码/提交 \(decimal(telemetry.decodedFps))/\(decimal(telemetry.submittedFps)) FPS",
+                                    "Decoded/submitted \(decimal(telemetry.decodedFps))/\(decimal(telemetry.submittedFps)) FPS")),
+                (.presentedSize, text("已呈现 \(presentedSize)", "Presented size \(presentedSize)"))
+            ]),
+            hudMetrics.line([
+                (.connection, telemetry.transportLabel),
+                (.measuredBitrate, text("实测 \(decimal(measured, places: 1)) Mb/s", "Measured \(decimal(measured, places: 1)) Mb/s")),
+                (.targetBitrate, text("目标 \(decimal(telemetry.targetBitrateMbps)) Mb/s", "Target \(decimal(telemetry.targetBitrateMbps)) Mb/s"))
+            ]),
+            hudMetrics.line([(.negotiatedRate, activeTransport < 3 ? linkRate : nil),
+                             (.cable, activeTransport < 3 ? cableRate : nil)]),
+            hudMetrics[.outputVerdict] ? performanceOutputStatus() : nil,
+            hudMetrics.line([
+                (.capture, ms(text("采集", "Cap"), telemetry.captureMs)),
+                (.convert, ms(text("转换", "Conv"), telemetry.convertMs)),
+                (.encode, ms(text("编码", "Enc"), telemetry.encodeMs)),
+                (.transfer, ms(text("传输", "Net"), telemetry.transferMs))
+            ]),
+            hudMetrics.line([
+                (.decode, ms(text("解码", "Dec"), telemetry.decodeMs)),
+                (.queue, ms(text("排队", "Queue"), telemetry.queueWaitMs)),
+                (.render, ms(text("渲染", "Ren"), telemetry.renderMs)),
+                (.total, ms(text("合计", "Total"), telemetry.totalMs))
+            ]),
+            deviceLine
+        ].compactMap { $0 }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    private func performanceOutputStatus() -> String {
         var verdictState = telemetry.verdictState
         var verdictReasons = telemetry.verdictReasons
         if !telemetry.hasCanonicalVerdict && telemetry.hasLinkDiagnostics {
@@ -1457,30 +1560,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         if verdictReasons & (1 << 5) != 0 { outputLimits.append(isChinese ? "未确认 P3/宽色域元数据" : "P3/wide-gamut metadata not confirmed") }
         if verdictReasons & (1 << 6) != 0 { outputLimits.append(isChinese ? "未确认完整双流 4:4:4 呈现" : "Complete dual-stream 4:4:4 presentation not confirmed") }
         if verdictReasons & (1 << 7) != 0 { outputLimits.append(isChinese ? "协商链路速率低于目标码率" : "Negotiated link rate below target bitrate") }
-        let outputStatus = verdictState == 0
+        return verdictState == 0
             ? (isChinese ? "输出状态：证据不足" : "Output status: insufficient evidence")
             : verdictState == 2
                 ? (isChinese ? "完全输出：原生分辨率 · 120Hz · ≥114 FPS · 10-bit P3/宽色域元数据 · 双流 4:4:4 已呈现；面板扫描与色准未测" : "Full output: native resolution · 120Hz · ≥114 FPS · 10-bit P3/wide-gamut metadata · dual-stream 4:4:4 presented; panel scanout and calibration not measured")
                 : "\(isChinese ? "限制输出" : "Limited output"): \(outputLimits.joined(separator: " / "))"
 
-        if isChinese {
-            hudLabel.text = String(
-                format: "TXDR v1 · 同步 %.0f Hz · 实测内容 %.0f FPS (主机 %.0f)\n输出 %dx%d %@ %@ | %@ 实测 %.1f Mbps (目标 %.0f)\n%@ · %@ | 解码 %@\n%@\n采集 %.1f | 转换 %.1f | 编码 %.1f | 传输 %.1f | 解码 %.1f | 排队 %.1f | 渲染 %.1f | 总 %.1f ms",
-                telemetry.vsyncHz, telemetry.fps, telemetry.hostOutputFps, telemetry.width, telemetry.height, colorStr, chromaStr,
-                telemetry.transportLabel, telemetry.hasLinkDiagnostics ? telemetry.measuredPayloadMbps : telemetry.bitrateMbps, telemetry.targetBitrateMbps,
-                linkRate, cableRate, decTag, outputStatus,
-                telemetry.captureMs, telemetry.convertMs, telemetry.encodeMs,
-                telemetry.transferMs, telemetry.decodeMs, telemetry.queueWaitMs, telemetry.renderMs, telemetry.totalMs
-            )
-        } else {
-            hudLabel.text = String(
-                format: "TXDR v1 · VSync %.0f Hz · Measured content %.0f FPS (host %.0f)\nOutput %dx%d %@ %@ | %@ measured %.1f Mbps (target %.0f)\n%@ · %@ | Decoder %@\n%@\nCap %.1f | Conv %.1f | Enc %.1f | Net %.1f | Dec %.1f | Queue %.1f | Ren %.1f | Tot %.1f ms",
-                telemetry.vsyncHz, telemetry.fps, telemetry.hostOutputFps, telemetry.width, telemetry.height, colorStr, chromaStr,
-                telemetry.transportLabel, telemetry.hasLinkDiagnostics ? telemetry.measuredPayloadMbps : telemetry.bitrateMbps, telemetry.targetBitrateMbps,
-                linkRate, cableRate, decTag, outputStatus,
-                telemetry.captureMs, telemetry.convertMs, telemetry.encodeMs,
-                telemetry.transferMs, telemetry.decodeMs, telemetry.queueWaitMs, telemetry.renderMs, telemetry.totalMs
-            )
-        }
     }
 }

@@ -58,6 +58,12 @@ struct ConnectionPreferences {
     var key = ""
     var profile = WirelessStreamProfile()
 
+    var isTailscaleAddress: Bool {
+        guard !viaRelay, let host = destination?.host else { return false }
+        let octets = host.split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
+        return octets.count == 4 && octets[0] == 100 && (64...127).contains(octets[1])
+    }
+
     var destination: WirelessDestination? {
         guard wireless, WirelessCrypto.isPairingKey(key) else { return nil }
         let address = address.trimmingCharacters(in: .whitespacesAndNewlines)

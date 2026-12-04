@@ -256,7 +256,7 @@ let lang = 'zh';
 const dict = {
   zh: {
     subtitle: 'Windows 扩展屏 · 有线与无线串流',
-    sec_wireless:'无线连接', l_wireless:'允许已配对的 iPad 连接', s_wireless:'在 iPad 的 XDR 菜单选择无线模式并调整画质。',
+    sec_wireless:'无线连接', l_wireless:'允许已配对的 iPad 连接', s_wireless:'iPad 选择无线模式；同一 Tailscale 网络可在 iPad 手动填写下方 Tailscale IPv4。',
     l_relay:'中继地址（可选）', s_relay:'跨网时，两端填同一台中继的主机名或 IP，默认 TCP 27422。',
     b_show_key:'显示配对密钥', b_select_key:'选中密钥', b_rotate_key:'更新密钥',
     m_fps:'实时帧率', m_lat:'端到端延迟', m_bw:'实时码率', m_vdd:'虚拟显示器', m_mux:'Apple USB 服务', m_dev:'已连接设备',
@@ -279,7 +279,7 @@ const dict = {
   },
   en: {
     subtitle: 'Windows extended display · wired and wireless streaming',
-    sec_wireless:'Wireless connection', l_wireless:'Allow paired iPad connections', s_wireless:'Choose wireless and adjust quality in the iPad XDR menu.',
+    sec_wireless:'Wireless connection', l_wireless:'Allow paired iPad connections', s_wireless:'Choose wireless on iPad. On the same Tailscale network, enter the Tailscale IPv4 below manually on iPad.',
     l_relay:'Relay address (optional)', s_relay:'Enter the same relay hostname or IP on both devices. Default TCP port 27422.',
     b_show_key:'Show pairing key', b_select_key:'Select key', b_rotate_key:'Replace key',
     m_fps:'Live FPS', m_lat:'End-to-End', m_bw:'Bitrate', m_vdd:'Virtual Display', m_mux:'Apple USB Mux', m_dev:'Connected iPad',
@@ -432,8 +432,15 @@ window.wirelessConfigured = function(error, addresses) {
   }
   status.textContent = '';
   localStorage.setItem('tetherxdr.wireless', JSON.stringify({enabled, relay}));
-  document.getElementById('wirelessHost').textContent = enabled && addresses
-    ? `${zh ? '本机直连地址' : 'Direct addresses'} · ${addresses} · TCP 27421`
+  const all = (addresses || '').split(',').map(value => value.trim()).filter(Boolean);
+  const tailscale = all.filter(value => /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(value));
+  const lan = all.filter(value => !tailscale.includes(value));
+  const addressSummary = [
+    lan.length ? `${zh ? '局域网' : 'LAN'}: ${lan.join(', ')}` : '',
+    tailscale.length ? `Tailscale: ${tailscale.join(', ')}` : ''
+  ].filter(Boolean).join(' · ');
+  document.getElementById('wirelessHost').textContent = enabled && addressSummary
+    ? `${addressSummary} · TCP 27421`
     : dict[lang].s_wireless;
 };
 

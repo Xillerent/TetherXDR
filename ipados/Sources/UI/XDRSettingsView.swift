@@ -6,6 +6,7 @@ struct XDRSettingsValues: Equatable {
     var followsSystemGlass: Bool
     var glassTransparency: Float
     var hudVisible: Bool
+    var hudMetrics: PerformanceHUDSettings
     var oledProtectEnabled: Bool
     var lightweightStreamOverlays: Bool
     var inputCaptureEnabled: Bool
@@ -99,6 +100,11 @@ struct XDRSettingsView: View {
 
                 Section(text("显示", "Display")) {
                     option("显示性能浮窗", "Show Performance HUD", isOn: $values.hudVisible)
+                    NavigationLink {
+                        PerformanceHUDSettingsView(selection: $values.hudMetrics, chinese: chinese)
+                    } label: {
+                        Label(text("自定义性能浮窗信息", "Customize Performance HUD"), systemImage: "list.bullet")
+                    }
                     rowButton("自定义性能浮窗位置", "Customize HUD Position", icon: "arrow.up.and.down.and.arrow.left.and.right", action: .editHudPosition)
                     option("OLED 护屏", "OLED Care", isOn: $values.oledProtectEnabled)
                 }
@@ -214,4 +220,42 @@ struct XDRSettingsView: View {
                 .padding(.vertical, 5)
         }
     }
+}
+
+private struct PerformanceHUDSettingsView: View {
+    @Binding var selection: PerformanceHUDSettings
+    let chinese: Bool
+
+    var body: some View {
+        Form {
+            Section {
+                Button(text("全选", "Select All")) { selection.setAll(true) }
+                    .disabled(selection.selectedCount == PerformanceHUDMetric.allCases.count)
+                Button(text("清空", "Clear All")) { selection.setAll(false) }
+                    .disabled(selection.selectedCount == 0)
+                Button(text("恢复默认项目", "Restore Defaults")) { selection = PerformanceHUDSettings() }
+                    .disabled(selection == PerformanceHUDSettings())
+            } header: {
+                Text(chinese ? "已选 \(selection.selectedCount) 项" : "\(selection.selectedCount) selected")
+            } footer: {
+                Text(text("实时保存。串流指标在连接后显示，有线诊断需要有线连接。",
+                          "Changes save immediately. Stream metrics appear when connected. Wired diagnostics require a wired connection."))
+            }
+
+            ForEach(PerformanceHUDGroup.allCases, id: \.self) { group in
+                Section(group.title(chinese: chinese)) {
+                    ForEach(PerformanceHUDMetric.allCases.filter { $0.group == group }) { metric in
+                        Toggle(metric.title(chinese: chinese), isOn: Binding(
+                            get: { selection[metric] },
+                            set: { selection[metric] = $0 }
+                        ))
+                    }
+                }
+            }
+        }
+        .navigationTitle(text("自定义性能浮窗信息", "Customize Performance HUD"))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func text(_ zh: String, _ en: String) -> String { chinese ? zh : en }
 }

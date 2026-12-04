@@ -552,6 +552,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.dismiss(animated: true) { [weak self] in self?.editHudPosition() }
             case .editKeyboardPosition:
                 self.dismiss(animated: true) { [weak self] in self?.editKeyboardPosition() }
+            case let .editKeyboardButton(id, updateSettings):
+                self.showKeyboardButtonEditor(id, updateSettings: updateSettings)
             case .requestKeyframe:
                 self.server.sendKeyframeRequest()
             case .switchLanguage:
@@ -570,14 +572,33 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         present(sheet, animated: true)
     }
 
+    private func showKeyboardButtonEditor(_ id: UUID?, updateSettings: @escaping (VirtualKeyboardLayout) -> Void) {
+        guard let settings = presentedViewController, settings.presentedViewController == nil else { return }
+        keyboardOverlay.releaseAll()
+        let editorView = VirtualKeyboardButtonEditor(layout: virtualKeyboardLayout, buttonID: id, chinese: isChinese,
+            onSave: { [weak self, weak settings] revised in
+                self?.applyKeyboardLayout(revised)
+                updateSettings(revised)
+                settings?.presentedViewController?.dismiss(animated: true)
+            },
+            onCancel: { [weak settings] in settings?.presentedViewController?.dismiss(animated: true) })
+        let editor = UIHostingController(rootView: editorView)
+        editor.modalPresentationStyle = .overFullScreen
+        editor.view.backgroundColor = .systemGroupedBackground
+        settings.present(editor, animated: true)
+    }
+
+    private func applyKeyboardLayout(_ layout: VirtualKeyboardLayout) {
+        guard virtualKeyboardLayout != layout else { return }
+        virtualKeyboardLayout = layout
+        virtualKeyboardLayout.save()
+        keyboardOverlay.apply(layout: layout, chinese: isChinese)
+        updateVirtualKeyboard()
+    }
+
     private func applySettings(_ values: XDRSettingsValues) {
         let defaults = UserDefaults.standard
-        if virtualKeyboardLayout != values.virtualKeyboardLayout {
-            virtualKeyboardLayout = values.virtualKeyboardLayout
-            virtualKeyboardLayout.save()
-            keyboardOverlay.apply(layout: virtualKeyboardLayout, chinese: isChinese)
-            updateVirtualKeyboard()
-        }
+        applyKeyboardLayout(values.virtualKeyboardLayout)
         if customGestureBindings != values.customGestureBindings {
             customGestureBindings = values.customGestureBindings
             customGestureBindings.save(to: defaults)

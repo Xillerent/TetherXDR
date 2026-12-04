@@ -36,6 +36,17 @@ struct VirtualKeyboardLayout: Codable, Equatable {
         defaultsStore.set(data, forKey: Self.storageKey)
     }
 
+    func nextButtonPosition() -> (x: Double, y: Double) {
+        let columns = [0.04, 0.25, 0.46, 0.67, 0.88]
+        let rows = [0.87, 0.67, 0.47, 0.27, 0.07]
+        for y in rows {
+            for x in columns where !buttons.contains(where: { abs($0.x - x) < 0.16 && abs($0.y - y) < 0.16 }) {
+                return (x, y)
+            }
+        }
+        return (0.04, 0.87)
+    }
+
     var sanitized: Self {
         var copy = self
         copy.buttons = buttons.filter { $0.isValid && $0.x.isFinite && $0.y.isFinite && $0.size.isFinite }
@@ -100,9 +111,13 @@ enum VirtualKeyboardKey {
         for index in 14..<qwertyRow.count { qwertyRow[index].x += 0.8 }
         result += qwertyRow
         result += row([(0x39,"Caps"),(0x04,"A"),(0x16,"S"),(0x07,"D"),(0x09,"F"),(0x0A,"G"),(0x0B,"H"),(0x0D,"J"),(0x0E,"K"),(0x0F,"L"),(0x33,";"),(0x34,"'"),(0x28,"↵")], y: 3, widths: [1.75,1,1,1,1,1,1,1,1,1,1,1,2.25])
-        let bottomRow = row([(0xE0,"Ctrl"),(0xE3,"Win"),(0xE2,"Alt"),(0x2C,"Space"),(0xE6,"Alt"),(0xE7,"Win"),(0xE4,"Ctrl"),(0x50,"←"),(0x51,"↓"),(0x4F,"→")], y: 5, widths: [1.25,1.25,1.25,6.25,1.25,1.25,1.25,1,1,1])
-        var shiftRow = row([(0xE1,"Shift"),(0x64,"\\|"),(0x1D,"Z"),(0x1B,"X"),(0x06,"C"),(0x19,"V"),(0x05,"B"),(0x11,"N"),(0x10,"M"),(0x36,","),(0x37,"."),(0x38,"/"),(0xE5,"Shift"),(0x52,"↑")], y: 4, widths: [2.25,1,1,1,1,1,1,1,1,1,1,1,2.75,1])
-        shiftRow[13].x = bottomRow[8].x
+        let navColumn = numberRow[14].x
+        let bottomRow = row([(0xE0,"Ctrl"),(0xE3,"Win"),(0xE2,"Alt"),(0x2C,"Space"),(0xE6,"Alt"),(0xE7,"Win"),(0x65,"Menu"),(0xE4,"Ctrl")],
+                            y: 5, widths: [1.25,1.25,1.25,6.25,1.25,1.25,1.25,1.25])
+            + row([(0x50,"←"),(0x51,"↓"),(0x4F,"→")], y: 5, start: navColumn)
+        let shiftRow = row([(0xE1,"Shift"),(0x1D,"Z"),(0x1B,"X"),(0x06,"C"),(0x19,"V"),(0x05,"B"),(0x11,"N"),(0x10,"M"),(0x36,","),(0x37,"."),(0x38,"/"),(0xE5,"Shift")],
+                           y: 4, widths: [2.25,1,1,1,1,1,1,1,1,1,1,2.75])
+            + row([(0x52,"↑")], y: 4, start: navColumn + 1.08)
         result += shiftRow
         result += bottomRow
         return result

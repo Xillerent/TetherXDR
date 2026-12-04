@@ -10,6 +10,7 @@ private enum VirtualKeyboardMappingTests {
         testANSI87KeyModelHasUniqueSupportedUsages()
         testKeyGeometryIsOrdered()
         testChordValidation()
+        testSeparateDefaultPositions()
         try testPersistence()
         testSanitization()
         print("Virtual keyboard mapping tests passed")
@@ -18,7 +19,9 @@ private enum VirtualKeyboardMappingTests {
     private static func testANSI87KeyModelHasUniqueSupportedUsages() {
         let keys = VirtualKeyboardKey.ansiTKL
         require(keys.count == 87, "ANSI TKL model should contain 87 keys")
-        require(Set(keys.map(\.usage)).count == 87, "ANSI TKL usages should be unique")
+        let expected = Set(Array(UInt8(0x04)...UInt8(0x31)) + Array(UInt8(0x33)...UInt8(0x52)) +
+                           [0x65] + Array(UInt8(0xE0)...UInt8(0xE7)))
+        require(Set(keys.map(\.usage)) == expected, "iPad key inventory must match the ANSI TKL usages accepted by Windows")
         require(keys.contains { $0.label == "Ins" } && keys.contains { $0.label == "PgDn" }, "Navigation block should be present")
         require(keys.contains { $0.label == "↑" } && keys.contains { $0.label == "←" }, "Arrow cluster should be present")
         require(keys.contains { $0.usage == 0xE7 }, "Standard right Win should replace hardware-specific Fn")
@@ -47,6 +50,16 @@ private enum VirtualKeyboardMappingTests {
         require(!VirtualKeyboardKey.isValidChord([0x1E, 0xE0]), "Modifier must precede key")
         require(!VirtualKeyboardKey.isValidChord([0xE0, 0xE0, 0x1E]), "Duplicate usage should be invalid")
         require(!VirtualKeyboardKey.isValidChord([0xFF]), "Unsupported usage should be invalid")
+    }
+
+    private static func testSeparateDefaultPositions() {
+        var layout = VirtualKeyboardLayout.defaults
+        for key: UInt8 in [0xE2, 0x1E, 0x04, 0x05] {
+            let position = layout.nextButtonPosition()
+            require(!layout.buttons.contains { $0.x == position.x && $0.y == position.y },
+                    "New keys should occupy different default positions")
+            layout.buttons.append(VirtualKeyboardButton(usages: [key], x: position.x, y: position.y, size: 64))
+        }
     }
 
     private static func testPersistence() throws {

@@ -4,12 +4,7 @@ import SwiftUI
 struct VirtualKeyboardSettingsView: View {
     @Binding var layout: VirtualKeyboardLayout
     let chinese: Bool
-    @State private var editor: EditorRoute?
-
-    private struct EditorRoute: Identifiable {
-        var id = UUID()
-        var buttonID: UUID?
-    }
+    let editButton: (UUID?) -> Void
 
     var body: some View {
         Section {
@@ -22,7 +17,7 @@ struct VirtualKeyboardSettingsView: View {
             } else {
                 ForEach(layout.buttons) { button in
                     Button {
-                        editor = EditorRoute(buttonID: button.id)
+                        editButton(button.id)
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "circle.grid.2x2.fill")
@@ -50,7 +45,7 @@ struct VirtualKeyboardSettingsView: View {
                 }
             }
             Button {
-                editor = EditorRoute(buttonID: nil)
+                editButton(nil)
             } label: {
                 Label(chinese ? "添加浮动按键" : "Add Floating Button", systemImage: "plus.circle.fill")
                     .font(.headline)
@@ -63,25 +58,22 @@ struct VirtualKeyboardSettingsView: View {
                  ? "按键可发送单个键或组合键。编辑时可分别选择左右修饰键；浮动按钮位置由覆盖层调整。"
                  : "Buttons can send a key or chord. Choose left and right modifiers separately; position floating buttons in the overlay.")
         }
-        .fullScreenCover(item: $editor) { route in
-            VirtualKeyboardButtonEditor(layout: $layout, buttonID: route.buttonID, chinese: chinese)
-        }
-        .onChange(of: layout) { _, value in value.save() }
     }
 
     private func remove(_ id: UUID) { layout.buttons.removeAll { $0.id == id } }
 }
 
-private struct VirtualKeyboardButtonEditor: View {
+struct VirtualKeyboardButtonEditor: View {
     private enum SelectionMode: String, CaseIterable, Identifiable {
         case single, chord
         var id: String { rawValue }
     }
 
-    @Binding var layout: VirtualKeyboardLayout
+    let layout: VirtualKeyboardLayout
     let buttonID: UUID?
     let chinese: Bool
-    @Environment(\.dismiss) private var dismiss
+    let onSave: (VirtualKeyboardLayout) -> Void
+    let onCancel: () -> Void
     @State private var selected: Set<UInt8> = []
     @State private var selectionMode: SelectionMode = .single
     @State private var size: Double = VirtualKeyboardButtonMetrics.defaultSize
@@ -148,7 +140,7 @@ private struct VirtualKeyboardButtonEditor: View {
             .navigationTitle(chinese ? (buttonID == nil ? "添加按键" : "编辑按键") : (buttonID == nil ? "Add Button" : "Edit Button"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button(chinese ? "取消" : "Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button(chinese ? "取消" : "Cancel", action: onCancel) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(chinese ? "保存" : "Save", action: save).fontWeight(.semibold)
                         .disabled(!canSave)
@@ -232,18 +224,18 @@ private struct VirtualKeyboardButtonEditor: View {
     private func save() {
         let usages = selectedUsageList
         guard canSave else { return }
+        var revised = layout
         if let index = editingIndex {
-            var button = layout.buttons[index]
+            var button = revised.buttons[index]
             button.usages = usages; button.size = size; button.customLabel = label.isEmpty ? nil : label
-            layout.buttons[index] = button
+            revised.buttons[index] = button
         } else {
-            let offset = Double(layout.buttons.count % 5) * 0.035
-            layout.buttons.append(VirtualKeyboardButton(usages: usages,
-                x: min(0.9, 0.25 + offset), y: min(0.9, 0.55 + offset), size: size,
+            let position = revised.nextButtonPosition()
+            revised.buttons.append(VirtualKeyboardButton(usages: usages,
+                x: position.x, y: position.y, size: size,
                 customLabel: label.isEmpty ? nil : label))
-            layout.isEnabled = true
+            revised.isEnabled = true
         }
-        layout.save()
-        dismiss()
+        onSave(revised)
     }
 }

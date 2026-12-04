@@ -15,7 +15,10 @@ struct XDRSettingsValues: Equatable {
 }
 
 struct XDRSettingsView: View {
-    enum Action { case editHudPosition, editKeyboardPosition, requestKeyframe, switchLanguage, close }
+    enum Action {
+        case editHudPosition, editKeyboardPosition, requestKeyframe, switchLanguage, close
+        case editKeyboardButton(UUID?, (VirtualKeyboardLayout) -> Void)
+    }
 
     let chinese: Bool
     let keyboardNeedsHostUpdate: Bool
@@ -115,7 +118,9 @@ struct XDRSettingsView: View {
                 Section {
                     NavigationLink {
                         Form {
-                            VirtualKeyboardSettingsView(layout: $values.virtualKeyboardLayout, chinese: chinese)
+                            VirtualKeyboardSettingsView(layout: $values.virtualKeyboardLayout, chinese: chinese) { id in
+                                onAction(.editKeyboardButton(id, { revised in values.virtualKeyboardLayout = revised }))
+                            }
                             if values.virtualKeyboardLayout.isEnabled && !values.virtualKeyboardLayout.buttons.isEmpty {
                                 Section {
                                     rowButton("调整按键浮窗", "Arrange Floating Keys",

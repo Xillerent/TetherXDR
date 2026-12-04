@@ -482,7 +482,7 @@ window.updateTelemetry = function(t) {
   document.getElementById('mTot').textContent = t.has_client_stats ? `${tot.toFixed(1)} ms` : '-- ms';
   document.getElementById('mDec').textContent = t.has_client_stats ? (t.client_hw_decode ? 'HW VideoToolbox' : 'SW Fallback') : '—';
   document.getElementById('mBw').textContent = `${t.bitrate_mbps.toFixed(0)} Mbps`;
-  const wireless = t.active_transport.startsWith('Wireless');
+  const wireless = t.active_transport === 'Tailscale' || t.active_transport.startsWith('Wireless');
   document.getElementById('dProtocol').textContent = t.connected ? `${t.active_transport} · ${wireless ? 'AES-GCM / TCP' : 'TXDR v1 / TCP'}` : (lang === 'zh' ? '等待连接' : 'Waiting for connection');
   const rateSource = t.active_transport === 'Wired NIC' ? (lang === 'zh' ? '本机网卡报告' : 'Local NIC report') : (lang === 'zh' ? 'USB 端口报告' : 'USB port report');
   const negotiated = t.negotiated_rate_known ? (t.negotiated_rate_state === 2 ? (lang === 'zh' ? `${rateSource} ≥ ${t.link_rate_mbps} Mb/s 级（准确值未公开）` : `${rateSource} ≥ ${t.link_rate_mbps} Mb/s class (exact value unavailable)`) : `${rateSource} ${t.link_rate_mbps} Mb/s`) : (lang === 'zh' ? '未由此传输报告' : 'Not reported by this transport');

@@ -2,6 +2,12 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.23 · 2026-12-04
+
+- 恢复 iPad 后台保活。进入后台后暂停串流、保留扩展屏和布局。回到前台自动恢复画面。
+- 明确区分后台暂停和手动断开。手动断开立即移除扩展屏，Windows 仍保存断开的开机拓扑。
+- 全局 Apple Pencil 压力说明采用与 ZBrush 一致的设置页脚注。
+
 ## v0.1.0-alpha.22 · 2026-12-04
 
 - 修复 Windows 启动后遗留扩展屏的问题。保存的 Windows 拓扑将 MttVDD 保持为断开，活动会话使用临时挂载。iPad 握手失败、断开或进入后台时撤回扩展屏。

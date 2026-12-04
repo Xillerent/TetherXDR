@@ -164,8 +164,10 @@ SOCKET WiredTransport::TryConnectWiredNic(const std::string& manualIp, uint16_t 
     return INVALID_SOCKET;
 }
 
-bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTransport, bool* usbDevicePresent) {
+bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTransport, bool* usbDevicePresent,
+                             int32_t* connectedUsbId, int32_t preferredUsbId) {
     if (usbDevicePresent) *usbDevicePresent = false;
+    if (connectedUsbId) *connectedUsbId = 0;
     Disconnect();
     std::lock_guard<std::mutex> lifecycle(lifecycle_mu_);
     if (!winsock_ok_) return false;
@@ -175,7 +177,8 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
     ActiveTransport type = ActiveTransport::None;
 
     // Give an available wired listener priority over a queued wireless handshake.
-    if (cfg.transport_mode == TransportMode::Auto || cfg.transport_mode == TransportMode::WiredNic) {
+    if (preferredUsbId == 0 &&
+        (cfg.transport_mode == TransportMode::Auto || cfg.transport_mode == TransportMode::WiredNic)) {
         s = TryConnectWiredNic(cfg.wired_nic_ip, cfg.tcp_port);
         if (s != INVALID_SOCKET) {
             outActiveTransport = "Wired NIC";
@@ -188,9 +191,11 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
         (cfg.transport_mode == TransportMode::Auto || cfg.transport_mode == TransportMode::UsbMuxOnly)) {
         auto devs = UsbMuxClient::ListUsbDevices();
         for (const auto& d : devs) {
+            if (preferredUsbId != 0 && d.device_id != preferredUsbId) continue;
             if (usbDevicePresent) *usbDevicePresent = true;
             s = UsbMuxClient::ConnectToDevicePort(d.device_id, cfg.tcp_port);
             if (s != INVALID_SOCKET) {
+                if (connectedUsbId) *connectedUsbId = d.device_id;
                 outActiveTransport = "USB usbmuxd";
                 type = ActiveTransport::Usb;
                 TXDR_LOG_INFO("Connected via USB usbmuxd tunnel.");

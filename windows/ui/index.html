@@ -459,11 +459,16 @@ window.updateTelemetry = function(t) {
     'Capture setup failed': zh ? '等待桌面捕获' : 'Waiting for desktop capture',
     'Encoder setup failed': zh ? '等待硬件编码器' : 'Waiting for hardware encoder'
   }[t.status_text];
+  const paused = t.status_text === 'iPad background pause';
+  const recovering = t.status_text === 'Reconnecting iPad';
   const waiting = setup || (zh ? '等待 iPad 客户端' : 'Waiting for iPad app');
+  const pauseLabel = paused ? (zh ? 'iPad 后台保活' : 'iPad in background') :
+    (zh ? '正在恢复连接' : 'Reconnecting iPad');
   document.getElementById('repairVdd').hidden = !t.vdd_problem;
   const problem = t.vdd_problem ? 'Code ' + t.vdd_problem : '';
   document.getElementById('connText').textContent = t.connected ? (lang === 'zh' ? '已连接' : 'Connected') :
-    (t.status_text === 'Waiting for iPad handshake' ? (lang === 'zh' ? '等待握手' : 'Waiting for handshake') : waiting);
+    paused || recovering ? pauseLabel :
+    t.status_text === 'Waiting for iPad handshake' ? (zh ? '等待握手' : 'Waiting for handshake') : waiting;
   document.getElementById('mFps').textContent = t.fps.toFixed(0);
   document.getElementById('mMode').textContent = `${t.active_width}×${t.active_height} @ ${t.active_hz}Hz`;
   const tot = t.capture_ms + t.convert_ms + t.encode_ms + t.transfer_ms + t.decode_ms + t.render_ms + (t.has_client_decode_queue_wait ? t.client_decode_queue_wait_ms : 0);
@@ -487,8 +492,10 @@ window.updateTelemetry = function(t) {
   document.getElementById('mDev').textContent = t.device_name || '--';
   const usbPresent = t.status_text === 'USB device present';
   if (usbPresent) document.getElementById('mDev').textContent = lang === 'zh' ? 'USB 已接入' : 'USB device attached';
+  if (paused || recovering) document.getElementById('mDev').textContent = 'iPad';
   document.getElementById('mDevSub').textContent = setup ? [t.active_transport, setup, problem].filter(Boolean).join(' · ') :
     t.connected ? t.active_transport :
+    paused || recovering ? (zh ? '保留扩展屏，等待串流恢复' : 'Display held for streaming to resume') :
     usbPresent ? (lang === 'zh' ? '请在 iPad 上打开 TetherXDR' : 'Open TetherXDR on iPad') :
     (document.getElementById('chkWireless').checked
       ? (zh ? '等待 USB 或已配对的无线设备' : 'Waiting for a wired or paired wireless device')

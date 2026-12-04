@@ -39,6 +39,7 @@ final class DeviceKeyboardBar: UIView, UITextFieldDelegate {
         closeButton.configuration?.image = UIImage(systemName: "keyboard.chevron.compact.down")
         closeButton.addAction(UIAction { [weak self] _ in self?.onClose?() }, for: .touchUpInside)
         for button in [sendButton, enterButton, closeButton] {
+            button.setContentHuggingPriority(.required, for: .horizontal)
             button.setContentCompressionResistancePriority(.required, for: .horizontal)
             button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
         }
@@ -94,6 +95,11 @@ final class DeviceKeyboardBar: UIView, UITextFieldDelegate {
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
         send()
         return false
+    }
+
+    func textField(_ textField: UITextField, shouldChangeCharactersIn range: NSRange,
+                   replacementString string: String) -> Bool {
+        !sending
     }
 
     private func updateButtons() {

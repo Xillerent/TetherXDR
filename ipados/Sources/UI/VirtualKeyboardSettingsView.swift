@@ -55,8 +55,8 @@ struct VirtualKeyboardSettingsView: View {
             Text(chinese ? "虚拟键盘映射" : "Virtual Keyboard Mapping")
         } footer: {
             Text(chinese
-                 ? "按键可发送单个键或组合键。编辑时可分别选择左右修饰键；浮动按钮位置由覆盖层调整。"
-                 : "Buttons can send a key or chord. Choose left and right modifiers separately; position floating buttons in the overlay.")
+                 ? "按键可发送单个键或组合键。编辑时可分别选择左右修饰键；选中按键后，拖动按键主体可移动，拖动四角控制点可分别调整宽度和高度。"
+                 : "Buttons can send a key or chord. Choose left and right modifiers separately. Select a key, drag its body to move it, or drag a corner handle to resize its width and height independently.")
         }
     }
 

@@ -34,7 +34,7 @@ final class VirtualKeyboardOverlay: UIView {
 
     func apply(layout: VirtualKeyboardLayout, chinese: Bool) {
         releaseAll()
-        self.layout = layout
+        self.layout = layout.sanitized
         self.chinese = chinese
         rebuildKeys()
         setNeedsLayout()
@@ -113,7 +113,7 @@ final class VirtualKeyboardOverlay: UIView {
             let pencilPoint = touch.location(in: self)
             return hypot(pencilPoint.x - point.x, pencilPoint.y - point.y) < 2
         }) == true { return nil }
-        for view in subviews.reversed() where view.frame.contains(point) {
+        for view in subviews.reversed() where view.point(inside: convert(point, to: view), with: event) {
             return view
         }
         return nil
@@ -121,7 +121,7 @@ final class VirtualKeyboardOverlay: UIView {
 
     private func renderedSize(for button: VirtualKeyboardButton, in area: CGRect) -> CGFloat {
         let minimum = CGFloat(VirtualKeyboardButtonMetrics.sizeRange.lowerBound)
-        return min(max(minimum, CGFloat(button.size)), max(minimum, min(area.width, area.height)))
+        return min(max(minimum, CGFloat(button.size)), CGFloat(VirtualKeyboardButtonMetrics.sizeRange.upperBound))
     }
 
     private func rebuildKeys() {
@@ -222,18 +222,29 @@ final class VirtualKeyboardOverlay: UIView {
         let oldOriginY = CGFloat(old.y) * max(0, area.height - oldHeight)
         let xSign: CGFloat = (corner == .topLeft || corner == .bottomLeft) ? -1 : 1
         let ySign: CGFloat = (corner == .topLeft || corner == .topRight) ? -1 : 1
-        let minDimension = CGFloat(VirtualKeyboardButtonMetrics.sizeRange.lowerBound)
-        let maxDimension = max(minDimension, min(area.width, area.height))
-        let newWidth = min(max(base * CGFloat(old.widthScale) + delta.x * xSign, minDimension), maxDimension)
-        let newHeight = min(max(base * CGFloat(old.heightScale) + delta.y * ySign, minDimension), maxDimension)
-        layout.buttons[index].widthScale = Double(newWidth / base)
-        layout.buttons[index].heightScale = Double(newHeight / base)
-        let travelX = max(1, area.width - newWidth)
-        let travelY = max(1, area.height - newHeight)
-        let originX = oldOriginX + ((corner == .topLeft || corner == .bottomLeft) ? delta.x : 0)
-        let originY = oldOriginY + ((corner == .topLeft || corner == .topRight) ? delta.y : 0)
-        layout.buttons[index].x = min(max(Double(originX / travelX), 0), 1)
-        layout.buttons[index].y = min(max(Double(originY / travelY), 0), 1)
+        let scaleLimits = VirtualKeyboardButtonMetrics.transformScaleRange
+        let minWidth = max(1, base * CGFloat(scaleLimits.lowerBound))
+        let maxWidth = max(minWidth, min(area.width, base * CGFloat(scaleLimits.upperBound)))
+        let minHeight = max(1, base * CGFloat(scaleLimits.lowerBound))
+        let maxHeight = max(minHeight, min(area.height, base * CGFloat(scaleLimits.upperBound)))
+        let proposedWidth = min(max(base * CGFloat(old.widthScale) + delta.x * xSign, minWidth), maxWidth)
+        let proposedHeight = min(max(base * CGFloat(old.heightScale) + delta.y * ySign, minHeight), maxHeight)
+        let leftHandle = corner == .topLeft || corner == .bottomLeft
+        let topHandle = corner == .topLeft || corner == .topRight
+        let fixedRight = oldOriginX + oldWidth
+        let fixedBottom = oldOriginY + oldHeight
+        let width = min(proposedWidth, leftHandle ? fixedRight : max(1, area.width - oldOriginX))
+        let height = min(proposedHeight, topHandle ? fixedBottom : max(1, area.height - oldOriginY))
+        let newWidth = max(1, width)
+        let newHeight = max(1, height)
+        layout.buttons[index].widthScale = min(max(Double(newWidth / base), scaleLimits.lowerBound), scaleLimits.upperBound)
+        layout.buttons[index].heightScale = min(max(Double(newHeight / base), scaleLimits.lowerBound), scaleLimits.upperBound)
+        let originX = leftHandle ? fixedRight - newWidth : oldOriginX
+        let originY = topHandle ? fixedBottom - newHeight : oldOriginY
+        let travelX = max(0, area.width - newWidth)
+        let travelY = max(0, area.height - newHeight)
+        layout.buttons[index].x = travelX > 0 ? min(max(Double(originX / travelX), 0), 1) : 0
+        layout.buttons[index].y = travelY > 0 ? min(max(Double(originY / travelY), 0), 1) : 0
         setNeedsLayout()
         layoutSubviews()
         layout.save()
@@ -272,6 +283,7 @@ private final class FloatingKeyboardKeyView: UIView {
     var isSelected = false { didSet { updateAppearance(); setNeedsLayout() } }
     var cornerRadius: CGFloat = 14 { didSet { layer.cornerRadius = min(cornerRadius, min(bounds.width, bounds.height) / 2) } }
     var keyTitle = "" { didSet { titleLabel.text = keyTitle } }
+    private let fillView = UIView()
     private let titleLabel = UILabel()
     private var lastPoint: [ObjectIdentifier: CGPoint] = [:]
     private var resizeHandle: Handle?
@@ -280,15 +292,18 @@ private final class FloatingKeyboardKeyView: UIView {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
         isAccessibilityElement = true
-        layer.cornerRadius = 14
-        layer.cornerCurve = .continuous
-        layer.borderWidth = 1
+        isOpaque = false
+        fillView.isUserInteractionEnabled = false
+        fillView.layer.cornerCurve = .continuous
+        fillView.layer.borderWidth = 1
+        fillView.clipsToBounds = true
+        addSubview(fillView)
         titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
         titleLabel.textAlignment = .center
         titleLabel.adjustsFontSizeToFitWidth = true
         titleLabel.minimumScaleFactor = 0.65
         titleLabel.isUserInteractionEnabled = false
-        addSubview(titleLabel)
+        fillView.addSubview(titleLabel)
         updateAppearance()
     }
 
@@ -296,9 +311,21 @@ private final class FloatingKeyboardKeyView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         layer.cornerRadius = min(cornerRadius, min(bounds.width, bounds.height) / 2)
+        fillView.frame = bounds
+        fillView.layer.cornerRadius = layer.cornerRadius
         titleLabel.frame = bounds.insetBy(dx: 8, dy: 6)
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
     }
     override func accessibilityActivate() -> Bool { onAccessibilityActivate?() ?? false }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        if isEditing && isSelected {
+            let reach: CGFloat = 16
+            if [CGPoint.zero, CGPoint(x: bounds.maxX, y: 0), CGPoint(x: 0, y: bounds.maxY), CGPoint(x: bounds.maxX, y: bounds.maxY)]
+                .contains(where: { hypot($0.x - point.x, $0.y - point.y) <= reach }) { return true }
+        }
+        return UIBezierPath(roundedRect: bounds, cornerRadius: min(cornerRadius, min(bounds.width, bounds.height) / 2)).contains(point)
+    }
 
     func resetTouchState() {
         lastPoint.removeAll()
@@ -349,24 +376,32 @@ private final class FloatingKeyboardKeyView: UIView {
 
     override func draw(_ rect: CGRect) {
         guard isEditing && isSelected, let context = UIGraphicsGetCurrentContext() else { return }
-        context.setFillColor(UIColor.systemOrange.cgColor)
+        context.setShadow(offset: CGSize(width: 0, height: 1), blur: 3, color: UIColor.black.withAlphaComponent(0.6).cgColor)
         for point in [CGPoint.zero, CGPoint(x: bounds.maxX, y: 0), CGPoint(x: 0, y: bounds.maxY), CGPoint(x: bounds.maxX, y: bounds.maxY)] {
-            context.fillEllipse(in: CGRect(x: point.x - 6, y: point.y - 6, width: 12, height: 12))
+            let handle = CGRect(x: point.x - 9, y: point.y - 9, width: 18, height: 18)
+            context.setFillColor(UIColor.white.cgColor)
+            context.fillEllipse(in: handle)
+            context.setStrokeColor(UIColor.systemOrange.cgColor)
+            context.setLineWidth(3)
+            context.strokeEllipse(in: handle.insetBy(dx: 1.5, dy: 1.5))
         }
     }
 
     private func updateAppearance() {
-        backgroundColor = isEditing ? UIColor.systemOrange.withAlphaComponent(0.88)
-            : UIColor { traits in
-                if self.isPressed { return traits.userInterfaceStyle == .dark ? UIColor.systemGray4 : UIColor.systemGray3 }
-                return UIColor.secondarySystemBackground
-            }.withAlphaComponent(isPressed ? 1 : 0.94)
-        layer.borderColor = ((isEditing && isSelected) ? UIColor.systemOrange : UIColor.separator).cgColor
+        let dark = traitCollection.userInterfaceStyle == .dark
+        fillView.backgroundColor = isEditing ? UIColor.systemOrange.withAlphaComponent(0.88)
+            : (isPressed ? (dark ? .systemGray4 : .systemGray3) : (dark ? .secondarySystemBackground : .white))
+        fillView.layer.borderColor = ((isEditing && isSelected) ? UIColor.systemOrange : UIColor.separator).cgColor
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOpacity = 0.2
         layer.shadowRadius = 5
         layer.shadowOffset = CGSize(width: 0, height: 2)
-        titleLabel.textColor = (isEditing || isPressed) ? .white : .label
+        titleLabel.textColor = (isEditing || isPressed) ? .white : (dark ? .label : .darkText)
         setNeedsDisplay()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle { updateAppearance() }
     }
 }

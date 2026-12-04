@@ -29,6 +29,11 @@ final class WiredStreamServer {
     private var disconnectTimeout: DispatchWorkItem?
     private var hostSupportsManualDisconnect: Bool?
     private var hostSupportsVirtualKeyboard = false
+    private var hostSupportsDisplayTargets = false
+    private var hostSupportsInputText = false
+    private var knownDisplayStatus: TxdrDisplayTargetStatus?
+    private var pendingText: (sequence: UInt64, completion: (Bool) -> Void)?
+    private var textTimeout: DispatchWorkItem?
     private var heldKeyboardUsages: [UInt8] = []
     private var keyboardHeartbeat: DispatchSourceTimer?
     private var usbPairingCallback: ((WirelessPairingDetails?) -> Void)?
@@ -46,6 +51,9 @@ final class WiredStreamServer {
     var onVideoPacket: ((TxdrVideoFrameMeta, Data, UInt32, @escaping () -> Void) -> Void)?
     var onAudioPacket: ((TxdrAudioMeta, Data) -> Void)?
     var onDisplayState: ((TxdrDisplayPowerState) -> Void)?
+    var onDisplayTargets: (([TxdrDisplayTarget]) -> Void)?
+    var onDisplayTargetStatus: ((TxdrDisplayTargetStatus) -> Void)?
+    var onVideoSourceChanged: (() -> Void)?
 
     func startListening(port: UInt16 = TxdrProtocol.defaultTcpPort, rebind: Bool = false) {
         queue.async { [weak self] in
@@ -148,6 +156,10 @@ final class WiredStreamServer {
     private func closeActiveConnection() {
         clearKeyboardState()
         hostSupportsVirtualKeyboard = false
+        hostSupportsDisplayTargets = false
+        hostSupportsInputText = false
+        knownDisplayStatus = nil
+        finishText(false)
         finishUsbPairing(nil)
         isUsbSession = false
         videoReceiveBudget.endConnection(activeGeneration)
@@ -406,6 +418,46 @@ final class WiredStreamServer {
         sendPacket(type: .inputReset, payload: Data())
     }
 
+    func requestDisplayTargets() {
+        sendPacket(type: .displayTargetsRequest, payload: Data())
+    }
+
+    func selectDisplayTarget(_ selection: TxdrDisplaySelection, requestID: UInt32) {
+        sendPacket(type: .selectDisplayTarget, payload: selection.encode(requestID: requestID))
+    }
+
+    func sendText(_ text: String, completion: @escaping (Bool) -> Void) {
+        let payload = Data(text.utf8)
+        guard !payload.isEmpty, payload.count <= TxdrProtocol.maxInputTextBytes, !payload.contains(0) else {
+            completion(false)
+            return
+        }
+        queue.async { [weak self] in
+            guard let self, self.hostSupportsInputText, !self.backgrounded, self.pendingDisconnect == nil,
+                  self.canSendPackets, let conn = self.activeConnection, self.pendingText == nil else {
+                completion(false)
+                return
+            }
+            let sequence = self.sendSeq
+            self.pendingText = (sequence, completion)
+            let timeout = DispatchWorkItem { [weak self] in
+                guard let self, self.pendingText?.sequence == sequence else { return }
+                self.finishText(false)
+            }
+            self.textTimeout = timeout
+            self.queue.asyncAfter(deadline: .now() + 4, execute: timeout)
+            self.sendWirePacket(type: .inputText, payload: payload, on: conn)
+        }
+    }
+
+    private func finishText(_ accepted: Bool) {
+        textTimeout?.cancel()
+        textTimeout = nil
+        let completion = pendingText?.completion
+        pendingText = nil
+        completion?(accepted)
+    }
+
     func sendKeyboardState(_ usages: [UInt8]) {
         guard usages.count <= TxdrProtocol.virtualKeyboardKeyCount else { return }
         queue.async { [weak self] in
@@ -576,10 +628,38 @@ final class WiredStreamServer {
                 isUsbSession = ack.transportActive == 1 && wirelessCrypto == nil
                 hostSupportsManualDisconnect = ack.supportsManualDisconnect
                 hostSupportsVirtualKeyboard = ack.supportsVirtualKeyboard
+                hostSupportsDisplayTargets = ack.supportsDisplayTargets
+                hostSupportsInputText = ack.supportsInputText
                 clockOffsetUs = Int64(recvUs) - Int64(ack.hostTimeUs)
                 hasClockSync = true
                 onConnectionStateChanged?(true, "Connected")
                 onHelloAck?(ack)
+            }
+
+        case .displayTargets:
+            if hostSupportsDisplayTargets, let targets = TxdrDisplayTarget.decodeList(payload) {
+                onDisplayTargets?(targets)
+            }
+
+        case .displayTargetStatus:
+            if hostSupportsDisplayTargets, let status = TxdrDisplayTargetStatus(data: payload) {
+                if status.result == .active {
+                    if let previous = knownDisplayStatus {
+                        if previous.id != status.id || previous.outputWidth != status.outputWidth ||
+                            previous.outputHeight != status.outputHeight {
+                            onVideoSourceChanged?()
+                        }
+                    } else if !status.id.isEmpty {
+                        onVideoSourceChanged?()
+                    }
+                    knownDisplayStatus = status
+                }
+                onDisplayTargetStatus?(status)
+            }
+
+        case .inputTextResult:
+            if payload.count == 9, payload.readLE(UInt64.self, at: 0) == pendingText?.sequence {
+                finishText(payload[payload.startIndex + 8] == 0)
             }
 
         case .wirelessPairingInfo:

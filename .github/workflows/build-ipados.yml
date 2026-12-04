@@ -55,6 +55,16 @@ jobs:
             -o "$RUNNER_TEMP/custom-gesture-tests"
           "$RUNNER_TEMP/custom-gesture-tests"
 
+      - name: Test display target protocol and geometry
+        working-directory: ipados
+        run: |
+          swiftc -swift-version 5 \
+            Sources/Network/Protocol.swift \
+            Sources/Network/DisplayTargets.swift \
+            Tests/DisplayTargetProtocolTests.swift \
+            -o "$RUNNER_TEMP/display-target-tests"
+          "$RUNNER_TEMP/display-target-tests"
+
       - name: Run stream readiness regression tests
         working-directory: ipados
         run: |

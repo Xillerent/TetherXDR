@@ -75,6 +75,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var lastVideoFrameTime: CFTimeInterval = CACurrentMediaTime()
 
     // UI Preferences
+    private var appearance = XDRAppAppearance.load()
     private var isChinese = UserDefaults.standard.object(forKey: "TetherXDR.isChinese") as? Bool ?? true
     private var hudVisible = UserDefaults.standard.object(forKey: "TetherXDR.hudVisible") as? Bool ?? true
     private var oledProtectEnabled = UserDefaults.standard.object(forKey: "TetherXDR.oledProtectEnabled") as? Bool ?? true
@@ -91,6 +92,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var virtualKeyboardLayout = VirtualKeyboardLayout.load()
     private var virtualKeyboardSceneActive = false
     private var hostSupportsVirtualKeyboard = false
+    private var hostSupportsInputText = false
+    private var hostSupportsDisplayTargets = false
     private var keyboardHostLocked = false
     private var editingKeyboardPosition = false
     private var customGestureBindings = CustomGestureBindings.load()
@@ -98,6 +101,13 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var manuallyDisconnected = UserDefaults.standard.bool(forKey: "TetherXDR.manuallyDisconnected")
     private var connectionPreferences = ConnectionPreferences.load()
     private var wirelessContentSize: CGSize?
+    private var activeDisplayTarget: TxdrDisplayTargetStatus?
+    private var displayPickerState: DisplayTargetPickerState?
+    private weak var displayPickerController: UIViewController?
+    private var displayRequestID: UInt32 = 0
+    private var pendingDisplayRequest: UInt32?
+    private var displayRequestTimeout: DispatchWorkItem?
+    private var waitingForDisplaySnapshot = false
     private var activeTransport: UInt8 = 0
     private var awaitingDisconnect = false
     private var disconnectMessage: String?
@@ -106,6 +116,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     // Overlay Views
     private let keyboardOverlay = VirtualKeyboardOverlay(frame: .zero)
+    private let deviceKeyboard = DeviceKeyboardBar(frame: .zero)
     private let keyboardEditDone = UIButton(type: .system)
     private let idleCard = GlassSurfaceView(radius: 26)
     private let idleTitleLabel = UILabel()
@@ -141,6 +152,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         setupMetalView()
         setupOverlays()
         setupVirtualKeyboard()
+        setupDeviceKeyboard()
         setupBindings()
         startDisplayLink()
         startHudTimer()
@@ -185,7 +197,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         let bounds = view.bounds
-        if let size = wirelessContentSize, bounds.width > 0, bounds.height > 0 {
+        let scale = view.window?.screen.nativeScale ?? UIScreen.main.nativeScale
+        if let size = activeDisplayTarget?.presentationSize(in: bounds.size, nativeScale: scale) {
+            metalTouchView.frame = CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2,
+                                          width: size.width, height: size.height)
+        } else if let size = wirelessContentSize, bounds.width > 0, bounds.height > 0 {
             let fit = min(bounds.width / size.width, bounds.height / size.height)
             let width = size.width * fit
             let height = size.height * fit
@@ -194,7 +210,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         } else {
             metalTouchView.frame = bounds
         }
-        let scale = view.window?.screen.nativeScale ?? UIScreen.main.nativeScale
         renderer?.updateDrawableSize(bounds: metalTouchView.bounds, scale: scale)
         layoutFloatingOverlays()
     }
@@ -231,7 +246,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard !editingKeyboardPosition else { return false }
         guard let hitView = touch.view else { return true }
-        return hitView !== keyboardOverlay && !hitView.isDescendant(of: keyboardOverlay)
+        return hitView !== keyboardOverlay && !hitView.isDescendant(of: keyboardOverlay) &&
+               hitView !== deviceKeyboard && !hitView.isDescendant(of: deviceKeyboard)
     }
 
     private func setupVirtualKeyboard() {
@@ -265,16 +281,69 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     func setVirtualKeyboardSceneActive(_ active: Bool) {
+        if !active { deviceKeyboard.close() }
         virtualKeyboardSceneActive = active
         if isViewLoaded { updateVirtualKeyboard() }
     }
 
     private func updateVirtualKeyboard() {
         let canSend = virtualKeyboardSceneActive && hostSupportsVirtualKeyboard && !keyboardHostLocked &&
+            deviceKeyboard.isHidden && pendingDisplayRequest == nil && !waitingForDisplaySnapshot &&
             telemetry.connected && inputCaptureEnabled && !manuallyDisconnected &&
             !editingHudPosition && !editingKeyboardPosition
         keyboardOverlay.setInputEnabled(canSend)
         keyboardOverlay.isHidden = !virtualKeyboardLayout.isEnabled || (!canSend && !editingKeyboardPosition)
+    }
+
+    private var canUseDeviceKeyboard: Bool {
+        virtualKeyboardSceneActive && hostSupportsInputText && telemetry.connected && !keyboardHostLocked &&
+            pendingDisplayRequest == nil && !waitingForDisplaySnapshot && !awaitingDisconnect
+    }
+
+    private func setupDeviceKeyboard() {
+        deviceKeyboard.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(deviceKeyboard)
+        let guide = view.safeAreaLayoutGuide
+        let preferredWidth = deviceKeyboard.widthAnchor.constraint(equalToConstant: 710)
+        preferredWidth.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            preferredWidth,
+            deviceKeyboard.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
+            deviceKeyboard.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 12),
+            deviceKeyboard.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -12),
+            deviceKeyboard.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -8)
+        ])
+        deviceKeyboard.onClose = { [weak self] in self?.closeDeviceKeyboard() }
+        deviceKeyboard.onSendText = { [weak self] text, completion in
+            guard let self, self.canUseDeviceKeyboard else {
+                completion(false)
+                return
+            }
+            self.wakeFromOledBlack()
+            self.server.sendText(text, completion: completion)
+        }
+        deviceKeyboard.onEnter = { [weak self] in
+            guard let self, self.canUseDeviceKeyboard else { return }
+            self.wakeFromOledBlack()
+            self.server.sendKeyboardState([0x28])
+            self.server.sendKeyboardState([])
+        }
+    }
+
+    private func showDeviceKeyboard() {
+        guard canUseDeviceKeyboard else { return }
+        wakeFromOledBlack()
+        keyboardOverlay.releaseAll()
+        view.bringSubviewToFront(deviceKeyboard)
+        deviceKeyboard.open(chinese: isChinese)
+        updateVirtualKeyboard()
+    }
+
+    private func closeDeviceKeyboard() {
+        if !deviceKeyboard.isHidden {
+            deviceKeyboard.close()
+            updateVirtualKeyboard()
+        }
     }
 
     private func editKeyboardPosition() {
@@ -352,7 +421,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
         pillButton.setTitle("XDR", for: .normal)
         pillButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
-        pillButton.overrideUserInterfaceStyle = .dark
         pillButton.tintColor = .label
         pillSurface.isUserInteractionEnabled = false
         pillSurface.frame = pillButton.bounds
@@ -378,7 +446,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         hudPositionHint.textColor = .label
         hudPositionHint.numberOfLines = 0
         for button in [hudPositionReset, hudPositionDone] {
-            button.tintColor = UIColor(red: 0.62, green: 0.86, blue: 1, alpha: 1)
+            button.tintColor = .systemBlue
             button.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
             button.setContentCompressionResistancePriority(.required, for: .horizontal)
             button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
@@ -404,7 +472,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             editControls.trailingAnchor.constraint(equalTo: hudPositionEditor.contentView.trailingAnchor, constant: -16)
         ])
 
-        for overlay in [idleCard, hudContainer, hudPositionEditor] { overlay.overrideUserInterfaceStyle = .dark }
         refreshLocalizedTexts()
     }
 
@@ -487,7 +554,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func updateInputForwarding() {
         metalTouchView.setInputCaptureEnabled(inputCaptureEnabled && telemetry.connected &&
-                                             !manuallyDisconnected && !editingHudPosition && !editingKeyboardPosition)
+                                             !manuallyDisconnected && !editingHudPosition && !editingKeyboardPosition &&
+                                             pendingDisplayRequest == nil && !waitingForDisplaySnapshot)
         updateVirtualKeyboard()
     }
 
@@ -530,7 +598,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func showSettings() {
         keyboardOverlay.releaseAll()
-        let values = XDRSettingsValues(followsSystemGlass: followsSystemGlass,
+        let values = XDRSettingsValues(appearance: appearance,
+                                       followsSystemGlass: followsSystemGlass,
                                        glassTransparency: glassTransparency,
                                        hudVisible: hudVisible,
                                        oledProtectEnabled: oledProtectEnabled,
@@ -598,6 +667,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func applySettings(_ values: XDRSettingsValues) {
         let defaults = UserDefaults.standard
+        if appearance != values.appearance {
+            appearance = values.appearance
+            appearance.save(to: defaults)
+            appearance.apply(to: view.window)
+        }
         applyKeyboardLayout(values.virtualKeyboardLayout)
         if customGestureBindings != values.customGestureBindings {
             customGestureBindings = values.customGestureBindings
@@ -666,6 +740,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     @objc private func showXDRMenu() {
         guard !editingHudPosition, !editingKeyboardPosition, presentedViewController == nil else { return }
+        closeDeviceKeyboard()
         keyboardOverlay.releaseAll()
         typealias Item = XDRMenuController.Item
         let appInfo = Item(title: isChinese ? "软件信息" : "About TetherXDR", icon: "info.circle") { [weak self] in
@@ -681,10 +756,104 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let recoverInput = Item(title: isChinese ? "恢复笔和触控" : "Recover Pen and Touch", icon: "pencil") { [weak self] in
             self?.resetInputForwarding()
         }
-        let menu = XDRMenuController(items: [connection, appInfo, settings, recoverInput, connectionAction()])
+        let nativeKeyboard = Item(title: isChinese ? "唤起设备键盘" : "Show Device Keyboard", icon: "keyboard",
+                                  enabled: canUseDeviceKeyboard) { [weak self] in
+            self?.showDeviceKeyboard()
+        }
+        let screen = Item(title: isChinese ? "切换操控屏幕" : "Switch Controlled Display",
+                          icon: "rectangle.on.rectangle",
+                          enabled: telemetry.connected && hostSupportsDisplayTargets && !keyboardHostLocked &&
+                                   pendingDisplayRequest == nil && !awaitingDisconnect, opensPage: true) { [weak self] in
+            self?.showDisplayTargetPicker()
+        }
+        let menu = XDRMenuController(items: [nativeKeyboard, screen, connection, settings, recoverInput,
+                                             appInfo, connectionAction()])
         menu.popoverPresentationController?.sourceView = pillButton
         menu.popoverPresentationController?.sourceRect = pillButton.bounds
         present(menu, animated: true)
+    }
+
+    private func showDisplayTargetPicker() {
+        guard telemetry.connected, hostSupportsDisplayTargets, !keyboardHostLocked else { return }
+        let state = DisplayTargetPickerState()
+        state.active = activeDisplayTarget
+        displayPickerState = state
+        let form = DisplayTargetPicker(state: state, chinese: isChinese, onRefresh: { [weak self] in
+            self?.refreshDisplayTargets()
+        }, onSelect: { [weak self] selection in
+            self?.selectDisplayTarget(selection)
+        }, onClose: { [weak self] in
+            self?.displayPickerController?.dismiss(animated: true)
+        })
+        let controller = UIHostingController(rootView: form)
+        displayPickerController = controller
+        controller.modalPresentationStyle = .formSheet
+        controller.preferredContentSize = CGSize(width: 590, height: 620)
+        present(controller, animated: true)
+        refreshDisplayTargets()
+    }
+
+    private func refreshDisplayTargets() {
+        guard telemetry.connected, let state = displayPickerState, pendingDisplayRequest == nil else { return }
+        state.targets = nil
+        state.timedOut = false
+        state.error = nil
+        displayRequestTimeout?.cancel()
+        let timeout = DispatchWorkItem { [weak state] in
+            guard let state, state.targets == nil else { return }
+            state.timedOut = true
+        }
+        displayRequestTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: timeout)
+        server.requestDisplayTargets()
+    }
+
+    private func selectDisplayTarget(_ selection: TxdrDisplaySelection) {
+        guard telemetry.connected, !keyboardHostLocked, !waitingForDisplaySnapshot,
+              let state = displayPickerState, pendingDisplayRequest == nil else { return }
+        displayRequestID &+= 1
+        if displayRequestID == 0 { displayRequestID = 1 }
+        let request = displayRequestID
+        pendingDisplayRequest = request
+        state.pending = true
+        state.timedOut = false
+        state.error = nil
+        updateInputForwarding()
+        server.sendInputReset()
+        wakeFromOledBlack()
+        server.selectDisplayTarget(selection, requestID: request)
+        displayRequestTimeout?.cancel()
+        let timeout = DispatchWorkItem { [weak self, weak state] in
+            guard let self, self.pendingDisplayRequest == request else { return }
+            self.pendingDisplayRequest = nil
+            self.waitingForDisplaySnapshot = true
+            state?.pending = false
+            state?.timedOut = true
+            self.server.requestDisplayTargets()
+        }
+        displayRequestTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: timeout)
+    }
+
+    private func handleDisplayTargetStatus(_ status: TxdrDisplayTargetStatus) {
+        activeDisplayTarget = status
+        displayPickerState?.active = status
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        if waitingForDisplaySnapshot {
+            waitingForDisplaySnapshot = false
+            updateInputForwarding()
+        }
+        guard status.requestID != 0, status.requestID == pendingDisplayRequest else { return }
+        displayRequestTimeout?.cancel()
+        pendingDisplayRequest = nil
+        displayPickerState?.pending = false
+        updateInputForwarding()
+        if status.result == .active {
+            displayPickerController?.dismiss(animated: true)
+        } else {
+            displayPickerState?.error = status.result
+        }
     }
 
     private func showConnectionPreferences() {
@@ -800,7 +969,16 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private func endStream() {
         telemetry.connected = false
         hostSupportsVirtualKeyboard = false
+        hostSupportsDisplayTargets = false
+        hostSupportsInputText = false
         keyboardHostLocked = false
+        closeDeviceKeyboard()
+        activeDisplayTarget = nil
+        waitingForDisplaySnapshot = false
+        pendingDisplayRequest = nil
+        displayRequestTimeout?.cancel()
+        displayPickerState?.pending = false
+        displayPickerState?.isConnected = false
         wirelessContentSize = nil
         view.setNeedsLayout()
         idleCard.isHidden = false
@@ -894,6 +1072,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.telemetry.transportLabel = self.transportLabel(ack.transportActive)
                 self.activeTransport = ack.transportActive
                 self.hostSupportsVirtualKeyboard = ack.supportsVirtualKeyboard
+                self.hostSupportsDisplayTargets = ack.supportsDisplayTargets
+                self.hostSupportsInputText = ack.supportsInputText
                 self.updateVirtualKeyboard()
                 if ack.transportActive >= 3 && ack.streamWidth > 0 && ack.streamHeight > 0 {
                     self.wirelessContentSize = CGSize(width: CGFloat(ack.streamWidth), height: CGFloat(ack.streamHeight))
@@ -905,6 +1085,25 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 let maxFps = ack.transportActive >= 3 ? min(limit, Float(ack.refreshHz)) : limit
                 self.displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: maxFps, maximum: maxFps, preferred: maxFps)
                 self.telemetry.targetBitrateMbps = Double(ack.targetBitrateKbps) / 1000.0
+            }
+        }
+
+        server.onDisplayTargets = { [weak self] targets in
+            DispatchQueue.main.async {
+                self?.displayPickerState?.targets = targets
+            }
+        }
+
+        server.onDisplayTargetStatus = { [weak self] status in
+            DispatchQueue.main.async {
+                self?.handleDisplayTargetStatus(status)
+            }
+        }
+
+        server.onVideoSourceChanged = { [weak self] in
+            self?.decodeQueue.async { [weak self] in
+                self?.decoder.reset()
+                self?.renderer?.reset()
             }
         }
 
@@ -985,6 +1184,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 guard let self else { return }
                 if state == .pcLockedOrSleep || state == .active {
                     self.keyboardHostLocked = state == .pcLockedOrSleep
+                    if self.keyboardHostLocked { self.closeDeviceKeyboard() }
                     self.updateVirtualKeyboard()
                 }
                 if state == .pcLockedOrSleep || state == .idleOledBlack {

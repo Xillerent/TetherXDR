@@ -9,6 +9,26 @@ struct VirtualKeyboardButton: Identifiable, Codable, Equatable {
     var y: Double
     var size: Double
     var customLabel: String? = nil
+    /// Independent transform scales. Missing values preserve older square buttons.
+    var widthScale: Double = 1
+    var heightScale: Double = 1
+    /// Per-button corner radius in points; 14 preserves the original appearance.
+    var cornerRadius: Double = 14
+
+    private enum CodingKeys: String, CodingKey { case id, usages, x, y, size, customLabel, widthScale, heightScale, cornerRadius }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        usages = try values.decode([UInt8].self, forKey: .usages)
+        x = try values.decode(Double.self, forKey: .x)
+        y = try values.decode(Double.self, forKey: .y)
+        size = try values.decode(Double.self, forKey: .size)
+        customLabel = try values.decodeIfPresent(String.self, forKey: .customLabel)
+        widthScale = try values.decodeIfPresent(Double.self, forKey: .widthScale) ?? 1
+        heightScale = try values.decodeIfPresent(Double.self, forKey: .heightScale) ?? 1
+        cornerRadius = try values.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? 14
+    }
 
     func title(chinese: Bool) -> String {
         if let customLabel, !customLabel.isEmpty { return customLabel }
@@ -55,6 +75,12 @@ struct VirtualKeyboardLayout: Codable, Equatable {
                 b.x = min(1, max(0, b.x)); b.y = min(1, max(0, b.y))
                 b.size = min(VirtualKeyboardButtonMetrics.sizeRange.upperBound,
                              max(VirtualKeyboardButtonMetrics.sizeRange.lowerBound, b.size))
+                b.widthScale = min(VirtualKeyboardButtonMetrics.transformScaleRange.upperBound,
+                                   max(VirtualKeyboardButtonMetrics.transformScaleRange.lowerBound, b.widthScale.isFinite ? b.widthScale : 1))
+                b.heightScale = min(VirtualKeyboardButtonMetrics.transformScaleRange.upperBound,
+                                    max(VirtualKeyboardButtonMetrics.transformScaleRange.lowerBound, b.heightScale.isFinite ? b.heightScale : 1))
+                b.cornerRadius = min(VirtualKeyboardButtonMetrics.cornerRadiusRange.upperBound,
+                                     max(VirtualKeyboardButtonMetrics.cornerRadiusRange.lowerBound, b.cornerRadius.isFinite ? b.cornerRadius : 14))
                 return b
             }
         return copy
@@ -64,6 +90,8 @@ struct VirtualKeyboardLayout: Codable, Equatable {
 enum VirtualKeyboardButtonMetrics {
     static let sizeRange: ClosedRange<Double> = 44...160
     static let defaultSize = 64.0
+    static let transformScaleRange: ClosedRange<Double> = 0.6...3.0
+    static let cornerRadiusRange: ClosedRange<Double> = 0...80
 }
 
 /// USB HID Usage Tables, Keyboard/Keypad page (0x07), in ANSI TKL physical order.

@@ -24,7 +24,7 @@ struct VirtualKeyboardSettingsView: View {
                                 .font(.title3).foregroundStyle(.tint)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(button.title(chinese: chinese)).font(.headline)
-                                Text(chinese ? "尺寸 \(Int(button.size)) pt" : "Size \(Int(button.size)) pt")
+                                Text(chinese ? "\(Int(button.size * button.widthScale)) × \(Int(button.size * button.heightScale)) pt · 圆角 \(Int(button.cornerRadius))" : "\(Int(button.size * button.widthScale)) × \(Int(button.size * button.heightScale)) pt · Radius \(Int(button.cornerRadius))")
                                     .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
@@ -77,6 +77,7 @@ struct VirtualKeyboardButtonEditor: View {
     @State private var selected: Set<UInt8> = []
     @State private var selectionMode: SelectionMode = .single
     @State private var size: Double = VirtualKeyboardButtonMetrics.defaultSize
+    @State private var cornerRadius: Double = 14
     @State private var label = ""
     @State private var initialized = false
 
@@ -119,6 +120,12 @@ struct VirtualKeyboardButtonEditor: View {
                             Text("\(Int(size)) pt").monospacedDigit().foregroundStyle(.secondary)
                         }
                         Slider(value: $size, in: VirtualKeyboardButtonMetrics.sizeRange, step: 4)
+                        HStack {
+                            Label(chinese ? "圆角" : "Corner Radius", systemImage: "square.cornerrounding")
+                            Spacer()
+                            Text("\(Int(cornerRadius)) pt · \(chinese ? "已选按键" : "Selected key")").monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        Slider(value: $cornerRadius, in: VirtualKeyboardButtonMetrics.cornerRadiusRange, step: 2)
                         TextField(chinese ? "自定义标题（可选）" : "Custom Label (Optional)", text: $label)
                             .textFieldStyle(.roundedBorder)
                     }
@@ -216,7 +223,7 @@ struct VirtualKeyboardButtonEditor: View {
         guard !initialized else { return }; initialized = true
         if let index = editingIndex {
             let button = layout.buttons[index]
-            selected = Set(button.usages); size = button.size; label = button.customLabel ?? ""
+            selected = Set(button.usages); size = button.size; cornerRadius = button.cornerRadius; label = button.customLabel ?? ""
             selectionMode = button.usages.count > 1 ? .chord : .single
         }
     }
@@ -227,12 +234,12 @@ struct VirtualKeyboardButtonEditor: View {
         var revised = layout
         if let index = editingIndex {
             var button = revised.buttons[index]
-            button.usages = usages; button.size = size; button.customLabel = label.isEmpty ? nil : label
+            button.usages = usages; button.size = size; button.cornerRadius = cornerRadius; button.customLabel = label.isEmpty ? nil : label
             revised.buttons[index] = button
         } else {
             let position = revised.nextButtonPosition()
             revised.buttons.append(VirtualKeyboardButton(usages: usages,
-                x: position.x, y: position.y, size: size,
+                x: position.x, y: position.y, size: size, cornerRadius: cornerRadius,
                 customLabel: label.isEmpty ? nil : label))
             revised.isEnabled = true
         }

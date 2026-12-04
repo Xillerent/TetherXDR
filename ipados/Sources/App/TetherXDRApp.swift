@@ -10,6 +10,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard let windowScene = scene as? UIWindowScene else { return }
         let win = UIWindow(windowScene: windowScene)
         win.rootViewController = DisplayViewController()
+        XDRAppAppearance.load().apply(to: win)
         self.window = win
         win.makeKeyAndVisible()
     }

@@ -1,0 +1,47 @@
+import Foundation
+
+@main
+struct DisplayTargetProtocolTests {
+    static func main() {
+        let id = #"\\.\DISPLAY1"#
+        var target = Data()
+        target.appendLE(UInt16(1))
+        appendString(id, size: 32, to: &target)
+        appendString("主屏幕", size: 96, to: &target)
+        for value in [UInt16(2560), 1440, 125, 120] { target.appendLE(value) }
+        target.append(3)
+        let descriptors = TxdrDisplayTarget.decodeList(target)!
+        precondition(descriptors.count == 1)
+        precondition(descriptors[0].id == id && descriptors[0].name == "主屏幕")
+        precondition(descriptors[0].scale == 125 && descriptors[0].isPrimary && descriptors[0].isHDR)
+        precondition(TxdrDisplayTarget.decodeList(target.dropLast()) == nil)
+
+        let selection = TxdrDisplaySelection(id: id, width: 1920, height: 1080, scale: 150)
+        let request = selection.encode(requestID: 7)
+        precondition(request.count == 42)
+        precondition(request.readLE(UInt32.self, at: 0) == 7)
+        precondition(request.readLE(UInt16.self, at: 36) == 1920)
+        precondition(request.readLE(UInt16.self, at: 40) == 150)
+
+        var reply = Data()
+        reply.appendLE(UInt32(7))
+        appendString(id, size: 32, to: &reply)
+        for value in [UInt16(2560), 1440, 1920, 1080, 150] { reply.appendLE(value) }
+        reply.append(0)
+        let status = TxdrDisplayTargetStatus(data: reply)!
+        precondition(status.selection == selection && status.result == .active)
+        let size = status.presentationSize(in: CGSize(width: 1210, height: 834), nativeScale: 2)
+        precondition(size == CGSize(width: 640, height: 360))
+        let smaller = status.presentationSize(in: CGSize(width: 300, height: 120), nativeScale: 2)!
+        precondition(abs(smaller.height - 120) < 0.01)
+        precondition(abs(smaller.width / smaller.height - 16.0 / 9.0) < 0.001)
+        print("Display target wire format and aspect fit passed")
+    }
+
+    private static func appendString(_ string: String, size: Int, to data: inout Data) {
+        let bytes = Array(string.utf8)
+        precondition(bytes.count < size)
+        data.append(contentsOf: bytes)
+        data.append(contentsOf: repeatElement(UInt8(0), count: size - bytes.count))
+    }
+}

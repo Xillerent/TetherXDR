@@ -12,6 +12,7 @@ private enum VirtualKeyboardMappingTests {
         testChordValidation()
         testSeparateDefaultPositions()
         try testPersistence()
+        try testLegacyLayoutDecoding()
         testSanitization()
         print("Virtual keyboard mapping tests passed")
     }
@@ -81,5 +82,14 @@ private enum VirtualKeyboardMappingTests {
         require(clean.buttons.count == 1, "Invalid chord should be removed")
         require(clean.buttons[0].x == 0 && clean.buttons[0].y == 1, "Positions should clamp to normalized bounds")
         require(clean.buttons[0].size == VirtualKeyboardButtonMetrics.sizeRange.lowerBound, "Button size should clamp to minimum")
+    }
+
+    private static func testLegacyLayoutDecoding() throws {
+        let data = #"{"isEnabled":true,"buttons":[{"id":"00000000-0000-0000-0000-000000000001","usages":[224,30],"x":0.25,"y":0.75,"size":72}]}"#.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(VirtualKeyboardLayout.self, from: data)
+        let button = decoded.buttons[0]
+        require(button.x == 0.25 && button.y == 0.75 && button.size == 72, "Older saved geometry must remain unchanged")
+        require(button.widthScale == 1 && button.heightScale == 1 && button.cornerRadius == 14,
+                "Older layouts should decode as square keys with the previous radius")
     }
 }

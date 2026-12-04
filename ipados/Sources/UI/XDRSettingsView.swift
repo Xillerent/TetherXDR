@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct XDRSettingsValues: Equatable {
+    var appearance: XDRAppAppearance
     var followsSystemGlass: Bool
     var glassTransparency: Float
     var hudVisible: Bool
@@ -30,6 +31,15 @@ struct XDRSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section(text("外观", "Appearance")) {
+                    Picker(text("外观", "Appearance"), selection: $values.appearance) {
+                        ForEach(XDRAppAppearance.allCases) { appearance in
+                            Text(appearance.title(chinese: chinese)).tag(appearance)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
                 Section("Liquid Glass") {
                     option("跟随系统", "Follow System", isOn: $values.followsSystemGlass)
                     VStack(alignment: .leading, spacing: 12) {

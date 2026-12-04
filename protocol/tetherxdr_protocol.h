@@ -28,6 +28,12 @@ enum class PacketType : uint16_t {
     InputTouch    = 0x0031, // Client -> Host multi-touch batch
     InputReset    = 0x0032, // Client -> Host empty packet to recreate pen/touch devices
     InputKeyboard = 0x0033, // Client -> Host ordered HELD keyboard HID usages, empty releases all
+    DisplayTargetsRequest = 0x0034,
+    DisplayTargets = 0x0035,
+    SelectDisplayTarget = 0x0036,
+    DisplayTargetStatus = 0x0037,
+    InputText = 0x0038,
+    InputTextResult = 0x0039,
 
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
     SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
@@ -84,6 +90,10 @@ enum class DisplayPowerState : uint8_t {
 
 static constexpr uint8_t kHelloAckFlagHostDisconnect = 1u << 0; // HelloAckPayload.reserved0
 static constexpr uint8_t kHelloAckFlagVirtualKeyboard = 1u << 1;
+static constexpr uint8_t kHelloAckFlagDisplayTargets = 1u << 2;
+static constexpr uint8_t kHelloAckFlagInputText = 1u << 3;
+static constexpr size_t kMaxDisplayTargets = 32;
+static constexpr size_t kMaxInputTextBytes = 4096;
 static constexpr size_t kVirtualKeyboardKeyCount = 87;
 
 enum class PenEventState : uint16_t {
@@ -198,6 +208,48 @@ struct HelloAckPayload {
     uint64_t host_time_us;       // Host monotonic baseline for clock sync
 };
 static_assert(sizeof(HelloAckPayload) == 24, "HelloAckPayload must be 24 bytes");
+
+struct DisplayTargetsHeader {
+    uint16_t count;
+};
+
+struct DisplayTargetEntry {
+    char id[32];             // Connection-local device identifier, UTF-8
+    char name[96];           // Friendly display name, UTF-8
+    uint16_t width;
+    uint16_t height;
+    uint16_t scale;          // Windows DPI percentage
+    uint16_t refresh_hz;
+    uint8_t flags;           // bit 0: primary, bit 1: HDR
+};
+static_assert(sizeof(DisplayTargetEntry) == 137);
+
+struct SelectDisplayTargetPayload {
+    uint32_t request_id;
+    char id[32];             // Empty selects the XDR virtual display
+    uint16_t output_width;   // Zero with output_height uses the desktop's current size
+    uint16_t output_height;
+    uint16_t scale;          // Zero uses the desktop's current DPI percentage
+};
+static_assert(sizeof(SelectDisplayTargetPayload) == 42);
+
+struct DisplayTargetStatusPayload {
+    uint32_t request_id;     // Zero for unsolicited current state
+    char active_id[32];      // Empty for the XDR virtual display
+    uint16_t source_width;
+    uint16_t source_height;
+    uint16_t output_width;
+    uint16_t output_height;
+    uint16_t scale;
+    uint8_t status;          // 0 active, 1 invalid, 2 failed/reverted, 3 busy
+};
+static_assert(sizeof(DisplayTargetStatusPayload) == 47);
+
+struct InputTextResultPayload {
+    uint64_t request_seq_id;
+    uint8_t status;          // 0 accepted by Windows, 1 rejected
+};
+static_assert(sizeof(InputTextResultPayload) == 9);
 
 struct WirelessProfilePayload {
     uint16_t width = 1920;

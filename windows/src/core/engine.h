@@ -6,6 +6,7 @@
 #include "encode/nvenc_encoder.h"
 #include "transport/wired_transport.h"
 #include "input/input_injector.h"
+#include "input/virtual_keyboard.h"
 #include "audio/wasapi_capture.h"
 
 #include <atomic>
@@ -36,6 +37,8 @@ private:
     void MainLoop();
     void HandleIncomingPacket(const PacketHeader& hdr, const std::vector<uint8_t>& payload);
     void HandleClientDisconnected();
+    void ReleaseVirtualKeyboard();
+    void PumpVirtualKeyboard(uint64_t nowUs);
     enum class SetupResult : uint32_t { Ready, Display, Capture, Encoder };
     SetupResult StartStreamingPipeline(const AppConfig& cfg, bool reuseDisplay);
     void StopStreamingPipeline();
@@ -56,6 +59,10 @@ private:
     DualNvEncEngine encoder_;
     WiredTransport transport_;
     InputInjector input_;
+    VirtualKeyboard keyboard_;
+    // Serializes stream eligibility with keyboard state updates and lifecycle cleanup.
+    std::mutex keyboard_mu_;
+    uint64_t last_keyboard_packet_us_ = 0;
     WasapiLoopbackCapture audio_;
 
     std::atomic<bool> running_{false};

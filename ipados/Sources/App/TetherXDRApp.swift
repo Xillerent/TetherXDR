@@ -20,6 +20,14 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         display.resumeListener()
     }
 
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        (window?.rootViewController as? DisplayViewController)?.setVirtualKeyboardSceneActive(true)
+    }
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        (window?.rootViewController as? DisplayViewController)?.setVirtualKeyboardSceneActive(false)
+    }
+
     func sceneDidEnterBackground(_ scene: UIScene) {
         (window?.rootViewController as? DisplayViewController)?.suspendListener()
     }

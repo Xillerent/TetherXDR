@@ -27,6 +27,7 @@ enum class PacketType : uint16_t {
     InputPen      = 0x0030, // Client -> Host Apple Pencil Pro 240Hz event
     InputTouch    = 0x0031, // Client -> Host multi-touch batch
     InputReset    = 0x0032, // Client -> Host empty packet to recreate pen/touch devices
+    InputKeyboard = 0x0033, // Client -> Host ordered HELD keyboard HID usages, empty releases all
 
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
     SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
@@ -82,6 +83,8 @@ enum class DisplayPowerState : uint8_t {
 };
 
 static constexpr uint8_t kHelloAckFlagHostDisconnect = 1u << 0; // HelloAckPayload.reserved0
+static constexpr uint8_t kHelloAckFlagVirtualKeyboard = 1u << 1;
+static constexpr size_t kVirtualKeyboardKeyCount = 87;
 
 enum class PenEventState : uint16_t {
     Hover  = 0,

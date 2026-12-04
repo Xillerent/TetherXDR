@@ -28,6 +28,9 @@ final class WiredStreamServer {
     private var pendingDisconnect: ((DisconnectResult) -> Void)?
     private var disconnectTimeout: DispatchWorkItem?
     private var hostSupportsManualDisconnect: Bool?
+    private var hostSupportsVirtualKeyboard = false
+    private var heldKeyboardUsages: [UInt8] = []
+    private var keyboardHeartbeat: DispatchSourceTimer?
     private var usbPairingCallback: ((WirelessPairingDetails?) -> Void)?
     private var usbPairingTimeout: DispatchWorkItem?
     private var isUsbSession = false
@@ -143,6 +146,8 @@ final class WiredStreamServer {
     }
 
     private func closeActiveConnection() {
+        clearKeyboardState()
+        hostSupportsVirtualKeyboard = false
         finishUsbPairing(nil)
         isUsbSession = false
         videoReceiveBudget.endConnection(activeGeneration)
@@ -218,6 +223,7 @@ final class WiredStreamServer {
         queue.async { [weak self] in
             guard let self else { completion(); return }
             self.backgrounded = true
+            self.clearKeyboardState()
             self.closeListener()
             self.stopWirelessAttempts()
             guard let conn = self.activeConnection, self.canSendPackets else {
@@ -400,6 +406,42 @@ final class WiredStreamServer {
         sendPacket(type: .inputReset, payload: Data())
     }
 
+    func sendKeyboardState(_ usages: [UInt8]) {
+        guard usages.count <= TxdrProtocol.virtualKeyboardKeyCount else { return }
+        queue.async { [weak self] in
+            guard let self, self.hostSupportsVirtualKeyboard, !self.backgrounded,
+                  self.pendingDisconnect == nil, self.canSendPackets, let conn = self.activeConnection,
+                  usages != self.heldKeyboardUsages else { return }
+
+            self.heldKeyboardUsages = usages
+            self.sendWirePacket(type: .inputKeyboard, payload: Data(usages), on: conn)
+            if usages.isEmpty {
+                self.clearKeyboardState()
+            } else if self.keyboardHeartbeat == nil {
+                self.startKeyboardHeartbeat(on: conn)
+            }
+        }
+    }
+
+    private func startKeyboardHeartbeat(on connection: NWConnection) {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
+        timer.setEventHandler { [weak self, weak connection] in
+            guard let self, let connection, self.activeConnection === connection,
+                  self.canSendPackets, !self.backgrounded, self.pendingDisconnect == nil,
+                  !self.heldKeyboardUsages.isEmpty else { return }
+            self.sendWirePacket(type: .inputKeyboard, payload: Data(self.heldKeyboardUsages), on: connection)
+        }
+        keyboardHeartbeat = timer
+        timer.activate()
+    }
+
+    private func clearKeyboardState() {
+        keyboardHeartbeat?.cancel()
+        keyboardHeartbeat = nil
+        heldKeyboardUsages.removeAll()
+    }
+
     func sendPenEvent(_ ev: TxdrPenEvent) {
         sendPacket(type: .inputPen, payload: ev.encode())
     }
@@ -533,6 +575,7 @@ final class WiredStreamServer {
             if let ack = TxdrHelloAck(data: payload) {
                 isUsbSession = ack.transportActive == 1 && wirelessCrypto == nil
                 hostSupportsManualDisconnect = ack.supportsManualDisconnect
+                hostSupportsVirtualKeyboard = ack.supportsVirtualKeyboard
                 clockOffsetUs = Int64(recvUs) - Int64(ack.hostTimeUs)
                 hasClockSync = true
                 onConnectionStateChanged?(true, "Connected")

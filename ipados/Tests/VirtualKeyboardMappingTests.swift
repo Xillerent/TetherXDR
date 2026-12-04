@@ -1,0 +1,72 @@
+import Foundation
+
+private func require(_ condition: @autoclosure () -> Bool, _ message: String) {
+    guard condition() else { fatalError(message) }
+}
+
+@main
+private enum VirtualKeyboardMappingTests {
+    static func main() throws {
+        testANSI87KeyModelHasUniqueSupportedUsages()
+        testKeyGeometryIsOrdered()
+        testChordValidation()
+        try testPersistence()
+        testSanitization()
+        print("Virtual keyboard mapping tests passed")
+    }
+
+    private static func testANSI87KeyModelHasUniqueSupportedUsages() {
+        let keys = VirtualKeyboardKey.ansiTKL
+        require(keys.count == 87, "ANSI TKL model should contain 87 keys")
+        require(Set(keys.map(\.usage)).count == 87, "ANSI TKL usages should be unique")
+        require(keys.contains { $0.label == "Ins" } && keys.contains { $0.label == "PgDn" }, "Navigation block should be present")
+        require(keys.contains { $0.label == "↑" } && keys.contains { $0.label == "←" }, "Arrow cluster should be present")
+        require(keys.contains { $0.usage == 0xE7 }, "Standard right Win should replace hardware-specific Fn")
+    }
+
+    private static func testKeyGeometryIsOrdered() {
+        let keys = VirtualKeyboardKey.ansiTKL
+        require(keys.allSatisfy { $0.x.isFinite && $0.x >= 0 && $0.width > 0 && $0.y >= 0 && $0.y <= 5 }, "Key geometry should be finite and nonnegative")
+        require(Set(keys.map { Int($0.y) }) == Set(0...5), "Six physical rows should be modeled")
+        for row in 0...5 {
+            let xs = keys.filter { Int($0.y) == row }.map(\.x)
+            require(xs == xs.sorted(), "Physical row \(row) should stay ordered")
+        }
+        let up = keys.first { $0.label == "↑" }!
+        let down = keys.first { $0.label == "↓" }!
+        require(abs(up.x + up.width / 2 - (down.x + down.width / 2)) < 0.01,
+                "Up arrow should sit directly above down arrow")
+        let widest = keys.map { $0.x + $0.width }.max()!
+        require(widest < 24, "Keyboard canvas should have a bounded TKL width")
+    }
+
+    private static func testChordValidation() {
+        require(VirtualKeyboardKey.isValidChord([0xE0, 0xE2, 0x1E]), "Ctrl+Alt+1 should be valid")
+        require(VirtualKeyboardKey.isValidChord([0xE5, 0x04]), "Right Shift+A should be valid")
+        require(!VirtualKeyboardKey.isValidChord([]), "Empty chord should be invalid")
+        require(!VirtualKeyboardKey.isValidChord([0x1E, 0xE0]), "Modifier must precede key")
+        require(!VirtualKeyboardKey.isValidChord([0xE0, 0xE0, 0x1E]), "Duplicate usage should be invalid")
+        require(!VirtualKeyboardKey.isValidChord([0xFF]), "Unsupported usage should be invalid")
+    }
+
+    private static func testPersistence() throws {
+        let store = UserDefaults(suiteName: "VirtualKeyboardMappingTests")!
+        store.removePersistentDomain(forName: "VirtualKeyboardMappingTests")
+        let button = VirtualKeyboardButton(usages: [0xE0, 0x1E], x: 0.4, y: 0.7, size: 72, customLabel: "Ctrl+1")
+        let layout = VirtualKeyboardLayout(isEnabled: true, buttons: [button])
+        layout.save(to: store)
+        let decoded = VirtualKeyboardLayout.load(from: store)
+        require(decoded == layout, "Saved layout should decode identically")
+        require(decoded.buttons.first?.id == button.id, "Button identity should persist")
+        store.removePersistentDomain(forName: "VirtualKeyboardMappingTests")
+    }
+
+    private static func testSanitization() {
+        let bad = VirtualKeyboardButton(usages: [0x1E, 0xE0], x: -0.2, y: 1.4, size: 12)
+        let good = VirtualKeyboardButton(usages: [0xE0, 0x1E], x: -0.2, y: 1.4, size: 12)
+        let clean = VirtualKeyboardLayout(isEnabled: true, buttons: [bad, good]).sanitized
+        require(clean.buttons.count == 1, "Invalid chord should be removed")
+        require(clean.buttons[0].x == 0 && clean.buttons[0].y == 1, "Positions should clamp to normalized bounds")
+        require(clean.buttons[0].size == VirtualKeyboardButtonMetrics.sizeRange.lowerBound, "Button size should clamp to minimum")
+    }
+}

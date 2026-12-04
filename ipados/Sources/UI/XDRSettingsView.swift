@@ -11,12 +11,14 @@ struct XDRSettingsValues: Equatable {
     var zbrushMaskEnabled: Bool
     var zBrushPressurePercent: Int
     var customGestureBindings: CustomGestureBindings
+    var virtualKeyboardLayout: VirtualKeyboardLayout
 }
 
 struct XDRSettingsView: View {
-    enum Action { case editHudPosition, requestKeyframe, switchLanguage, close }
+    enum Action { case editHudPosition, editKeyboardPosition, requestKeyframe, switchLanguage, close }
 
     let chinese: Bool
+    let keyboardNeedsHostUpdate: Bool
     @State var values: XDRSettingsValues
     @State private var globalPencilPressurePercent = GlobalPencilPressureSettings.load()
     let onChange: (XDRSettingsValues) -> Void
@@ -108,6 +110,30 @@ struct XDRSettingsView: View {
                 } footer: {
                     Text(text("在 ZBrush 按住 Ctrl 再落笔可画遮罩。这段拖动使用鼠标兼容输入。",
                               "Hold Ctrl before drawing a mask in ZBrush. Mask strokes use mouse compatibility input."))
+                }
+
+                Section {
+                    NavigationLink {
+                        Form {
+                            VirtualKeyboardSettingsView(layout: $values.virtualKeyboardLayout, chinese: chinese)
+                            if values.virtualKeyboardLayout.isEnabled && !values.virtualKeyboardLayout.buttons.isEmpty {
+                                Section {
+                                    rowButton("调整按键浮窗", "Arrange Floating Keys",
+                                              icon: "arrow.up.and.down.and.arrow.left.and.right", action: .editKeyboardPosition)
+                                } footer: {
+                                    Text(text("拖动浮窗移动，双指捏合调整大小。", "Drag to move a key. Pinch to resize it."))
+                                }
+                            }
+                        }
+                        .navigationTitle(text("虚拟键盘映射", "Virtual Keyboard Mapping"))
+                        .navigationBarTitleDisplayMode(.inline)
+                    } label: {
+                        Label(text("虚拟键盘映射", "Virtual Keyboard Mapping"), systemImage: "keyboard")
+                    }
+                } footer: {
+                    if keyboardNeedsHostUpdate {
+                        Text(text("请更新并连接支持虚拟键盘的 Windows 主机。", "Update your Windows host to use the virtual keyboard."))
+                    }
                 }
 
                 Section(text("通用", "General")) {

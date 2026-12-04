@@ -48,7 +48,7 @@ final class TelemetryState {
     var hasCanonicalVerdict = false
 }
 
-final class DisplayViewController: UIViewController {
+final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate {
     private let metalTouchView = DisplayMetalTouchView()
     private let renderer = MetalVideoRenderer()
     private let decoder = DualVideoDecoderCoordinator()
@@ -88,6 +88,11 @@ final class DisplayViewController: UIViewController {
         return TxdrPenModifierFlags.zBrushPressureRange.contains(saved)
             ? saved : TxdrPenModifierFlags.defaultZBrushPressurePercent
     }()
+    private var virtualKeyboardLayout = VirtualKeyboardLayout.load()
+    private var virtualKeyboardSceneActive = false
+    private var hostSupportsVirtualKeyboard = false
+    private var keyboardHostLocked = false
+    private var editingKeyboardPosition = false
     private var customGestureBindings = CustomGestureBindings.load()
     private var customGestureRecognizers: [CustomGestureID: UITapGestureRecognizer] = [:]
     private var manuallyDisconnected = UserDefaults.standard.bool(forKey: "TetherXDR.manuallyDisconnected")
@@ -100,6 +105,8 @@ final class DisplayViewController: UIViewController {
     private var isOledBlackActive: Bool = false
 
     // Overlay Views
+    private let keyboardOverlay = VirtualKeyboardOverlay(frame: .zero)
+    private let keyboardEditDone = UIButton(type: .system)
     private let idleCard = GlassSurfaceView(radius: 26)
     private let idleTitleLabel = UILabel()
     private let idleSubLabel = UILabel()
@@ -133,6 +140,7 @@ final class DisplayViewController: UIViewController {
 
         setupMetalView()
         setupOverlays()
+        setupVirtualKeyboard()
         setupBindings()
         startDisplayLink()
         startHudTimer()
@@ -150,6 +158,7 @@ final class DisplayViewController: UIViewController {
     }
 
     func suspendListener() {
+        setVirtualKeyboardSceneActive(false)
         metalTouchView.setInputCaptureEnabled(false)
         displayLink?.isPaused = true
         guard !manuallyDisconnected || awaitingDisconnect else { return }
@@ -209,6 +218,7 @@ final class DisplayViewController: UIViewController {
             tap.numberOfTouchesRequired = gesture.touchCount
             tap.numberOfTapsRequired = 2
             tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            tap.delegate = self
             tap.cancelsTouchesInView = false
             tap.delaysTouchesBegan = false
             tap.delaysTouchesEnded = false
@@ -216,6 +226,74 @@ final class DisplayViewController: UIViewController {
             view.addGestureRecognizer(tap)
             customGestureRecognizers[gesture] = tap
         }
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard !editingKeyboardPosition else { return false }
+        guard let hitView = touch.view else { return true }
+        return hitView !== keyboardOverlay && !hitView.isDescendant(of: keyboardOverlay)
+    }
+
+    private func setupVirtualKeyboard() {
+        keyboardOverlay.frame = view.bounds
+        keyboardOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        keyboardOverlay.onKeysChanged = { [weak self] usages in
+            self?.server.sendKeyboardState(usages)
+            if !usages.isEmpty { self?.wakeFromOledBlack() }
+        }
+        keyboardOverlay.onLayoutChanged = { [weak self] layout in
+            self?.virtualKeyboardLayout = layout
+            layout.save()
+        }
+        view.insertSubview(keyboardOverlay, aboveSubview: metalTouchView)
+        keyboardOverlay.apply(layout: virtualKeyboardLayout, chinese: isChinese)
+
+        var configuration = UIButton.Configuration.filled()
+        configuration.cornerStyle = .capsule
+        configuration.title = isChinese ? "完成按键布局" : "Done Arranging Keys"
+        configuration.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 18, bottom: 12, trailing: 18)
+        keyboardEditDone.configuration = configuration
+        keyboardEditDone.translatesAutoresizingMaskIntoConstraints = false
+        keyboardEditDone.isHidden = true
+        keyboardEditDone.addTarget(self, action: #selector(finishEditingKeyboardPosition), for: .touchUpInside)
+        view.addSubview(keyboardEditDone)
+        NSLayoutConstraint.activate([
+            keyboardEditDone.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            keyboardEditDone.centerXAnchor.constraint(equalTo: view.centerXAnchor)
+        ])
+        updateVirtualKeyboard()
+    }
+
+    func setVirtualKeyboardSceneActive(_ active: Bool) {
+        virtualKeyboardSceneActive = active
+        if isViewLoaded { updateVirtualKeyboard() }
+    }
+
+    private func updateVirtualKeyboard() {
+        let canSend = virtualKeyboardSceneActive && hostSupportsVirtualKeyboard && !keyboardHostLocked &&
+            telemetry.connected && inputCaptureEnabled && !manuallyDisconnected &&
+            !editingHudPosition && !editingKeyboardPosition
+        keyboardOverlay.setInputEnabled(canSend)
+        keyboardOverlay.isHidden = !virtualKeyboardLayout.isEnabled || (!canSend && !editingKeyboardPosition)
+    }
+
+    private func editKeyboardPosition() {
+        guard virtualKeyboardLayout.isEnabled, !virtualKeyboardLayout.buttons.isEmpty else { return }
+        editingKeyboardPosition = true
+        keyboardEditDone.configuration?.title = isChinese ? "完成按键布局" : "Done Arranging Keys"
+        keyboardEditDone.isHidden = false
+        view.bringSubviewToFront(keyboardOverlay)
+        view.bringSubviewToFront(keyboardEditDone)
+        keyboardOverlay.setEditing(true)
+        updateInputForwarding()
+    }
+
+    @objc private func finishEditingKeyboardPosition() {
+        editingKeyboardPosition = false
+        keyboardEditDone.isHidden = true
+        keyboardOverlay.setEditing(false)
+        view.insertSubview(keyboardOverlay, aboveSubview: metalTouchView)
+        updateInputForwarding()
     }
 
     private func setupOverlays() {
@@ -409,7 +487,8 @@ final class DisplayViewController: UIViewController {
 
     private func updateInputForwarding() {
         metalTouchView.setInputCaptureEnabled(inputCaptureEnabled && telemetry.connected &&
-                                             !manuallyDisconnected && !editingHudPosition)
+                                             !manuallyDisconnected && !editingHudPosition && !editingKeyboardPosition)
+        updateVirtualKeyboard()
     }
 
     private func resetInputForwarding() {
@@ -450,6 +529,7 @@ final class DisplayViewController: UIViewController {
     }
 
     private func showSettings() {
+        keyboardOverlay.releaseAll()
         let values = XDRSettingsValues(followsSystemGlass: followsSystemGlass,
                                        glassTransparency: glassTransparency,
                                        hudVisible: hudVisible,
@@ -459,20 +539,26 @@ final class DisplayViewController: UIViewController {
                                        palmRejectionEnabled: metalTouchView.palmRejectionEnabled,
                                        zbrushMaskEnabled: zbrushMaskEnabled,
                                        zBrushPressurePercent: zBrushPressurePercent,
-                                       customGestureBindings: customGestureBindings)
-        let form = XDRSettingsView(chinese: isChinese, values: values, onChange: { [weak self] latest in
+                                       customGestureBindings: customGestureBindings,
+                                       virtualKeyboardLayout: virtualKeyboardLayout)
+        let form = XDRSettingsView(chinese: isChinese,
+                                   keyboardNeedsHostUpdate: telemetry.connected && !hostSupportsVirtualKeyboard,
+                                   values: values, onChange: { [weak self] latest in
             self?.applySettings(latest)
         }, onAction: { [weak self] action in
             guard let self else { return }
             switch action {
             case .editHudPosition:
                 self.dismiss(animated: true) { [weak self] in self?.editHudPosition() }
+            case .editKeyboardPosition:
+                self.dismiss(animated: true) { [weak self] in self?.editKeyboardPosition() }
             case .requestKeyframe:
                 self.server.sendKeyframeRequest()
             case .switchLanguage:
                 self.isChinese.toggle()
                 UserDefaults.standard.set(self.isChinese, forKey: "TetherXDR.isChinese")
                 self.refreshLocalizedTexts()
+                self.keyboardOverlay.apply(layout: self.virtualKeyboardLayout, chinese: self.isChinese)
                 self.dismiss(animated: true)
             case .close:
                 self.dismiss(animated: true)
@@ -486,6 +572,12 @@ final class DisplayViewController: UIViewController {
 
     private func applySettings(_ values: XDRSettingsValues) {
         let defaults = UserDefaults.standard
+        if virtualKeyboardLayout != values.virtualKeyboardLayout {
+            virtualKeyboardLayout = values.virtualKeyboardLayout
+            virtualKeyboardLayout.save()
+            keyboardOverlay.apply(layout: virtualKeyboardLayout, chinese: isChinese)
+            updateVirtualKeyboard()
+        }
         if customGestureBindings != values.customGestureBindings {
             customGestureBindings = values.customGestureBindings
             customGestureBindings.save(to: defaults)
@@ -552,7 +644,8 @@ final class DisplayViewController: UIViewController {
     }
 
     @objc private func showXDRMenu() {
-        guard !editingHudPosition, presentedViewController == nil else { return }
+        guard !editingHudPosition, !editingKeyboardPosition, presentedViewController == nil else { return }
+        keyboardOverlay.releaseAll()
         typealias Item = XDRMenuController.Item
         let appInfo = Item(title: isChinese ? "软件信息" : "About TetherXDR", icon: "info.circle") { [weak self] in
             self?.showAppInformation()
@@ -685,6 +778,8 @@ final class DisplayViewController: UIViewController {
 
     private func endStream() {
         telemetry.connected = false
+        hostSupportsVirtualKeyboard = false
+        keyboardHostLocked = false
         wirelessContentSize = nil
         view.setNeedsLayout()
         idleCard.isHidden = false
@@ -777,6 +872,8 @@ final class DisplayViewController: UIViewController {
                 self.telemetry.colorSpace = ack.colorSpace
                 self.telemetry.transportLabel = self.transportLabel(ack.transportActive)
                 self.activeTransport = ack.transportActive
+                self.hostSupportsVirtualKeyboard = ack.supportsVirtualKeyboard
+                self.updateVirtualKeyboard()
                 if ack.transportActive >= 3 && ack.streamWidth > 0 && ack.streamHeight > 0 {
                     self.wirelessContentSize = CGSize(width: CGFloat(ack.streamWidth), height: CGFloat(ack.streamHeight))
                 } else {
@@ -865,6 +962,10 @@ final class DisplayViewController: UIViewController {
         server.onDisplayState = { [weak self] state in
             DispatchQueue.main.async {
                 guard let self else { return }
+                if state == .pcLockedOrSleep || state == .active {
+                    self.keyboardHostLocked = state == .pcLockedOrSleep
+                    self.updateVirtualKeyboard()
+                }
                 if state == .pcLockedOrSleep || state == .idleOledBlack {
                     if self.oledProtectEnabled {
                         self.isOledBlackActive = true

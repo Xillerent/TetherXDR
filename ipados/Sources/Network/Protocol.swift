@@ -20,6 +20,7 @@ enum TxdrProtocol {
     static let touchBatchHeaderSize = 4
     static let touchPointSize = 28
     static let clientStatsSize = 45
+    static let virtualKeyboardKeyCount = 87
     static let displayStateSize = 8
     static let linkDiagnosticsSize = 32
 }
@@ -36,6 +37,7 @@ enum TxdrPacketType: UInt16 {
     case inputPen     = 0x0030
     case inputTouch   = 0x0031
     case inputReset   = 0x0032
+    case inputKeyboard = 0x0033
     case clientStats  = 0x0040
     case setupStatus = 0x0052
     case clientBackground = 0x0053
@@ -160,6 +162,7 @@ struct TxdrHelloAck {
     var audioEnabled: Bool
     var transportActive: UInt8
     var supportsManualDisconnect: Bool
+    var supportsVirtualKeyboard: Bool
     var targetBitrateKbps: UInt32
     var hostTimeUs: UInt64
 
@@ -173,7 +176,9 @@ struct TxdrHelloAck {
         self.colorSpace = TxdrColorSpace(rawValue: data[data.startIndex + 8]) ?? .displayP3Sdr
         self.audioEnabled = data[data.startIndex + 9] != 0
         self.transportActive = data[data.startIndex + 10]
-        self.supportsManualDisconnect = data[data.startIndex + 11] & 1 != 0
+        let features = data[data.startIndex + 11]
+        self.supportsManualDisconnect = features & 1 != 0
+        self.supportsVirtualKeyboard = features & 2 != 0
         self.targetBitrateKbps = data.readLE(UInt32.self, at: 12)
         self.hostTimeUs = data.readLE(UInt64.self, at: 16)
     }

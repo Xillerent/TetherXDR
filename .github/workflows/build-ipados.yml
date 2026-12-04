@@ -37,6 +37,15 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
+      - name: Test ANSI keyboard mapping and persistence
+        working-directory: ipados
+        run: |
+          swiftc -swift-version 5 \
+            Sources/UI/VirtualKeyboardMapping.swift \
+            Tests/VirtualKeyboardMappingTests.swift \
+            -o "$RUNNER_TEMP/virtual-keyboard-tests"
+          "$RUNNER_TEMP/virtual-keyboard-tests"
+
       - name: Test customizable gesture bindings
         working-directory: ipados
         run: |

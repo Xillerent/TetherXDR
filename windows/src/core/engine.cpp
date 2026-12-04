@@ -114,6 +114,7 @@ void TetherEngine::Stop() {
     transport_.StopWireless();
     StopStreamingPipeline();
     input_.Shutdown();
+    ReleaseVirtualKeyboard();
     vdd_.DeactivateVirtualDisplay();
     if (GetConfig().auto_vdd_manage) vdd_.EnsureVirtualDisplayDetached();
 }
@@ -162,7 +163,10 @@ void TetherEngine::ForceReconnect() {
 
 void TetherEngine::NotifyPowerEvent(bool isSuspendingOrLocked) {
     suspended_or_locked_.store(isSuspendingOrLocked);
-    if (isSuspendingOrLocked) input_.ResetActivePointers();
+    if (isSuspendingOrLocked) {
+        input_.ResetActivePointers();
+        ReleaseVirtualKeyboard();
+    }
     if (transport_.IsConnected()) {
         DisplayStatePayload st{};
         st.state = static_cast<uint8_t>(isSuspendingOrLocked ? DisplayPowerState::PcLockedOrSleep : DisplayPowerState::Active);
@@ -184,6 +188,18 @@ LiveTelemetry TetherEngine::GetTelemetry() {
 
 void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vector<uint8_t>& payload) {
     auto type = static_cast<PacketType>(hdr.type);
+    if (type == PacketType::InputKeyboard) {
+        if (payload.size() > kVirtualKeyboardKeyCount) return;
+        std::lock_guard<std::mutex> lock(keyboard_mu_);
+        if (!input_target_ready_.load() || !transport_.IsConnected() || suspended_or_locked_.load()) return;
+        if (keyboard_.SetPressedKeys(payload)) {
+            last_keyboard_packet_us_ = payload.empty() ? 0 : MonotonicClock::NowMicros();
+        } else if (last_keyboard_packet_us_ == 0) {
+            // Bound cleanup even if Windows only accepted part of the first snapshot.
+            last_keyboard_packet_us_ = MonotonicClock::NowMicros();
+        }
+        return;
+    }
     const bool isInput = type == PacketType::InputPen || type == PacketType::InputTouch ||
                          type == PacketType::InputReset;
     if (isInput) {
@@ -270,6 +286,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     case PacketType::InputReset:
         if (payload.empty()) {
             input_.RecreateDevices();
+            ReleaseVirtualKeyboard();
             TXDR_LOG_INFO("Reset Windows pen and touch devices at iPad request.");
         }
         break;
@@ -365,10 +382,29 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     }
 }
 
+void TetherEngine::ReleaseVirtualKeyboard() {
+    std::lock_guard<std::mutex> lock(keyboard_mu_);
+    keyboard_.ReleaseAll();
+    last_keyboard_packet_us_ = 0;
+}
+
+void TetherEngine::PumpVirtualKeyboard(uint64_t nowUs) {
+    std::lock_guard<std::mutex> lock(keyboard_mu_);
+    if (last_keyboard_packet_us_ != 0 &&
+        (!input_target_ready_.load() || !transport_.IsConnected() || suspended_or_locked_.load() ||
+         (nowUs > last_keyboard_packet_us_ && nowUs - last_keyboard_packet_us_ >= 2000000ULL))) {
+        keyboard_.ReleaseAll();
+        last_keyboard_packet_us_ = 0;
+    }
+    // Also retries a key-up rejected while the desktop or foreground was changing.
+    keyboard_.Tick();
+}
+
 void TetherEngine::HandleClientDisconnected() {
     TXDR_LOG_INFO("iPad stream disconnected.");
     input_target_ready_.store(false);
     input_.ResetActivePointers();
+    ReleaseVirtualKeyboard();
     std::lock_guard<std::mutex> lk(tel_mu_);
     telemetry_.connected = false;
     telemetry_.status_text = "Waiting for iPad";
@@ -563,6 +599,7 @@ void TetherEngine::MainLoop() {
             // input first, then remove only the TetherXDR output via VddManager.
             input_target_ready_.store(false);
             input_.ResetActivePointers();
+            ReleaseVirtualKeyboard();
             lastFrame = {};
             StopStreamingPipeline();
             const bool restored = vdd_.DeactivateVirtualDisplay();
@@ -583,6 +620,7 @@ void TetherEngine::MainLoop() {
             continue;
         }
         const uint64_t pollTimeUs = MonotonicClock::NowMicros();
+        PumpVirtualKeyboard(pollTimeUs);
         if (displayHeld && (forcedReconnect || (displayReleaseUs != 0 && pollTimeUs >= displayReleaseUs))) {
             releaseDisplay();
         }
@@ -741,7 +779,7 @@ void TetherEngine::MainLoop() {
                 telemetry_.connected = true;
                 telemetry_.status_text = "Connected (" + telemetry_.active_transport + ")";
             }
-            ack.reserved0 = kHelloAckFlagHostDisconnect;
+            ack.reserved0 = kHelloAckFlagHostDisconnect | kHelloAckFlagVirtualKeyboard;
             if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack))) {
                 transport_.Disconnect();
                 HandleClientDisconnected();

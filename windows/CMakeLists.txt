@@ -36,6 +36,7 @@ set(TETHERXDR_SOURCES
     src/encode/nvenc_encoder.cpp
     ${TETHERXDR_TRANSPORT_SOURCES}
     src/input/input_injector.cpp
+    src/input/virtual_keyboard.cpp
     src/audio/wasapi_capture.cpp
     src/ui/webview_window.cpp
 )
@@ -105,7 +106,7 @@ if(TETHERXDR_BUILD_TESTS)
     target_link_libraries(tetherxdr_usb_device_smoke PRIVATE ws2_32)
     add_executable(tetherxdr_host_stream_smoke tests/host_stream_smoke.cpp
         src/core/engine.cpp src/core/usb_link_diagnostic.cpp src/vdd/vdd_manager.cpp src/capture/dxgi_capture.cpp src/capture/cursor_compositor.cpp
-        src/encode/nvenc_encoder.cpp ${TETHERXDR_TRANSPORT_SOURCES} src/input/input_injector.cpp
+        src/encode/nvenc_encoder.cpp ${TETHERXDR_TRANSPORT_SOURCES} src/input/input_injector.cpp src/input/virtual_keyboard.cpp
         src/audio/wasapi_capture.cpp)
     target_include_directories(tetherxdr_host_stream_smoke PRIVATE src ../protocol ${NV_HEADER_DIRS})
     target_link_libraries(tetherxdr_host_stream_smoke PRIVATE
@@ -113,7 +114,10 @@ if(TETHERXDR_BUILD_TESTS)
     add_executable(tetherxdr_cursor_compositor_smoke tests/cursor_compositor_smoke.cpp src/capture/cursor_compositor.cpp)
     target_include_directories(tetherxdr_cursor_compositor_smoke PRIVATE src)
     target_link_libraries(tetherxdr_cursor_compositor_smoke PRIVATE d3d11 d3dcompiler)
+    add_executable(tetherxdr_virtual_keyboard_mock tests/virtual_keyboard_mock.cpp)
+    target_include_directories(tetherxdr_virtual_keyboard_mock PRIVATE src)
     enable_testing()
+    add_test(NAME virtual_keyboard_mock COMMAND tetherxdr_virtual_keyboard_mock)
     add_test(NAME transport_loopback COMMAND tetherxdr_transport_loopback)
     add_test(NAME output_verdict_smoke COMMAND tetherxdr_output_verdict_smoke)
     add_test(NAME input_injector_mock COMMAND tetherxdr_input_injector_mock)

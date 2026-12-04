@@ -2,6 +2,7 @@ import SwiftUI
 
 struct XDRSettingsValues: Equatable {
     var appearance: XDRAppAppearance
+    var pencilCursor: PencilCursorSettings
     var followsSystemGlass: Bool
     var glassTransparency: Float
     var hudVisible: Bool
@@ -64,6 +65,14 @@ struct XDRSettingsView: View {
                 }
 
                 Section {
+                    Toggle(isOn: $values.pencilCursor.isEnabled) {
+                        Text(text("画笔光标", "Pencil Cursor"))
+                    }
+                    NavigationLink {
+                        PencilCursorAdvancedSettingsView(settings: $values.pencilCursor, chinese: chinese)
+                    } label: {
+                        Label(text("高级光标设置", "Advanced Cursor Settings"), systemImage: "cursorarrow")
+                    }
                     VStack(alignment: .leading, spacing: 12) {
                         LabeledContent(text("ZBrush 笔压强度", "ZBrush Pressure")) {
                             Text((Double(values.zBrushPressurePercent) / 100)

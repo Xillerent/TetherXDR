@@ -76,6 +76,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     // UI Preferences
     private var appearance = XDRAppAppearance.load()
+    private var pencilCursorSettings = PencilCursorSettings.load()
     private var isChinese = UserDefaults.standard.object(forKey: "TetherXDR.isChinese") as? Bool ?? true
     private var hudVisible = UserDefaults.standard.object(forKey: "TetherXDR.hudVisible") as? Bool ?? true
     private var oledProtectEnabled = UserDefaults.standard.object(forKey: "TetherXDR.oledProtectEnabled") as? Bool ?? true
@@ -144,7 +145,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         super.viewDidLoad()
         view.backgroundColor = .black
         UIApplication.shared.isIdleTimerDisabled = true
-        metalTouchView.inputCaptureEnabled = false
+        metalTouchView.pencilCursorSettings = pencilCursorSettings
         metalTouchView.palmRejectionEnabled = UserDefaults.standard.object(forKey: "TetherXDR.palmRejectionEnabled") as? Bool ?? true
         metalTouchView.ctrlPencilMaskEnabled = zbrushMaskEnabled
         metalTouchView.zBrushPressurePercent = zBrushPressurePercent
@@ -554,7 +555,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func updateInputForwarding() {
         metalTouchView.setInputCaptureEnabled(inputCaptureEnabled && telemetry.connected &&
-                                             !manuallyDisconnected && !editingHudPosition && !editingKeyboardPosition &&
+                                             !keyboardHostLocked && !manuallyDisconnected && !editingHudPosition && !editingKeyboardPosition &&
                                              pendingDisplayRequest == nil && !waitingForDisplaySnapshot)
         updateVirtualKeyboard()
     }
@@ -599,6 +600,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private func showSettings() {
         keyboardOverlay.releaseAll()
         let values = XDRSettingsValues(appearance: appearance,
+                                       pencilCursor: pencilCursorSettings,
                                        followsSystemGlass: followsSystemGlass,
                                        glassTransparency: glassTransparency,
                                        hudVisible: hudVisible,
@@ -671,6 +673,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             appearance = values.appearance
             appearance.save(to: defaults)
             appearance.apply(to: view.window)
+        }
+        if pencilCursorSettings != values.pencilCursor {
+            pencilCursorSettings = values.pencilCursor
+            pencilCursorSettings.save(to: defaults)
+            metalTouchView.pencilCursorSettings = pencilCursorSettings
         }
         applyKeyboardLayout(values.virtualKeyboardLayout)
         if customGestureBindings != values.customGestureBindings {
@@ -846,14 +853,15 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func handleDisplayTargetStatus(_ status: TxdrDisplayTargetStatus) {
+        let viewportChanged = activeDisplayTarget?.selection != status.selection
+        if viewportChanged { metalTouchView.setInputCaptureEnabled(false) }
         activeDisplayTarget = status
         displayPickerState?.active = status
         view.setNeedsLayout()
         view.layoutIfNeeded()
-        if waitingForDisplaySnapshot {
-            waitingForDisplaySnapshot = false
-            updateInputForwarding()
-        }
+        let wasWaitingForDisplaySnapshot = waitingForDisplaySnapshot
+        waitingForDisplaySnapshot = false
+        if viewportChanged || wasWaitingForDisplaySnapshot { updateInputForwarding() }
         guard status.requestID != 0, status.requestID == pendingDisplayRequest else { return }
         displayRequestTimeout?.cancel()
         pendingDisplayRequest = nil
@@ -1235,7 +1243,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 if state == .pcLockedOrSleep || state == .active {
                     self.keyboardHostLocked = state == .pcLockedOrSleep
                     if self.keyboardHostLocked { self.closeDeviceKeyboard() }
-                    self.updateVirtualKeyboard()
+                    self.updateInputForwarding()
                 }
                 if state == .pcLockedOrSleep || state == .idleOledBlack {
                     if self.oledProtectEnabled {

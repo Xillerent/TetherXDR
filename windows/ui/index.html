@@ -520,14 +520,16 @@ window.updateTelemetry = function(t) {
   document.getElementById('connText').textContent = t.connected ? (lang === 'zh' ? '已连接' : 'Connected') :
     paused || recovering ? pauseLabel :
     t.status_text === 'Waiting for iPad handshake' ? (zh ? '等待握手' : 'Waiting for handshake') : waiting;
-  document.getElementById('mFps').textContent = t.fps.toFixed(0);
+  const rtc = t.active_transport.startsWith('WebRTC');
+  document.getElementById('mFps').textContent = rtc && !t.has_client_stats
+    ? `${Number(t.host_fps || 0).toFixed(0)} ${zh ? '主机' : 'host'}`
+    : t.fps.toFixed(0);
   document.getElementById('mMode').textContent = `${t.active_width}×${t.active_height} @ ${t.active_hz}Hz`;
   const tot = t.capture_ms + t.convert_ms + t.encode_ms + t.transfer_ms + t.decode_ms + t.render_ms + (t.has_client_decode_queue_wait ? t.client_decode_queue_wait_ms : 0);
   document.getElementById('mTot').textContent = t.has_client_stats ? `${tot.toFixed(1)} ms` : '-- ms';
   document.getElementById('mDec').textContent = t.has_client_stats ? (t.client_hw_decode ? 'HW VideoToolbox' : 'SW Fallback') : '—';
   document.getElementById('mBw').textContent = `${t.bitrate_mbps.toFixed(0)} Mbps`;
   const wireless = t.active_transport === 'Tailscale' || t.active_transport.startsWith('Wireless');
-  const rtc = t.active_transport.startsWith('WebRTC');
   const protocol = rtc ? 'SRTP / UDP' : wireless ? 'AES-GCM / TCP' : 'TXDR v1 / TCP';
   document.getElementById('dProtocol').textContent = t.connected ? `${t.active_transport} · ${protocol}` : (lang === 'zh' ? '等待连接' : 'Waiting for connection');
   const rateSource = t.active_transport === 'Wired NIC' ? (lang === 'zh' ? '本机网卡报告' : 'Local NIC report') : (lang === 'zh' ? 'USB 端口报告' : 'USB port report');
@@ -538,8 +540,9 @@ window.updateTelemetry = function(t) {
     (t.active_codec === 2 || t.active_codec === 3) ? '10-bit stream' : '8-bit/unknown stream';
   const colorName = ['Rec.709','Display P3 SDR','BT.2020 PQ HDR10'][t.active_color_space] || 'color unknown';
   const chromaName = t.active_chroma_mode === 1 ? '4:4:4 dual stream' : '4:2:0/other';
-  const streamDetails = `${t.active_width}×${t.active_height} · ${codecName} ${colorName} · ${chromaName} · host ${Number(t.host_fps || 0).toFixed(0)} / client ${Number(t.fps || 0).toFixed(0)} FPS`;
-  document.getElementById('dStream').textContent = `${outputEvidence(t)} · ${streamDetails}`;
+  const clientFps = rtc && !t.has_client_stats ? '—' : Number(t.fps || 0).toFixed(0);
+  const streamDetails = `${t.active_width}×${t.active_height} · ${codecName} ${colorName} · ${chromaName} · host ${Number(t.host_fps || 0).toFixed(0)} / client ${clientFps} FPS`;
+  document.getElementById('dStream').textContent = `${rtc ? (zh ? 'WebRTC 远程串流' : 'WebRTC remote stream') : outputEvidence(t)} · ${streamDetails}`;
   document.getElementById('mTx').textContent = t.active_transport && t.active_transport !== 'None' ? t.active_transport : '—';
   document.getElementById('mVdd').textContent = problem ? problem : t.vdd_active ? (lang==='zh'?'已激活':'Active') : (t.vdd_installed ? (lang==='zh'?'已就绪':'Ready') : (lang==='zh'?'未安装':'Missing'));
   document.getElementById('mMux').textContent = t.usbmux_available ? (lang==='zh'?'在线':'Online') : (lang==='zh'?'离线':'Offline');

@@ -38,6 +38,21 @@ if(TETHERXDR_ENABLE_WEBRTC)
         GIT_TAG af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc # v0.25.0
         GIT_SUBMODULES deps/libjuice deps/libsrtp deps/plog deps/usrsctp)
     FetchContent_MakeAvailable(libdatachannel)
+    # Some Windows network stacks do not wake WSAPoll on libjuice's self-wakeup
+    # datagram. Bound the idle wait so TURN timers continue to run in that case.
+    set(juice_poll "${libdatachannel_SOURCE_DIR}/deps/libjuice/src/conn_poll.c")
+    file(READ "${juice_poll}" juice_poll_source)
+    set(juice_poll_anchor "int ret = poll(pfds.pfds, pfds.size, (int)timediff);")
+    if(NOT juice_poll_source MATCHES "timediff = timediff > 100")
+        string(FIND "${juice_poll_source}" "${juice_poll_anchor}" juice_poll_offset)
+        if(juice_poll_offset EQUAL -1)
+            message(FATAL_ERROR "Review the TetherXDR Windows poll fix for the pinned libjuice version.")
+        endif()
+        string(REPLACE "${juice_poll_anchor}"
+            "#ifdef _WIN32\n\t\ttimediff = timediff > 100 ? 100 : timediff;\n#endif\n\t\t${juice_poll_anchor}"
+            juice_poll_source "${juice_poll_source}")
+        file(WRITE "${juice_poll}" "${juice_poll_source}")
+    endif()
     add_library(tetherxdr_webrtc STATIC src/transport/webrtc_host.cpp)
     target_include_directories(tetherxdr_webrtc PRIVATE src ../protocol)
     target_compile_definitions(tetherxdr_webrtc PUBLIC TETHERXDR_ENABLE_WEBRTC)

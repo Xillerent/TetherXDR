@@ -58,3 +58,22 @@ preferred and TURN as a fallback. The signaling endpoint sees room IDs,
 nonces, SDP, and timing metadata; it does not see the pairing key or media
 contents. HTTPS protects the client-to-proxy hop, while the end-to-end HMAC
 lets clients authenticate the exact signaling value.
+
+### TetherXDR prototype
+
+Enable paired connections in Windows, then apply a signaling URL under
+**WebRTC remote display**. On iPad, choose **WebRTC** and enter the same URL
+and the Windows pairing key. The prototype uses H.264 SDR at 1920×1080 and a
+60 FPS target. The Windows connection badge identifies Direct or TURN based
+on the selected ICE pair.
+
+For a relay test, enter reachable TURN/UDP endpoints and credentials in both
+apps and select **TURN only** on both devices. The signaling service exchanges
+SDP, while the TURN server relays WebRTC transport. Both services need to be
+reachable from the two test networks.
+
+For a Windows source build, use the existing NVENC and WebView2 dependencies,
+provide OpenSSL to CMake, and configure with `-DTETHERXDR_ENABLE_WEBRTC=ON`.
+For example, OpenSSL can be supplied by a vcpkg CMake toolchain configured
+with the `x64-windows-static-md` triplet. The CMake option fetches the pinned
+libdatachannel source and dependencies.

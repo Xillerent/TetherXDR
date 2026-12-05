@@ -318,8 +318,21 @@ bool WebRtcSession::ConsumeKeyframeRequest() { return impl_->keyframe.exchange(f
 ActiveTransport WebRtcSession::Type() const {
     rtc::Candidate local, remote;
     if (!impl_->peer->getSelectedCandidatePair(&local, &remote)) return ActiveTransport::WebRtcUnknown;
-    return local.type() == rtc::Candidate::Type::Relayed || remote.type() == rtc::Candidate::Type::Relayed
-        ? ActiveTransport::WebRtcRelay : ActiveTransport::WebRtcDirect;
+    auto isRelay = [](rtc::Candidate selected, const std::optional<rtc::Description>& description) {
+        if (selected.type() == rtc::Candidate::Type::Relayed) return true;
+        if (!description || !selected.resolve()) return false;
+        for (auto candidate : description->candidates()) {
+            if (candidate.type() == rtc::Candidate::Type::Relayed && candidate.resolve() &&
+                candidate.address() == selected.address() && candidate.port() == selected.port()) return true;
+        }
+        return false;
+    };
+    if (isRelay(local, impl_->peer->localDescription()) || isRelay(remote, impl_->peer->remoteDescription())) {
+        return ActiveTransport::WebRtcRelay;
+    }
+    return local.transportType() == rtc::Candidate::TransportType::Udp &&
+           remote.transportType() == rtc::Candidate::TransportType::Udp
+        ? ActiveTransport::WebRtcDirect : ActiveTransport::WebRtcUnknown;
 }
 
 bool WebRtcHost::ValidConfig(const WebRtcConfig& config) {
@@ -362,6 +375,14 @@ void WebRtcHost::Stop() {
 }
 
 void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string key) {
+    static std::once_flag logSetup;
+    std::call_once(logSetup, [] {
+        if (GetEnvironmentVariableW(L"TETHERXDR_WEBRTC_TRACE", nullptr, 0)) {
+            rtc::InitLogger(rtc::LogLevel::Info, [](rtc::LogLevel, std::string detail) {
+                TXDR_LOG_INFO("WebRTC: " + detail);
+            });
+        }
+    });
     const auto endpoint = ParseEndpoint(config.signaling_url);
     const auto room = WirelessCrypto::PairingHmac(key, kRoomLabel);
     if (!endpoint || room.empty()) return;
@@ -389,11 +410,13 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
                    std::chrono::steady_clock::now() < deadline && WaitStep(stop, 50ms)) {}
             if (stop.stop_requested()) return;
             const auto description = impl->peer->localDescription();
-            if (impl->peer->gatheringState() != rtc::PeerConnection::GatheringState::Complete || !description) {
-                TXDR_LOG_WARN("WebRTC ICE candidate gathering timed out.");
+            const auto sdp = description ? std::string(*description) : std::string{};
+            if (sdp.find("a=candidate:") == std::string::npos ||
+                (config.relay_only && sdp.find(" typ relay") == std::string::npos)) {
+                TXDR_LOG_WARN(config.relay_only ? "WebRTC did not obtain a TURN candidate." : "WebRTC did not obtain an ICE candidate.");
                 continue;
             }
-            const auto offer = SignOffer(key, lastId, std::string(*description));
+            const auto offer = SignOffer(key, lastId, sdp);
             if (offer.empty() || http.Request(L"PUT", prefix + L"/offer", offer).status != 204) continue;
             deadline = std::chrono::steady_clock::now() + 40s;
             std::optional<std::string> answer;
@@ -414,6 +437,10 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
                    std::chrono::steady_clock::now() < deadline && WaitStep(stop, 50ms)) {}
             if (!impl->control->isOpen() || impl->closed.load() || stop.stop_requested()) {
                 TXDR_LOG_WARN("WebRTC did not establish a control channel.");
+                continue;
+            }
+            if (config.relay_only && session->Type() != ActiveTransport::WebRtcRelay) {
+                TXDR_LOG_WARN("WebRTC TURN-only test refused an ICE path without a relay candidate.");
                 continue;
             }
             {

@@ -831,11 +831,14 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
         return SetupResult::Capture;
     }
 
-    if (!encoder_.Initialize(capture_.GetDevice(), outputWidth, outputHeight, cfg.refresh_hz, cfg.bitrate_mbps, dual444, sdrH264)) {
+    const bool fastWirelessPreset = cfg.wireless_session && !sdrH264 && cfg.refresh_hz >= 90;
+    if (!encoder_.Initialize(capture_.GetDevice(), outputWidth, outputHeight, cfg.refresh_hz,
+                             cfg.bitrate_mbps, dual444, sdrH264, fastWirelessPreset)) {
         TXDR_LOG_ERR("NVENC initialization failed: " + encoder_.LastError());
         capture_.Shutdown();
         return SetupResult::Encoder;
     }
+    if (fastWirelessPreset) TXDR_LOG_INFO("High-refresh wireless video uses the NVENC P2 preset.");
 
     if (cfg.audio_enabled) {
         audio_.Start([this](const AudioPacketMeta& meta, const uint8_t* pcm, uint32_t bytes) {

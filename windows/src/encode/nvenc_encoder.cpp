@@ -252,7 +252,7 @@ DualNvEncEngine::~DualNvEncEngine() { Shutdown(); }
 
 bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t height,
                                  uint16_t refreshHz, uint32_t bitrateMbps, bool dual444,
-                                 bool sdrH264) {
+                                 bool sdrH264, bool preferFastPreset) {
     Shutdown(); last_error_.clear();
     if (!device || !width || !height || !refreshHz || !bitrateMbps) {
         last_error_ = "NVENC initialization requires a D3D11 device, nonzero dimensions, refresh rate, and bitrate.";
@@ -272,9 +272,9 @@ bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t 
     const uint64_t total = static_cast<uint64_t>(bitrateMbps) * 1000000ULL;
     const uint64_t divisor = dual444 ? 3ULL : 1ULL;
     const uint32_t baseRate = static_cast<uint32_t>(std::min<uint64_t>(total / divisor, UINT32_MAX));
+    // P2 leaves time for capture and TCP delivery within a high-refresh wireless frame.
     // P1 favors throughput for the two-session 4:4:4 path at high refresh.
-    // Keep P4 as the quality-oriented default for single-stream and lower rates.
-    GUID presetGuid = NV_ENC_PRESET_P4_GUID;
+    GUID presetGuid = preferFastPreset ? NV_ENC_PRESET_P2_GUID : NV_ENC_PRESET_P4_GUID;
     if (dual444 && refreshHz >= 100) {
         presetGuid = NV_ENC_PRESET_P1_GUID;
         // Allows an apples-to-apples P4/P1 live comparison without changing

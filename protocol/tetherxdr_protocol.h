@@ -424,9 +424,13 @@ struct LinkDiagnosticsPayload {
     uint8_t  verdict_state;             // optional v1 extension: OutputVerdictState
     uint8_t  reserved_verdict;
     uint16_t verdict_reasons;           // optional v1 extension: OutputVerdictReason mask
+    uint32_t rtt_us;                     // optional v2 extension; 0=unavailable
+    uint32_t tcp_retransmit_ratio_ppm;   // optional v2 estimate; 0xffffffff=unavailable
 };
 static_assert(offsetof(LinkDiagnosticsPayload, verdict_state) == 32, "LinkDiagnosticsPayload v1 prefix must stay 32 bytes");
-static_assert(sizeof(LinkDiagnosticsPayload) == 36, "LinkDiagnosticsPayload with verdict must be 36 bytes");
+static_assert(offsetof(LinkDiagnosticsPayload, rtt_us) == 36, "LinkDiagnosticsPayload v2 RTT must start at byte 36");
+static_assert(offsetof(LinkDiagnosticsPayload, tcp_retransmit_ratio_ppm) == 40, "LinkDiagnosticsPayload v2 retransmit estimate must start at byte 40");
+static_assert(sizeof(LinkDiagnosticsPayload) == 44, "LinkDiagnosticsPayload with optional v2 extension must be 44 bytes");
 
 struct DisplayStatePayload {
     uint8_t  state;              // DisplayPowerState

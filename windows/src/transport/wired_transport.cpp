@@ -6,6 +6,7 @@
 
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <mstcpip.h>
 #include <algorithm>
 #include <climits>
 #include <cstring>
@@ -424,10 +425,27 @@ bool WiredTransport::SendAudioPacket(const AudioPacketMeta& meta, const uint8_t*
     return SendBuffersLocked(bufs, 3, static_cast<DWORD>(sizeof(hdr) + sizeof(meta) + pcmSize));
 }
 
-bool WiredTransport::SendPing() {
+bool WiredTransport::SendPing(uint64_t hostSendUs) {
     PingPongPayload p{};
-    p.host_send_us = MonotonicClock::NowMicros();
+    p.host_send_us = hostSendUs ? hostSendUs : MonotonicClock::NowMicros();
     return SendPacket(PacketType::Ping, &p, sizeof(p));
+}
+
+bool WiredTransport::QueryWirelessTcpStats(WirelessTcpStats& out) {
+    std::lock_guard<std::mutex> lock(send_mu_);
+    const auto type = active_type_.load();
+    if (!connected_.load() || sock_ == INVALID_SOCKET ||
+        (type != ActiveTransport::WirelessDirect && type != ActiveTransport::WirelessRelay)) return false;
+
+    DWORD version = 0;
+    TCP_INFO_v0 info{};
+    DWORD returned = 0;
+    if (WSAIoctl(sock_, SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info),
+                 &returned, nullptr, nullptr) != 0 || returned < sizeof(info)) return false;
+    out.connection_time_ms = info.ConnectionTimeMs;
+    out.bytes_out = info.BytesOut;
+    out.bytes_retrans = info.BytesRetrans;
+    return true;
 }
 
 bool WiredTransport::ConsumeWebRtcKeyframeRequest() {

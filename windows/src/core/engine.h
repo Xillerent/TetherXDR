@@ -75,6 +75,8 @@ private:
 
     std::mutex tel_mu_;
     LiveTelemetry telemetry_;
+    std::atomic<uint64_t> ping_sent_us_{0};
+    uint64_t last_pong_received_us_ = 0; // Protected by tel_mu_.
 
     VddManager vdd_;
     DxgiCapture capture_;

@@ -65,6 +65,8 @@ struct LiveTelemetry {
     float fps = 0.0f;
     float host_fps = 0.0f;
     float bitrate_mbps = 0.0f;
+    uint32_t rtt_us = 0;
+    uint32_t tcp_retransmit_ratio_ppm = 0xffffffffu;
     uint8_t negotiated_rate_state = 0;
     uint32_t negotiated_rate_mbps = 0;
     bool physical_capability_known = false;

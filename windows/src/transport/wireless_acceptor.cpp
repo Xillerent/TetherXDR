@@ -46,11 +46,15 @@ void ConfigureConnectedSocket(SOCKET socket, bool viaRelay = false) {
     const BOOL enabled = TRUE;
     setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
     setsockopt(socket, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&enabled), sizeof(enabled));
-    // A small send buffer bounds stale video queued on a slower wireless link.
-    const int sendBuffer = 128 * 1024;
+    // Allow enough in-flight data when a Tailscale session takes a relayed path.
+    // SO_SNDBUF is an explicit TCP window cap on Windows: 128 KiB limits throughput
+    // to roughly 10 Mbps at 100 ms RTT, below common wireless video profiles.
+    // Tailscale sockets get a 1 MiB cap (about 80 Mbps at 100 ms RTT).
+    const bool tailscale = !viaRelay && IsTailscaleConnection(socket);
+    const int sendBuffer = tailscale ? 1024 * 1024 : 128 * 1024;
     setsockopt(socket, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sendBuffer), sizeof(sendBuffer));
     // Tailscale can temporarily take a relayed path even for an app-level direct connection.
-    const DWORD sendTimeout = !viaRelay && IsTailscaleConnection(socket) ? 4000 : 1200;
+    const DWORD sendTimeout = tailscale ? 4000 : 1200;
     const DWORD recvTimeout = 10000;
     setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&sendTimeout), sizeof(sendTimeout));
     setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&recvTimeout), sizeof(recvTimeout));

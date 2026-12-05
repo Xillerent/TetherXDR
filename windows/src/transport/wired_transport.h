@@ -16,6 +16,12 @@
 
 namespace tetherxdr {
 
+struct WirelessTcpStats {
+    uint64_t connection_time_ms = 0;
+    uint64_t bytes_out = 0;
+    uint32_t bytes_retrans = 0;
+};
+
 class WiredTransport {
 public:
     WiredTransport();
@@ -42,7 +48,8 @@ public:
     bool SendPacket(PacketType type, const void* payload, uint32_t payloadSize, uint32_t flags = 0);
     bool SendVideoFrame(const VideoFrameMeta& meta, const uint8_t* bitstream, uint32_t bitstreamSize);
     bool SendAudioPacket(const AudioPacketMeta& meta, const uint8_t* pcm, uint32_t pcmSize);
-    bool SendPing();
+    bool SendPing(uint64_t hostSendUs = 0);
+    bool QueryWirelessTcpStats(WirelessTcpStats& out);
 
     using PacketCallback = std::function<void(const PacketHeader&, const std::vector<uint8_t>&)>;
     void SetPacketCallback(PacketCallback cb) { on_packet_ = std::move(cb); }

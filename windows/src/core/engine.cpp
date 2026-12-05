@@ -681,6 +681,24 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     }
 
     case PacketType::Pong:
+        if (payload.size() >= sizeof(PingPongPayload)) {
+            PingPongPayload pong{};
+            std::memcpy(&pong, payload.data(), sizeof(pong));
+            uint64_t expectedPing = pong.host_send_us;
+            std::lock_guard<std::mutex> lk(tel_mu_);
+            if (expectedPing && ping_sent_us_.compare_exchange_strong(expectedPing, 0)) {
+                const uint64_t nowUs = MonotonicClock::NowMicros();
+                if (nowUs >= expectedPing) {
+                    const uint64_t clientWorkUs = pong.client_send_us >= pong.client_recv_us
+                        ? pong.client_send_us - pong.client_recv_us : 0;
+                    const uint64_t elapsedUs = nowUs - expectedPing;
+                    const uint32_t rttUs = static_cast<uint32_t>(std::min<uint64_t>(
+                        elapsedUs > clientWorkUs ? elapsedUs - clientWorkUs : 0, 0xffffffffu));
+                    telemetry_.rtt_us = rttUs;
+                    last_pong_received_us_ = nowUs;
+                }
+            }
+        }
         break;
 
     default:
@@ -726,6 +744,10 @@ void TetherEngine::HandleClientDisconnected() {
     telemetry_.device_name.clear();
     telemetry_.fps = 0.0f;
     telemetry_.bitrate_mbps = 0.0f;
+    telemetry_.rtt_us = 0;
+    last_pong_received_us_ = 0;
+    telemetry_.tcp_retransmit_ratio_ppm = 0xffffffffu;
+    ping_sent_us_.store(0);
 }
 
 TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& cfg, bool reuseDisplay) {
@@ -915,6 +937,12 @@ void TetherEngine::MainLoop() {
     uint64_t handshakeDeadlineUs = 0;
     uint64_t nextSetupAttemptUs = 0;
     uint64_t lastPingUs = 0;
+    uint64_t previousTcpConnectionMs = 0;
+    uint64_t previousTcpBytesOut = 0;
+    uint32_t previousTcpBytesRetrans = 0;
+    ActiveTransport previousTcpTransport = ActiveTransport::None;
+    ActiveTransport previousDiagnosticTransport = ActiveTransport::None;
+    bool hasTcpBaseline = false;
     uint64_t lastUsbDiagQueryUs = 0;
     UsbLinkEvidence usbLinkEvidence{};
     bool usbDiagQueried = false;
@@ -1060,6 +1088,7 @@ void TetherEngine::MainLoop() {
                 if (displayHeld && retainedUsbId != 0 && !usbDevicePresent) releaseDisplay();
                 if (connected) {
                     nextSetupAttemptUs = 0;
+                    hasTcpBaseline = false;
                     handshakeDeadlineUs = MonotonicClock::NowMicros() + 3000000ULL;
                     std::lock_guard<std::mutex> lk(tel_mu_);
                     telemetry_.active_transport = activeTx;
@@ -1340,6 +1369,39 @@ void TetherEngine::MainLoop() {
         }
         if (nowUs - bwWindowStartUs >= 1000000ULL) {
             const double seconds = (nowUs - bwWindowStartUs) / 1000000.0;
+            uint32_t retransmitRatioPpm = 0xffffffffu;
+            WirelessTcpStats tcpStats{};
+            const ActiveTransport tcpTransport = transport_.ActiveType();
+            if (tcpTransport != previousDiagnosticTransport) {
+                ping_sent_us_.store(0);
+                hasTcpBaseline = false;
+                std::lock_guard<std::mutex> lk(tel_mu_);
+                telemetry_.rtt_us = 0;
+                last_pong_received_us_ = 0;
+                telemetry_.tcp_retransmit_ratio_ppm = 0xffffffffu;
+                previousDiagnosticTransport = tcpTransport;
+            }
+            if (transport_.QueryWirelessTcpStats(tcpStats)) {
+                if (hasTcpBaseline && tcpTransport == previousTcpTransport &&
+                    tcpStats.connection_time_ms >= previousTcpConnectionMs &&
+                    tcpStats.bytes_out >= previousTcpBytesOut) {
+                    const uint64_t sentDelta = tcpStats.bytes_out - previousTcpBytesOut;
+                    const uint32_t retransDelta = tcpStats.bytes_retrans - previousTcpBytesRetrans;
+                    if (sentDelta != 0) {
+                        const long double ratio = static_cast<long double>(retransDelta) * 1000000.0L /
+                                                  static_cast<long double>(sentDelta);
+                        retransmitRatioPpm = static_cast<uint32_t>(std::min<long double>(ratio, 1000000.0L));
+                    }
+                }
+                hasTcpBaseline = true;
+                previousTcpTransport = tcpTransport;
+                previousTcpConnectionMs = tcpStats.connection_time_ms;
+                previousTcpBytesOut = tcpStats.bytes_out;
+                previousTcpBytesRetrans = tcpStats.bytes_retrans;
+            } else {
+                hasTcpBaseline = false;
+                previousTcpTransport = ActiveTransport::None;
+            }
             LinkDiagnosticsPayload diagnostic{};
             diagnostic.transport_active = static_cast<uint8_t>(transport_.ActiveType());
             if (diagnostic.transport_active == 1 &&
@@ -1372,6 +1434,12 @@ void TetherEngine::MainLoop() {
                 std::lock_guard<std::mutex> lk(tel_mu_);
                 telemetry_.bitrate_mbps = static_cast<float>(bytesWindow * 8.0 / (seconds * 1000000.0));
                 telemetry_.host_fps = static_cast<float>(framesWindow / seconds);
+                telemetry_.tcp_retransmit_ratio_ppm = retransmitRatioPpm;
+                if (nowUs > last_pong_received_us_ && nowUs - last_pong_received_us_ > 3000000ULL) {
+                    telemetry_.rtt_us = 0;
+                }
+                diagnostic.rtt_us = telemetry_.rtt_us;
+                diagnostic.tcp_retransmit_ratio_ppm = retransmitRatioPpm;
                 telemetry_.negotiated_rate_state = diagnostic.negotiated_rate_state;
                 telemetry_.negotiated_rate_mbps = diagnostic.link_rate_mbps;
                 telemetry_.physical_capability_known = false;
@@ -1431,9 +1499,12 @@ void TetherEngine::MainLoop() {
             monitorRefreshUsWindow = monitorRefreshUsMax = monitorRefreshCallsWindow = monitorFallbacksWindow = 0;
             bwWindowStartUs = nowUs;
         }
-        if (nowUs - lastPingUs >= 500000ULL) {
+        const uint64_t pendingPingUs = ping_sent_us_.load();
+        if (nowUs - lastPingUs >= 500000ULL && (!pendingPingUs || nowUs - pendingPingUs >= 2000000ULL)) {
             lastPingUs = nowUs;
-            transport_.SendPing();
+            uint64_t pingSentUs = MonotonicClock::NowMicros();
+            ping_sent_us_.store(pingSentUs);
+            if (!transport_.SendPing(pingSentUs)) ping_sent_us_.compare_exchange_strong(pingSentUs, 0);
         }
 
         if (suspended_or_locked_.load()) {

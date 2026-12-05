@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 import Security
 import UIKit
 import WebRTC
@@ -42,6 +43,8 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     private var supportsDisplayTargets = false
     private var supportsInputText = false
     private var selectedICEPath = "ICE path"
+    private var helloSent = false
+    private var helloAcknowledged = false
 
     override init() {
         RTCInitializeSSL()
@@ -59,7 +62,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         self.key = decodedKey
         self.settings = settings
         backgrounded = false
-        signalingTask = Task { [weak self] in await self?.runSignaling() }
+        signalingTask = Task { @MainActor [weak self] in await self?.runSignaling() }
     }
 
     func disconnect() {
@@ -74,6 +77,12 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         control = nil
         peer?.close()
         peer = nil
+        helloSent = false
+        helloAcknowledged = false
+        selectedICEPath = "ICE path"
+        supportsKeyboard = false
+        supportsDisplayTargets = false
+        supportsInputText = false
         onVideoTrack?(nil)
         pendingText?(false)
         pendingText = nil
@@ -83,7 +92,6 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     }
 
     func suspend() {
-        backgrounded = true
         send(type: .clientBackground, payload: Data())
         disconnect()
         backgrounded = true
@@ -174,11 +182,11 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         return peer
     }
 
-    private func runSignaling() async {
+    @MainActor private func runSignaling() async {
         do {
             let base = try validatedBaseURL(settings.signalingBaseURL)
             let room = Self.hmac(key: key, message: Data("TetherXDR WebRTC room v1".utf8)).hex
-            let nonce = Self.randomNonce().hex
+            let nonce = try Self.randomNonce().hex
             var request = URLRequest(url: base.appending(path: "/v1/rooms/\(room)/request"))
             request.httpMethod = "PUT"
             request.httpBody = Data(nonce.utf8)
@@ -237,7 +245,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             answerRequest.timeoutInterval = 10
             let (_, answerResponse) = try await URLSession.shared.data(for: answerRequest)
             guard (answerResponse as? HTTPURLResponse)?.statusCode == 204 else { throw Self.error("Answer submission failed") }
-            onStatus?(false, "Negotiated · waiting for reliable control channel")
+            if !helloAcknowledged { onStatus?(false, "Negotiated · waiting for reliable control channel") }
         } catch is CancellationError {
             return
         } catch {
@@ -247,11 +255,15 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
 
     private func validatedBaseURL(_ value: String) throws -> URL {
         guard let url = URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let scheme = url.scheme?.lowercased(), let host = url.host, !host.isEmpty else {
+              let scheme = url.scheme?.lowercased(), let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else {
             throw Self.error("Invalid signaling URL")
         }
-        let local = host == "localhost" || host == "::1" || host == "127.0.0.1" || host.hasPrefix("10.") ||
-            host.hasPrefix("192.168.") || host.range(of: #"^172\.(1[6-9]|2[0-9]|3[01])\."#, options: .regularExpression) != nil
+        let bytes = IPv4Address(host).map { Array($0.rawValue) }
+        let privateIPv4 = bytes.map {
+            $0[0] == 10 || ($0[0] == 192 && $0[1] == 168) || ($0[0] == 172 && (16...31).contains($0[1]))
+        } ?? false
+        let local = host == "localhost" || host == "::1" || host == "127.0.0.1" || privateIPv4
         guard scheme == "https" || (scheme == "http" && local) else {
             throw Self.error("Public signaling URLs must use HTTPS")
         }
@@ -283,20 +295,14 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         return Data("v1\n\(tag)\n".utf8) + bytes
     }
 
-    private func waitForICEGathering(_ peer: RTCPeerConnection) async throws {
-        if peer.iceGatheringState == .complete { return }
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { [weak self] in
-                while let self, self.peer === peer, peer.iceGatheringState != .complete {
-                    try Task.checkCancellation()
-                    try await Task.sleep(for: .milliseconds(100))
-                }
-                guard peer.iceGatheringState == .complete else { throw Self.error("ICE gathering stopped") }
-            }
-            group.addTask { try await Task.sleep(for: .seconds(20)); throw Self.error("ICE gathering timed out") }
-            try await group.next()
-            group.cancelAll()
+    @MainActor private func waitForICEGathering(_ peer: RTCPeerConnection) async throws {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while self.peer === peer, peer.iceGatheringState != .complete {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw Self.error("ICE gathering timed out") }
+            try await Task.sleep(for: .milliseconds(100))
         }
+        guard self.peer === peer else { throw CancellationError() }
     }
 
     private func send(type: TxdrPacketType, payload: Data) {
@@ -316,6 +322,9 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         switch type {
         case .helloAck:
             guard let ack = TxdrHelloAck(data: payload) else { return }
+            helloAcknowledged = true
+            if ack.transportActive == 5 { selectedICEPath = "Direct UDP" }
+            if ack.transportActive == 6 { selectedICEPath = "TURN relay" }
             supportsKeyboard = ack.supportsVirtualKeyboard
             supportsDisplayTargets = ack.supportsDisplayTargets
             supportsInputText = ack.supportsInputText
@@ -348,7 +357,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     }
 
     private var icePathLabel: String {
-        settings.forceTurn ? "TURN relay" : selectedICEPath
+        selectedICEPath
     }
 
     private static func decodePairingKey(_ text: String) -> Data? {
@@ -368,7 +377,14 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     private static func hmac(key: Data, message: Data) -> Data {
         Data(HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: key)))
     }
-    private static func randomNonce() -> Data { var bytes = Data(count: 32); _ = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }; return bytes }
+    private static func randomNonce() throws -> Data {
+        var bytes = Data(count: 16)
+        let status = bytes.withUnsafeMutableBytes {
+            SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!)
+        }
+        guard status == errSecSuccess else { throw error("Could not generate a connection request") }
+        return bytes
+    }
     private static func error(_ message: String) -> NSError { NSError(domain: "TetherXDR.WebRTC", code: 2, userInfo: [NSLocalizedDescriptionKey: message]) }
     private func reportICE() {
         let state = peer?.iceConnectionState
@@ -377,57 +393,99 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         case .connected, .completed: label = "Connected · \(icePathLabel)"
         case .checking: label = "Checking ICE path"
         case .failed: label = "ICE failed"
+        case .disconnected: label = "ICE disconnected"
         default: label = "WebRTC signaling"
         }
-        onStatus?(control?.readyState == .open, label)
+        onStatus?(helloAcknowledged && control?.readyState == .open &&
+            (state == .connected || state == .completed), label)
     }
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) { }
     func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {
-        if let track = stream.videoTracks.first { onVideoTrack?(track) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.peer === peerConnection, let track = stream.videoTracks.first else { return }
+            self.onVideoTrack?(track)
+        }
     }
     func peerConnection(_ peerConnection: RTCPeerConnection, didAdd rtpReceiver: RTCRtpReceiver, streams: [RTCMediaStream]) {
-        if let track = rtpReceiver.track as? RTCVideoTrack { onVideoTrack?(track) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.peer === peerConnection, let track = rtpReceiver.track as? RTCVideoTrack else { return }
+            self.onVideoTrack?(track)
+        }
     }
-    func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) { onVideoTrack?(nil) }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.peer === peerConnection else { return }
+            self.onVideoTrack?(nil)
+        }
+    }
     func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) { }
-    func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) { reportICE() }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.peer === peerConnection else { return }
+            self.reportICE()
+        }
+    }
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) { }
     func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) { }
     func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) { }
     func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
-        guard dataChannel.label == "txdr-control", dataChannel.isOrdered, dataChannel.isReliable else {
-            dataChannel.close()
-            return
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.peer === peerConnection,
+                  dataChannel.label == "txdr-control", dataChannel.isOrdered, dataChannel.isReliable else {
+                dataChannel.close()
+                return
+            }
+            self.control?.delegate = nil
+            self.control?.close()
+            self.control = dataChannel
+            dataChannel.delegate = self
+            self.startControlIfReady(dataChannel)
         }
-        control?.close()
-        control = dataChannel
-        dataChannel.delegate = self
     }
-    func peerConnection(_ peerConnection: RTCPeerConnection, didChange state: RTCPeerConnectionState) { reportICE() }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange state: RTCPeerConnectionState) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.peer === peerConnection else { return }
+            self.reportICE()
+        }
+    }
     func peerConnection(_ peerConnection: RTCPeerConnection, didChangeLocalCandidate local: RTCIceCandidate,
                         remoteCandidate remote: RTCIceCandidate, lastReceivedMs: Int, changeReason: String) {
-        selectedICEPath = local.sdp.localizedCaseInsensitiveContains(" typ relay") ? "TURN relay" : "Direct ICE"
-        reportICE()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.peer === peerConnection else { return }
+            self.selectedICEPath = local.sdp.localizedCaseInsensitiveContains(" typ relay") ||
+                remote.sdp.localizedCaseInsensitiveContains(" typ relay") ? "TURN relay" : "Direct UDP"
+            self.reportICE()
+        }
     }
 
     func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
-        if dataChannel.readyState == .open {
-            onStatus?(true, "Connected · \(icePathLabel)")
-            let screen = UIScreen.main
-            let native = screen.nativeBounds
-            let request = TxdrHelloReq(nativeWidth: UInt16(max(native.width, native.height)),
-                                       nativeHeight: UInt16(min(native.width, native.height)),
-                                       maxRefreshHz: UInt16(screen.maximumFramesPerSecond),
-                                       scaleX100: UInt16((screen.nativeScale * 100).rounded()),
-                                       capabilityFlags: 0x3F,
-                                       edrHeadroomX100: UInt32((screen.potentialEDRHeadroom * 100).rounded()),
-                                       deviceName: UIDevice.current.name)
-            send(type: .helloReq, payload: request.encode())
+        DispatchQueue.main.async { [weak self] in
+            self?.startControlIfReady(dataChannel)
         }
     }
+
+    private func startControlIfReady(_ dataChannel: RTCDataChannel) {
+        guard control === dataChannel, dataChannel.readyState == .open, !helloSent else { return }
+        helloSent = true
+        let screen = UIScreen.main
+        let native = screen.nativeBounds
+        let request = TxdrHelloReq(nativeWidth: UInt16(max(native.width, native.height)),
+                                   nativeHeight: UInt16(min(native.width, native.height)),
+                                   maxRefreshHz: UInt16(screen.maximumFramesPerSecond),
+                                   scaleX100: UInt16((screen.nativeScale * 100).rounded()),
+                                   capabilityFlags: 0x3F,
+                                   edrHeadroomX100: UInt32((screen.potentialEDRHeadroom * 100).rounded()),
+                                   deviceName: UIDevice.current.name)
+        send(type: .helloReq, payload: request.encode())
+    }
+
     func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
-        if buffer.isBinary { receive(buffer.data) }
+        guard buffer.isBinary else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.control === dataChannel else { return }
+            self.receive(buffer.data)
+        }
     }
 }
 

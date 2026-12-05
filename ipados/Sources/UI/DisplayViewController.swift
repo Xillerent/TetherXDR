@@ -160,7 +160,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         setupVirtualKeyboard()
         setupDeviceKeyboard()
         setupBindings()
-        view.insertSubview(webRTCVideoView, aboveSubview: metalTouchView)
         startDisplayLink()
         startHudTimer()
         NotificationCenter.default.addObserver(self, selector: #selector(updateGlassAppearance),
@@ -223,7 +222,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             metalTouchView.frame = bounds
         }
         webRTCVideoView.frame = metalTouchView.frame
-        webRTCVideoView.isHidden = !connectionPreferences.webRTC
+        updateWebRTCVideoVisibility()
         renderer?.updateDrawableSize(bounds: metalTouchView.bounds, scale: scale)
         layoutFloatingOverlays()
     }
@@ -1316,6 +1315,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     if self.oledProtectEnabled {
                         self.isOledBlackActive = true
                         self.renderer?.setOledBlack(true)
+                        self.updateWebRTCVideoVisibility()
                     }
                 } else if state == .active {
                     self.wakeFromOledBlack()
@@ -1327,7 +1327,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             DispatchQueue.main.async {
                 guard let self, self.connectionPreferences.webRTC else { return }
                 self.server.onConnectionStateChanged?(connected, message)
-                if connected { self.telemetry.transportLabel = message.contains("TURN") ? "WebRTC · TURN" : "WebRTC · ICE" }
+                if connected { self.telemetry.transportLabel = "WebRTC · " + (message.components(separatedBy: " · ").last ?? "ICE") }
             }
         }
         webRTC.onHelloAck = { [weak self] ack in self?.server.onHelloAck?(ack) }
@@ -1340,7 +1340,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.webRTCVideoTrack?.remove(self.webRTCVideoView)
                 self.webRTCVideoTrack = track
                 track?.add(self.webRTCVideoView)
-                self.webRTCVideoView.isHidden = track == nil || !self.connectionPreferences.webRTC
+                self.updateWebRTCVideoVisibility()
             }
         }
     }
@@ -1349,7 +1349,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         if isOledBlackActive {
             isOledBlackActive = false
             renderer?.setOledBlack(false)
+            updateWebRTCVideoVisibility()
         }
+    }
+
+    private func updateWebRTCVideoVisibility() {
+        webRTCVideoView.isHidden = !connectionPreferences.webRTC || webRTCVideoTrack == nil || isOledBlackActive
     }
 
     private func startDisplayLink() {

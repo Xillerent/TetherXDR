@@ -87,7 +87,8 @@ jobs:
       - name: Test performance HUD preferences
         working-directory: ipados
         run: |
-          swiftc -swift-version 5 Sources/UI/PerformanceHUDSettings.swift Tests/PerformanceHUDSettingsTests.swift -o "$RUNNER_TEMP/performance-hud-tests"
+          swiftc -swift-version 5 Sources/UI/PerformanceHUDSettings.swift Sources/Network/StreamTrafficCounter.swift \
+            Tests/PerformanceHUDSettingsTests.swift -o "$RUNNER_TEMP/performance-hud-tests"
           "$RUNNER_TEMP/performance-hud-tests"
 
       - name: Test bounded Pencil pressure corrections

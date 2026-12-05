@@ -45,6 +45,11 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     private var selectedICEPath = "ICE path"
     private var helloSent = false
     private var helloAcknowledged = false
+    private var priorVideoPackets: [String: (received: Int64, lost: Int64)] = [:]
+    private var samplingNetwork = false
+    private(set) var sessionTrafficBytes: UInt64?
+    private(set) var roundTripMs: Double?
+    private(set) var videoPacketLossPercent: Double?
 
     override init() {
         RTCInitializeSSL()
@@ -77,6 +82,11 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         control = nil
         peer?.close()
         peer = nil
+        priorVideoPackets.removeAll()
+        samplingNetwork = false
+        sessionTrafficBytes = nil
+        roundTripMs = nil
+        videoPacketLossPercent = nil
         helloSent = false
         helloAcknowledged = false
         selectedICEPath = "ICE path"
@@ -113,6 +123,52 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         send(type: .inputTouch, payload: payload)
     }
     func sendClientStats(_ stats: TxdrClientStats) { send(type: .clientStats, payload: stats.encode()) }
+
+    func sampleNetworkStats(completion: @escaping () -> Void) {
+        guard let peer, !samplingNetwork else { return }
+        samplingNetwork = true
+        peer.statistics { [weak self, weak peer] report in
+            DispatchQueue.main.async {
+                guard let self, let peer, self.peer === peer else { return }
+                self.samplingNetwork = false
+                self.updateNetworkStats(report)
+                completion()
+            }
+        }
+    }
+
+    private func updateNetworkStats(_ report: RTCStatisticsReport) {
+        var traffic: UInt64?
+        var latency: Double?
+        var videoPackets: [String: (received: Int64, lost: Int64)] = [:]
+        var receivedInWindow: Int64 = 0
+        var lostInWindow: Int64 = 0
+        for (id, stats) in report.statistics {
+            let values = stats.values
+            if stats.type == "transport" {
+                if let sent = values["bytesSent"] as? NSNumber, let received = values["bytesReceived"] as? NSNumber {
+                    traffic = (traffic ?? 0) + sent.uint64Value + received.uint64Value
+                }
+                if let pairID = values["selectedCandidatePairId"] as? String,
+                   let rtt = report.statistics[pairID]?.values["currentRoundTripTime"] as? NSNumber {
+                    latency = rtt.doubleValue * 1_000
+                }
+            } else if stats.type == "inbound-rtp", values["kind"] as? String == "video",
+                      let received = (values["packetsReceived"] as? NSNumber)?.int64Value,
+                      let lost = (values["packetsLost"] as? NSNumber)?.int64Value {
+                if let previous = priorVideoPackets[id], received >= previous.received {
+                    receivedInWindow += received - previous.received
+                    lostInWindow += max(0, lost - previous.lost)
+                }
+                videoPackets[id] = (received, lost)
+            }
+        }
+        sessionTrafficBytes = traffic.map { max(sessionTrafficBytes ?? 0, $0) } ?? sessionTrafficBytes
+        roundTripMs = latency
+        priorVideoPackets = videoPackets
+        let expectedInWindow = receivedInWindow + lostInWindow
+        videoPacketLossPercent = expectedInWindow > 0 ? Double(lostInWindow) / Double(expectedInWindow) * 100 : nil
+    }
     func disconnectDisplay(completion: @escaping (Bool) -> Void) {
         onDisconnectAck = completion
         send(type: .hostDisconnectReq, payload: Data())

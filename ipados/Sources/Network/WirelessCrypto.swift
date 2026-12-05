@@ -66,16 +66,17 @@ final class WirelessCrypto {
         return result
     }
 
-    func receive(on connection: NWConnection, completion: @escaping (Data?) -> Void) {
-        guard let hostToIPadKey, receiveSequence < UInt64.max else { completion(nil); return }
+    func receive(on connection: NWConnection, completion: @escaping (Data?, Int) -> Void) {
+        guard let hostToIPadKey, receiveSequence < UInt64.max else { completion(nil, 0); return }
         Self.receiveExactly(4, on: connection) { [self] prefix in
             guard let prefix, let rawLength = Self.readLE32(prefix),
                   rawLength >= 48, rawLength <= UInt32(Self.maximumPlaintext + 16) else {
-                completion(nil); return
+                completion(nil, prefix?.count ?? 0); return
             }
             let length = Int(rawLength)
             Self.receiveExactly(length, on: connection) { [self] body in
-                guard let body, body.count == length else { completion(nil); return }
+                let byteCount = prefix.count + (body?.count ?? 0)
+                guard let body, body.count == length else { completion(nil, byteCount); return }
                 let cipherEnd = body.count - 16
                 let ciphertext = Data(body.prefix(cipherEnd))
                 let tag = Data(body.suffix(16))
@@ -84,10 +85,10 @@ final class WirelessCrypto {
                 guard let box,
                       let plaintext = try? AES.GCM.open(box, using: hostToIPadKey, authenticating: prefix),
                       plaintext.count >= 32, plaintext.count <= Self.maximumPlaintext else {
-                    completion(nil); return
+                    completion(nil, byteCount); return
                 }
                 receiveSequence += 1
-                completion(plaintext)
+                completion(plaintext, byteCount)
             }
         }
     }

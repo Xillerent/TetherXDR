@@ -13,6 +13,7 @@ private enum VirtualKeyboardMappingTests {
         testSeparateDefaultPositions()
         try testPersistence()
         try testLegacyLayoutDecoding()
+        testBatchVisibilityPreservesUnselectedMappings()
         testSanitization()
         print("Virtual keyboard mapping tests passed")
     }
@@ -66,12 +67,13 @@ private enum VirtualKeyboardMappingTests {
     private static func testPersistence() throws {
         let store = UserDefaults(suiteName: "VirtualKeyboardMappingTests")!
         store.removePersistentDomain(forName: "VirtualKeyboardMappingTests")
-        let button = VirtualKeyboardButton(usages: [0xE0, 0x1E], x: 0.4, y: 0.7, size: 72, customLabel: "Ctrl+1")
+        let button = VirtualKeyboardButton(usages: [0xE0, 0x1E], x: 0.4, y: 0.7, size: 72, customLabel: "Ctrl+1", isHidden: true)
         let layout = VirtualKeyboardLayout(isEnabled: true, buttons: [button])
         layout.save(to: store)
         let decoded = VirtualKeyboardLayout.load(from: store)
         require(decoded == layout, "Saved layout should decode identically")
         require(decoded.buttons.first?.id == button.id, "Button identity should persist")
+        require(decoded.buttons.first?.isHidden == true, "Hidden mapping state should persist")
         store.removePersistentDomain(forName: "VirtualKeyboardMappingTests")
     }
 
@@ -91,5 +93,19 @@ private enum VirtualKeyboardMappingTests {
         require(button.x == 0.25 && button.y == 0.75 && button.size == 72, "Older saved geometry must remain unchanged")
         require(button.widthScale == 1 && button.heightScale == 1 && button.cornerRadius == 14,
                 "Older layouts should decode as square keys with the previous radius")
+        require(!button.isHidden, "Older mappings should default to visible")
+    }
+
+    private static func testBatchVisibilityPreservesUnselectedMappings() {
+        let visible = VirtualKeyboardButton(usages: [0x1E], x: 0.1, y: 0.1, size: 64)
+        let hidden = VirtualKeyboardButton(usages: [0x1F], x: 0.2, y: 0.1, size: 64, isHidden: true)
+        var layout = VirtualKeyboardLayout(isEnabled: true, buttons: [visible, hidden])
+        layout.setHidden(true, for: [visible.id, hidden.id])
+        require(layout.buttons.allSatisfy(\.isHidden), "Batch hide should hide all selected mappings")
+        layout.setHidden(false, for: [visible.id])
+        require(layout.buttons[0].isHidden == false && layout.buttons[1].isHidden,
+                "Batch restore should only affect selected items, including mixed prior states")
+        layout.setHidden(false, for: [hidden.id])
+        require(layout.buttons.allSatisfy { !$0.isHidden }, "Hidden mappings should be individually restorable")
     }
 }

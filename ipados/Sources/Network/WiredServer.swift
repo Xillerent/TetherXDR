@@ -8,6 +8,8 @@ final class WiredStreamServer {
     }
 
     private let queue = DispatchQueue(label: "com.tetherxdr.network", qos: .userInteractive)
+    private let sessionTraffic = StreamTrafficCounter()
+    var sessionTrafficBytes: UInt64 { sessionTraffic.total }
     private var listener: NWListener?
     private var listenPort: UInt16?
     private var retryListen: DispatchWorkItem?
@@ -265,6 +267,7 @@ final class WiredStreamServer {
             pendingDisconnect = nil
             recoverExtendedOnHandshake = false
             closeActiveConnection()
+            sessionTraffic.reset()
         }
     }
 
@@ -305,6 +308,7 @@ final class WiredStreamServer {
         disconnectTimeout = nil
         recoverExtendedOnHandshake = false
         closeActiveConnection()
+        sessionTraffic.reset()
         completion(result)
     }
 
@@ -550,8 +554,13 @@ final class WiredStreamServer {
             }
             packet = encrypted
         }
+        let byteCount = packet.count
+        let generation = activeGeneration
         conn.send(content: packet, contentContext: final ? .finalMessage : .defaultMessage, isComplete: true,
-                  completion: .contentProcessed { error in
+                  completion: .contentProcessed { [weak self] error in
+            if let self, error == nil, self.activeConnection === conn, self.activeGeneration == generation {
+                self.sessionTraffic.record(byteCount)
+            }
             completion?(error == nil)
             if error != nil { conn.cancel() }
         })
@@ -562,8 +571,9 @@ final class WiredStreamServer {
               !receivePending, pendingDisconnect != nil || videoReceiveBudget.canReceive(generation) else { return }
         receivePending = true
         if let wirelessCrypto {
-            wirelessCrypto.receive(on: conn) { [weak self] record in
+            wirelessCrypto.receive(on: conn) { [weak self] record, byteCount in
                 guard let self, self.activeConnection === conn, self.activeGeneration == generation else { return }
+                self.sessionTraffic.record(byteCount)
                 self.receivePending = false
                 guard let record, record.count >= TxdrProtocol.headerSize,
                       let header = TxdrPacketHeader(data: Data(record.prefix(TxdrProtocol.headerSize))),
@@ -576,6 +586,7 @@ final class WiredStreamServer {
         conn.receive(minimumIncompleteLength: TxdrProtocol.headerSize, maximumLength: TxdrProtocol.headerSize) { [weak self] content, _, _, error in
             guard let self else { return }
             guard self.activeConnection === conn, self.activeGeneration == generation else { return }
+            self.sessionTraffic.record(content?.count ?? 0)
             self.receivePending = false
             if error != nil {
                 conn.cancel()
@@ -603,6 +614,7 @@ final class WiredStreamServer {
         conn.receive(minimumIncompleteLength: length, maximumLength: length) { [weak self] content, _, _, error in
             guard let self else { return }
             guard self.activeConnection === conn, self.activeGeneration == generation else { return }
+            self.sessionTraffic.record(content?.count ?? 0)
             self.receivePending = false
             guard error == nil, let payload = content, payload.count == length else {
                 conn.cancel()

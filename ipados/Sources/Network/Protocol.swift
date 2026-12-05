@@ -215,6 +215,8 @@ struct TxdrLinkDiagnostics {
     var verdictState: UInt8 = 0
     var verdictReasons: UInt16 = 0
     var hasCanonicalVerdict = false
+    var roundTripUs: UInt32?
+    var retransmitPpm: UInt32?
 
     init?(data: Data) {
         guard data.count >= TxdrProtocol.linkDiagnosticsSize else { return nil }
@@ -236,6 +238,12 @@ struct TxdrLinkDiagnostics {
             hasCanonicalVerdict = true
             verdictState = data[data.startIndex + 32]
             verdictReasons = data.readLE(UInt16.self, at: 34)
+        }
+        if data.count >= 44 {
+            let rtt = data.readLE(UInt32.self, at: 36)
+            let retransmits = data.readLE(UInt32.self, at: 40)
+            roundTripUs = rtt > 0 ? rtt : nil
+            retransmitPpm = retransmits <= 1_000_000 ? retransmits : nil
         }
     }
 }

@@ -32,6 +32,8 @@ final class TelemetryState {
     var targetBitrateMbps: Double = 0
     var measuredPayloadMbps: Double = 0
     var hasLinkDiagnostics = false
+    var tcpRoundTripMs: Double?
+    var tcpRetransmitPercent: Double?
     var hostOutputFps: Double = 0
     var negotiatedRateMbps: UInt32 = 0
     var negotiatedRateKnown = false
@@ -1071,6 +1073,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func endStream() {
         telemetry.connected = false
+        telemetry.tcpRoundTripMs = nil
+        telemetry.tcpRetransmitPercent = nil
         hostSupportsVirtualKeyboard = false
         hostSupportsDisplayTargets = false
         hostSupportsInputText = false
@@ -1233,7 +1237,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
         server.onLinkDiagnostics = { [weak self] diagnostic in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.telemetry.connected, !self.manuallyDisconnected,
+                      !self.connectionPreferences.webRTC else { return }
                 self.telemetry.transportLabel = self.transportLabel(diagnostic.transportActive) + " / TXDR TCP"
                 self.telemetry.width = diagnostic.streamWidth
                 self.telemetry.height = diagnostic.streamHeight
@@ -1252,6 +1257,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.telemetry.verdictState = diagnostic.verdictState
                 self.telemetry.verdictReasons = diagnostic.verdictReasons
                 self.telemetry.hasCanonicalVerdict = diagnostic.hasCanonicalVerdict
+                self.telemetry.tcpRoundTripMs = diagnostic.roundTripUs.map { Double($0) / 1_000 }
+                self.telemetry.tcpRetransmitPercent = diagnostic.retransmitPpm.map { Double($0) / 10_000 }
             }
         }
 
@@ -1435,6 +1442,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     queueWaitUs: meanQueueWaitUs
                 )
                 self.sendClientStats(stats)
+                if self.connectionPreferences.webRTC && !self.hudContainer.isHidden &&
+                    (self.hudMetrics[.sessionTraffic] || self.hudMetrics[.connectionLatency] || self.hudMetrics[.packetLoss]) {
+                    self.webRTC.sampleNetworkStats { [weak self] in self?.updateHudLabel() }
+                }
 
                 // Client-side OLED burn-in safety if stream freezes/idles
                 if self.oledProtectEnabled && !self.isOledBlackActive {
@@ -1577,6 +1588,13 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let presentedHeight = telemetry.presentedHeight
         statsLock.unlock()
         let presentedSize = presentedWidth > 0 && presentedHeight > 0 ? "\(presentedWidth)×\(presentedHeight)" : "—"
+        let isWebRTC = connectionPreferences.webRTC
+        let traffic = hudMetrics[.sessionTraffic] ? (isWebRTC ? webRTC.sessionTrafficBytes : server.sessionTrafficBytes) : nil
+        let trafficText = traffic.map { ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .decimal) } ?? "—"
+        let rtt = isWebRTC ? webRTC.roundTripMs : telemetry.tcpRoundTripMs
+        let latencyText = rtt.map { "\(decimal($0, places: 1)) ms" } ?? "—"
+        let loss = isWebRTC ? webRTC.videoPacketLossPercent : telemetry.tcpRetransmitPercent
+        let lossText = loss.map { "\(decimal($0, places: 2))%" } ?? "—"
         let lines = [
             hudMetrics.line([
                 (.syncRate, text("同步 \(decimal(telemetry.vsyncHz)) Hz", "VSync \(decimal(telemetry.vsyncHz)) Hz")),
@@ -1602,6 +1620,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             ]),
             hudMetrics.line([(.negotiatedRate, activeTransport < 3 ? linkRate : nil),
                              (.cable, activeTransport < 3 ? cableRate : nil)]),
+            hudMetrics.line([
+                (.sessionTraffic, text("已用流量 \(trafficText)", "Data used \(trafficText)")),
+                (.connectionLatency, text("往返 \(latencyText)", "RTT \(latencyText)")),
+                (.packetLoss, isWebRTC ? text("视频丢包 \(lossText)", "Video packet loss \(lossText)")
+                    : text("TCP 下行重传 \(lossText)", "TCP downlink retransmissions \(lossText)"))
+            ]),
             hudMetrics[.outputVerdict] ? performanceOutputStatus() : nil,
             hudMetrics.line([
                 (.capture, ms(text("采集", "Cap"), telemetry.captureMs)),

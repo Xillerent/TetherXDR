@@ -40,6 +40,17 @@ struct DisplayTargetProtocolTests {
         let smaller = status.presentationSize(in: CGSize(width: 300, height: 120), nativeScale: 2)!
         precondition(abs(smaller.height - 120) < 0.01)
         precondition(abs(smaller.width / smaller.height - 16.0 / 9.0) < 0.001)
+
+        var diagnostics = Data(repeating: 0, count: 36)
+        let legacy = TxdrLinkDiagnostics(data: diagnostics)!
+        precondition(legacy.hasCanonicalVerdict && legacy.roundTripUs == nil && legacy.retransmitPpm == nil)
+        diagnostics.appendLE(UInt32(24_000))
+        diagnostics.appendLE(UInt32(0))
+        let connected = TxdrLinkDiagnostics(data: diagnostics)!
+        precondition(connected.roundTripUs == 24_000 && connected.retransmitPpm == 0)
+        diagnostics.replaceSubrange(36..<44, with: [0, 0, 0, 0, 255, 255, 255, 255])
+        let unknown = TxdrLinkDiagnostics(data: diagnostics)!
+        precondition(unknown.roundTripUs == nil && unknown.retransmitPpm == nil)
         print("Display target wire format and aspect fit passed")
     }
 

@@ -14,12 +14,14 @@ struct VirtualKeyboardButton: Identifiable, Codable, Equatable {
     var heightScale: Double = 1
     /// Per-button corner radius in points; 14 preserves the original appearance.
     var cornerRadius: Double = 14
+    /// Hidden mappings stay saved but are omitted from the floating overlay.
+    var isHidden: Bool = false
 
-    private enum CodingKeys: String, CodingKey { case id, usages, x, y, size, customLabel, widthScale, heightScale, cornerRadius }
+    private enum CodingKeys: String, CodingKey { case id, usages, x, y, size, customLabel, widthScale, heightScale, cornerRadius, isHidden }
 
     init(id: UUID = UUID(), usages: [UInt8], x: Double, y: Double, size: Double,
          customLabel: String? = nil, widthScale: Double = 1, heightScale: Double = 1,
-         cornerRadius: Double = 14) {
+         cornerRadius: Double = 14, isHidden: Bool = false) {
         self.id = id
         self.usages = usages
         self.x = x
@@ -29,6 +31,7 @@ struct VirtualKeyboardButton: Identifiable, Codable, Equatable {
         self.widthScale = widthScale
         self.heightScale = heightScale
         self.cornerRadius = cornerRadius
+        self.isHidden = isHidden
     }
 
     init(from decoder: Decoder) throws {
@@ -42,6 +45,7 @@ struct VirtualKeyboardButton: Identifiable, Codable, Equatable {
         widthScale = try values.decodeIfPresent(Double.self, forKey: .widthScale) ?? 1
         heightScale = try values.decodeIfPresent(Double.self, forKey: .heightScale) ?? 1
         cornerRadius = try values.decodeIfPresent(Double.self, forKey: .cornerRadius) ?? 14
+        isHidden = try values.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
     }
 
     func title(chinese: Bool) -> String {
@@ -79,6 +83,12 @@ struct VirtualKeyboardLayout: Codable, Equatable {
             }
         }
         return (0.04, 0.87)
+    }
+
+    mutating func setHidden(_ hidden: Bool, for ids: Set<UUID>) {
+        for index in buttons.indices where ids.contains(buttons[index].id) {
+            buttons[index].isHidden = hidden
+        }
     }
 
     var sanitized: Self {

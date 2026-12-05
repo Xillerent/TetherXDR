@@ -16,7 +16,7 @@ enum PerformanceHUDGroup: CaseIterable, Hashable {
 enum PerformanceHUDMetric: String, CaseIterable, Identifiable {
     case syncRate, presentedFPS, hostFPS, streamSize, streamColor, streamChroma, decoder, outputVerdict
     case configuredRefresh, pipelineFPS, presentedSize
-    case connection, measuredBitrate, targetBitrate, negotiatedRate, cable
+    case connection, measuredBitrate, targetBitrate, sessionTraffic, connectionLatency, packetLoss, negotiatedRate, cable
     case capture, convert, encode, transfer, decode, queue, render, total
     case thermalState, lowPowerMode
 
@@ -27,7 +27,8 @@ enum PerformanceHUDMetric: String, CaseIterable, Identifiable {
         case .syncRate, .presentedFPS, .hostFPS, .streamSize, .streamColor, .streamChroma, .decoder,
              .outputVerdict, .configuredRefresh, .pipelineFPS, .presentedSize:
             return .display
-        case .connection, .measuredBitrate, .targetBitrate, .negotiatedRate, .cable:
+        case .connection, .measuredBitrate, .targetBitrate, .sessionTraffic, .connectionLatency, .packetLoss,
+             .negotiatedRate, .cable:
             return .connection
         case .capture, .convert, .encode, .transfer, .decode, .queue, .render, .total:
             return .latency
@@ -38,7 +39,8 @@ enum PerformanceHUDMetric: String, CaseIterable, Identifiable {
 
     var enabledByDefault: Bool {
         switch self {
-        case .configuredRefresh, .pipelineFPS, .presentedSize, .thermalState, .lowPowerMode: return false
+        case .configuredRefresh, .pipelineFPS, .presentedSize, .sessionTraffic, .connectionLatency, .packetLoss,
+             .thermalState, .lowPowerMode: return false
         default: return true
         }
     }
@@ -59,6 +61,9 @@ enum PerformanceHUDMetric: String, CaseIterable, Identifiable {
         case .connection: return chinese ? "连接方式与状态" : "Connection Type & Status"
         case .measuredBitrate: return chinese ? "实测码率" : "Measured Bitrate"
         case .targetBitrate: return chinese ? "目标码率" : "Target Bitrate"
+        case .sessionTraffic: return chinese ? "本次连接已用流量" : "Session Data Usage"
+        case .connectionLatency: return chinese ? "连接往返延迟" : "Connection Round-Trip Time"
+        case .packetLoss: return chinese ? "丢包与重传" : "Packet Loss & Retransmission"
         case .negotiatedRate: return chinese ? "有线协商速率" : "Negotiated Wired Rate"
         case .cable: return chinese ? "线材能力" : "Cable Capability"
         case .capture: return chinese ? "画面采集" : "Capture"

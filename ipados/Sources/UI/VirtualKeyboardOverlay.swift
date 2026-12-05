@@ -69,7 +69,7 @@ final class VirtualKeyboardOverlay: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         let area = safeAreaLayoutGuide.layoutFrame
-        for button in layout.buttons {
+        for button in layout.buttons where !button.isHidden {
             guard let view = keyViews[button.id] else { continue }
             let size = renderedSize(for: button, in: area)
             let width = min(area.width, size * CGFloat(button.widthScale))
@@ -83,7 +83,7 @@ final class VirtualKeyboardOverlay: UIView {
         // If rotation or a size class change shrinks the safe area, persist clamped
         // normalized coordinates so the keys remain reachable after relayout.
         var changed = false
-        for index in layout.buttons.indices {
+        for index in layout.buttons.indices where !layout.buttons[index].isHidden {
             let size = renderedSize(for: layout.buttons[index], in: area)
             let width = min(area.width, size * CGFloat(layout.buttons[index].widthScale))
             let height = min(area.height, size * CGFloat(layout.buttons[index].heightScale))
@@ -128,7 +128,7 @@ final class VirtualKeyboardOverlay: UIView {
         for view in keyViews.values { view.removeFromSuperview() }
         keyViews.removeAll()
         guard layout.isEnabled else { return }
-        for button in layout.buttons {
+        for button in layout.buttons where !button.isHidden {
             let view = FloatingKeyboardKeyView()
             view.keyTitle = button.title(chinese: chinese)
             view.accessibilityLabel = button.title(chinese: chinese)

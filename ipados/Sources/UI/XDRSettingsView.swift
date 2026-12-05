@@ -142,21 +142,12 @@ struct XDRSettingsView: View {
 
                 Section {
                     NavigationLink {
-                        Form {
-                            VirtualKeyboardSettingsView(layout: $values.virtualKeyboardLayout, chinese: chinese) { id in
+                        VirtualKeyboardSettingsView(
+                            layout: $values.virtualKeyboardLayout, chinese: chinese,
+                            editButton: { id in
                                 onAction(.editKeyboardButton(id, { revised in values.virtualKeyboardLayout = revised }))
-                            }
-                            if values.virtualKeyboardLayout.isEnabled && !values.virtualKeyboardLayout.buttons.isEmpty {
-                                Section {
-                                    rowButton("调整按键浮窗", "Arrange Floating Keys",
-                                              icon: "arrow.up.and.down.and.arrow.left.and.right", action: .editKeyboardPosition)
-                                } footer: {
-                                    Text(text("拖动浮窗移动，双指捏合调整大小。", "Drag to move a key. Pinch to resize it."))
-                                }
-                            }
-                        }
-                        .navigationTitle(text("虚拟键盘映射", "Virtual Keyboard Mapping"))
-                        .navigationBarTitleDisplayMode(.inline)
+                            }, arrangeButtons: { onAction(.editKeyboardPosition) }
+                        )
                     } label: {
                         Label(text("虚拟键盘映射", "Virtual Keyboard Mapping"), systemImage: "keyboard")
                     }

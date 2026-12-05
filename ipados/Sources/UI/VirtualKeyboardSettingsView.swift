@@ -1,14 +1,45 @@
 import SwiftUI
 
-/// Settings section; safe to embed inside the app's existing settings NavigationStack.
+/// Navigation destination for managing floating keys.
 struct VirtualKeyboardSettingsView: View {
     @Binding var layout: VirtualKeyboardLayout
     let chinese: Bool
     let editButton: (UUID?) -> Void
+    let arrangeButtons: () -> Void
     @State private var isSelecting = false
     @State private var selectedIDs: Set<UUID> = []
 
     var body: some View {
+        Form {
+            keySettings
+            if layout.isEnabled && layout.buttons.contains(where: { !$0.isHidden }) {
+                Section {
+                    Button(action: arrangeButtons) {
+                        Label(chinese ? "调整按键浮窗" : "Arrange Floating Keys", systemImage: "arrow.up.and.down.and.arrow.left.and.right")
+                            .padding(.vertical, 5)
+                    }
+                } footer: {
+                    Text(chinese ? "拖动浮窗移动，双指捏合调整大小。" : "Drag to move a key. Pinch to resize it.")
+                }
+            }
+        }
+        .navigationTitle(chinese ? "虚拟键盘映射" : "Virtual Keyboard Mapping")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if isSelecting {
+                ToolbarItem(placement: .topBarTrailing) { selectionActions }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button(isSelecting ? (chinese ? "完成" : "Done") : (chinese ? "选择" : "Select")) {
+                    isSelecting.toggle()
+                    selectedIDs.removeAll()
+                }
+                .disabled(!isSelecting && layout.buttons.isEmpty)
+            }
+        }
+    }
+
+    private var keySettings: some View {
         Section {
             Toggle(chinese ? "启用虚拟键盘" : "Enable Virtual Keyboard", isOn: $layout.isEnabled)
             if layout.buttons.isEmpty {
@@ -21,7 +52,9 @@ struct VirtualKeyboardSettingsView: View {
                     Button {
                         if isSelecting {
                             if !selectedIDs.insert(button.id).inserted { selectedIDs.remove(button.id) }
-                        } else { editButton(button.id) }
+                        } else {
+                            editButton(button.id)
+                        }
                     } label: {
                         HStack(spacing: 12) {
                             if isSelecting {
@@ -82,33 +115,23 @@ struct VirtualKeyboardSettingsView: View {
                  ? "按键可发送单个键或组合键。编辑时可分别选择左右修饰键；选中按键后，拖动按键主体可移动，拖动四角控制点可分别调整宽度和高度。"
                  : "Buttons can send a key or chord. Choose left and right modifiers separately. Select a key, drag its body to move it, or drag a corner handle to resize its width and height independently.")
         }
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                if isSelecting {
-                    Menu {
-                        Button(chinese ? "选择全部" : "Select All", systemImage: "checkmark.circle") {
-                            selectedIDs = Set(layout.buttons.map(\.id))
-                        }
-                        Button(chinese ? "隐藏所选" : "Hide Selected", systemImage: "eye.slash") { batchSetHidden(true) }
-                            .disabled(!layout.buttons.contains { selectedIDs.contains($0.id) && !$0.isHidden })
-                        Button(chinese ? "恢复所选" : "Restore Selected", systemImage: "eye") { batchSetHidden(false) }
-                            .disabled(!layout.buttons.contains { selectedIDs.contains($0.id) && $0.isHidden })
-                        Button(role: .destructive) { batchDelete() } label: {
-                            Label(chinese ? "删除所选" : "Delete Selected", systemImage: "trash")
-                        }
-                        .disabled(selectedIDs.isEmpty)
-                    } label: {
-                        Label(chinese ? "管理（\(selectedIDs.count)）" : "Manage (\(selectedIDs.count))", systemImage: "ellipsis.circle")
-                    }
-                    Button(chinese ? "完成" : "Done") {
-                        isSelecting = false
-                        selectedIDs.removeAll()
-                    }
-                } else {
-                    Button(chinese ? "选择" : "Select", systemImage: "checklist") { isSelecting = true }
-                        .disabled(layout.buttons.isEmpty)
-                }
+    }
+
+    private var selectionActions: some View {
+        Menu {
+            Button(chinese ? "选择全部" : "Select All", systemImage: "checkmark.circle") {
+                selectedIDs = Set(layout.buttons.map(\.id))
             }
+            Button(chinese ? "隐藏所选" : "Hide Selected", systemImage: "eye.slash") { batchSetHidden(true) }
+                .disabled(!layout.buttons.contains { selectedIDs.contains($0.id) && !$0.isHidden })
+            Button(chinese ? "恢复所选" : "Restore Selected", systemImage: "eye") { batchSetHidden(false) }
+                .disabled(!layout.buttons.contains { selectedIDs.contains($0.id) && $0.isHidden })
+            Button(role: .destructive) { batchDelete() } label: {
+                Label(chinese ? "删除所选" : "Delete Selected", systemImage: "trash")
+            }
+            .disabled(selectedIDs.isEmpty)
+        } label: {
+            Text(chinese ? "操作（\(selectedIDs.count)）" : "Actions (\(selectedIDs.count))")
         }
     }
 

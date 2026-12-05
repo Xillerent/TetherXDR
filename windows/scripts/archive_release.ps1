@@ -19,6 +19,10 @@ $exe = Join-Path $winRelease "TetherXDR.exe"
 $ipaSource = if ($IpaPath) { (Resolve-Path -LiteralPath $IpaPath -ErrorAction Stop).Path } else { "" }
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Expected Windows executable not found: $exe" }
 if ($ipaSource -and -not $ipaSource.EndsWith(".ipa", [StringComparison]::OrdinalIgnoreCase)) { throw "iPadOS input must be an .ipa file." }
+$exeVersion = (Get-Item -LiteralPath $exe).VersionInfo
+if ($exeVersion.ProductVersion -ne $VersionTag -or $exeVersion.ProductPrivatePart -ne $meta.buildNumber) {
+    throw "Windows executable version or build differs from release-version.json."
+}
 
 $winZip = Join-Path $binDir ("TetherXDR-Windows-x64-" + $VersionTag + ".zip")
 $ipaDst = if ($ipaSource) { Join-Path $binDir ("TetherXDR-iPadOS-" + $VersionTag + "-unsigned.ipa") } else { "" }

@@ -2,6 +2,14 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.32 · Build 34 · 2026-12-05
+
+- Windows 与 iPadOS 同版本归档。最新 Windows 启动入口使用同一版本号下已归档的双端包。
+- iPad 性能浮窗可选显示本次流量、往返延迟，以及 TCP 下行重传或 WebRTC 视频丢包。手动断开后重新累计流量。
+- 自定义虚拟按键支持单项和批量隐藏、恢复及删除，可调浮动按键不透明度。
+- Windows 调整 Tailscale TCP 发送窗口，并为 90 Hz 及以上的无线 HEVC 使用 NVENC P2。编码时间已对照测量，端到端表现仍取决于 UDP 直连或中继路径。
+- 包含 WebRTC 公网连接原型。原型需要可达的信令服务，支持直连与 TURN。
+
 ## v0.1.0-alpha.23 · 2026-12-04
 
 - 恢复 iPad 后台保活。进入后台后暂停串流、保留扩展屏和布局。回到前台自动恢复画面。

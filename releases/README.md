@@ -7,10 +7,10 @@ The release identity is recorded in [`../release-version.json`](../release-versi
 From the repository root in PowerShell, run:
 
 ```powershell
-./windows/scripts/build_release.ps1
+./windows/scripts/build_release.ps1 -IpaPath C:\path\to\TetherXDR-iPad-unsigned.ipa
 ```
 
-The script builds Windows into `releases/<versionTag>/build/windows/Release`, then archives the runnable folder under `releases/<versionTag>/binaries/`. It does not use `windows/out/`. To include an already built unsigned iPad package in the same archive and catalog, pass `-IpaPath <path-to-ipa>`.
+The script builds Windows into `releases/<versionTag>/build/windows/Release` and archives it alongside the supplied iPadOS IPA. Use the same `versionTag` and build number on both platforms. Before publishing, verify the Windows file and UI versions and the IPA's `TetherXDRReleaseVersion` and `CFBundleVersion`.
 
 The archive step refuses to replace an existing package or release snapshot. Keep prior folders in place; build a new version by updating the version record and matching app metadata first. Large binaries remain local/ignored by Git as before. `artifacts.json` records each archived filename, byte size, and SHA-256 digest.
 
@@ -21,4 +21,8 @@ The archive step refuses to replace an existing package or release snapshot. Kee
 - `./releases/run_windows.ps1 -VersionTag v0.1.0-alpha.8` selects a historical Windows build.
 - `./releases/select_release.ps1` lists available versions and opens the chosen package folder in Explorer.
 
-`latest.json` is regenerated from packages that actually exist under each version's `binaries/` folder. Until a new package is archived, the previous available package remains the latest runnable one.
+`latest.json` lists archived packages and points both latest entries to the highest version with a Windows ZIP and an iPadOS IPA. Single-platform builds can be archived and opened by explicit version.
+
+## GitHub releases
+
+For each completed version, push the verified source and relevant documentation. Tag the matching source commit, then publish a GitHub prerelease for alpha versions with both packages, `artifacts.json`, and release notes. Verify the online tag and asset checksums against the local archive.

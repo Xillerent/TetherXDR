@@ -14,7 +14,7 @@ TetherXDR 把 iPad 用作 Windows 的扩展屏或数位屏。项目以 11 寸 M4
 
 ## 开始使用
 
-1. 下载并解压 Windows ZIP。先运行包内的 `vdd/install_vdd.ps1` 安装签名的 MttVDD 驱动，然后打开 `TetherXDR.exe`。
+1. 从同一个 GitHub Release 下载版本号一致的 Windows ZIP 与 iPadOS IPA。解压 Windows ZIP，运行包内的 `vdd/install_vdd.ps1` 安装签名的 MttVDD 驱动，然后打开 `TetherXDR.exe`。
 2. 使用你的签名工具安装 iPadOS 的未签名 IPA，连接 USB 并打开 XDR。无线使用方法见上方连接说明。
 3. 在 Windows 选择扩展屏位置，在 iPad「XDR → 设置」设置笔刷压力和手势。
 

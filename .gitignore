@@ -24,6 +24,9 @@ releases/*/binaries/
 releases/*/build/
 releases/*/runtime/
 releases/*/candidate/*.zip
+/releases/Windows/
+/releases/.windows-runtime-*
+/releases/.windows-runtime.lock
 
 # macOS / Xcode
 .DS_Store

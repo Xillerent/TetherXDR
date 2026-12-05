@@ -4,9 +4,17 @@ $ErrorActionPreference = "Stop"
 $releaseRoot = $PSScriptRoot
 if ($Candidate -and -not $VersionTag) { throw "Choose an explicit version for a candidate." }
 if (-not $VersionTag) {
-    $catalog = Get-Content -LiteralPath (Join-Path $releaseRoot "latest.json") -Raw | ConvertFrom-Json
-    $VersionTag = $catalog.latestWindows
-    if (-not $VersionTag) { throw "No Windows release is available in latest.json." }
+    $refresh = Join-Path (Split-Path -Parent $releaseRoot) "windows\scripts\update_release_catalog.ps1"
+    $catalog = & $refresh -PassThru
+    if (-not $catalog.latestWindows) { throw "No archived Windows release is available." }
+    $runtimeDir = Join-Path $releaseRoot "Windows"
+    $exe = Join-Path $runtimeDir "TetherXDR.exe"
+    if ($PrepareOnly) {
+        Write-Output $exe
+    } elseif (!(Get-Process -Name TetherXDR -ErrorAction SilentlyContinue | Where-Object Path -eq $exe)) {
+        Start-Process -FilePath $exe -WorkingDirectory $runtimeDir
+    }
+    return
 }
 if ($VersionTag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$') {
     throw "Invalid version tag: $VersionTag"

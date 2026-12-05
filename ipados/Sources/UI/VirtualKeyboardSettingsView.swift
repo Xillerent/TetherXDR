@@ -12,13 +12,23 @@ struct VirtualKeyboardSettingsView: View {
     var body: some View {
         Form {
             keySettings
-            if layout.isEnabled && layout.buttons.contains(where: { !$0.isHidden }) {
-                Section {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    let title = chinese ? "按键不透明度" : "Key Opacity"
+                    LabeledContent(title, value: layout.buttonOpacity.formatted(.percent.precision(.fractionLength(0))))
+                    Slider(value: $layout.buttonOpacity, in: VirtualKeyboardLayout.buttonOpacityRange, step: 0.01) {
+                        Text(title)
+                    }
+                }
+                .padding(.vertical, 5)
+                if layout.isEnabled && layout.buttons.contains(where: { !$0.isHidden }) {
                     Button(action: arrangeButtons) {
                         Label(chinese ? "调整按键浮窗" : "Arrange Floating Keys", systemImage: "arrow.up.and.down.and.arrow.left.and.right")
                             .padding(.vertical, 5)
                     }
-                } footer: {
+                }
+            } footer: {
+                if layout.isEnabled && layout.buttons.contains(where: { !$0.isHidden }) {
                     Text(chinese ? "拖动浮窗移动，双指捏合调整大小。" : "Drag to move a key. Pinch to resize it.")
                 }
             }

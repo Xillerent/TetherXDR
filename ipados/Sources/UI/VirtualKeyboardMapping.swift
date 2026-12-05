@@ -58,10 +58,27 @@ struct VirtualKeyboardButton: Identifiable, Codable, Equatable {
 
 struct VirtualKeyboardLayout: Codable, Equatable {
     static let storageKey = "TetherXDR.virtualKeyboard.layout"
+    static let buttonOpacityRange = 0.1...1.0
     var isEnabled: Bool
     var buttons: [VirtualKeyboardButton]
+    var buttonOpacity: Double
 
     static let defaults = VirtualKeyboardLayout(isEnabled: false, buttons: [])
+
+    private enum CodingKeys: String, CodingKey { case isEnabled, buttons, buttonOpacity }
+
+    init(isEnabled: Bool, buttons: [VirtualKeyboardButton], buttonOpacity: Double = 1) {
+        self.isEnabled = isEnabled
+        self.buttons = buttons
+        self.buttonOpacity = buttonOpacity
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        isEnabled = try values.decode(Bool.self, forKey: .isEnabled)
+        buttons = try values.decode([VirtualKeyboardButton].self, forKey: .buttons)
+        buttonOpacity = (try? values.decode(Double.self, forKey: .buttonOpacity)) ?? 1
+    }
 
     static func load(from defaultsStore: UserDefaults = .standard) -> VirtualKeyboardLayout {
         guard let data = defaultsStore.data(forKey: storageKey),
@@ -93,6 +110,8 @@ struct VirtualKeyboardLayout: Codable, Equatable {
 
     var sanitized: Self {
         var copy = self
+        copy.buttonOpacity = min(Self.buttonOpacityRange.upperBound,
+                                 max(Self.buttonOpacityRange.lowerBound, buttonOpacity.isFinite ? buttonOpacity : 1))
         copy.buttons = buttons.filter { $0.isValid && $0.x.isFinite && $0.y.isFinite && $0.size.isFinite }
             .map { button in
                 var b = button

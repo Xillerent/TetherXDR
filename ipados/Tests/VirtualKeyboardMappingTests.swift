@@ -68,7 +68,7 @@ private enum VirtualKeyboardMappingTests {
         let store = UserDefaults(suiteName: "VirtualKeyboardMappingTests")!
         store.removePersistentDomain(forName: "VirtualKeyboardMappingTests")
         let button = VirtualKeyboardButton(usages: [0xE0, 0x1E], x: 0.4, y: 0.7, size: 72, customLabel: "Ctrl+1", isHidden: true)
-        let layout = VirtualKeyboardLayout(isEnabled: true, buttons: [button])
+        let layout = VirtualKeyboardLayout(isEnabled: true, buttons: [button], buttonOpacity: 0.42)
         layout.save(to: store)
         let decoded = VirtualKeyboardLayout.load(from: store)
         require(decoded == layout, "Saved layout should decode identically")
@@ -80,10 +80,11 @@ private enum VirtualKeyboardMappingTests {
     private static func testSanitization() {
         let bad = VirtualKeyboardButton(usages: [0x1E, 0xE0], x: -0.2, y: 1.4, size: 12)
         let good = VirtualKeyboardButton(usages: [0xE0, 0x1E], x: -0.2, y: 1.4, size: 12)
-        let clean = VirtualKeyboardLayout(isEnabled: true, buttons: [bad, good]).sanitized
+        let clean = VirtualKeyboardLayout(isEnabled: true, buttons: [bad, good], buttonOpacity: -0.25).sanitized
         require(clean.buttons.count == 1, "Invalid chord should be removed")
         require(clean.buttons[0].x == 0 && clean.buttons[0].y == 1, "Positions should clamp to normalized bounds")
         require(clean.buttons[0].size == VirtualKeyboardButtonMetrics.sizeRange.lowerBound, "Button size should clamp to minimum")
+        require(clean.buttonOpacity == VirtualKeyboardLayout.buttonOpacityRange.lowerBound, "Opacity should clamp to minimum")
     }
 
     private static func testLegacyLayoutDecoding() throws {
@@ -94,6 +95,7 @@ private enum VirtualKeyboardMappingTests {
         require(button.widthScale == 1 && button.heightScale == 1 && button.cornerRadius == 14,
                 "Older layouts should decode as square keys with the previous radius")
         require(!button.isHidden, "Older mappings should default to visible")
+        require(decoded.buttonOpacity == 1, "Older layouts should retain their original key opacity")
     }
 
     private static func testBatchVisibilityPreservesUnselectedMappings() {

@@ -18,6 +18,7 @@ final class VirtualKeyboardOverlay: UIView {
     private var usageCounts: [UInt8: Int] = [:]
     private var usageOrder: [UInt8] = []
     private var selectedButtonID: UUID?
+    private var keyOpacity: CGFloat { editing ? 1 : CGFloat(layout.buttonOpacity) }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -33,8 +34,15 @@ final class VirtualKeyboardOverlay: UIView {
     }
 
     func apply(layout: VirtualKeyboardLayout, chinese: Bool) {
+        let updated = layout.sanitized
+        if self.chinese == chinese, self.layout.isEnabled == updated.isEnabled,
+           self.layout.buttons == updated.buttons, self.layout.buttonOpacity != updated.buttonOpacity {
+            self.layout = updated
+            for view in keyViews.values { view.alpha = keyOpacity }
+            return
+        }
         releaseAll()
-        self.layout = layout.sanitized
+        self.layout = updated
         self.chinese = chinese
         rebuildKeys()
         setNeedsLayout()
@@ -52,7 +60,10 @@ final class VirtualKeyboardOverlay: UIView {
         releaseAll()
         self.editing = editing
         accessibilityElementsHidden = !inputEnabled && !editing
-        for view in keyViews.values { view.isEditing = editing }
+        for view in keyViews.values {
+            view.isEditing = editing
+            view.alpha = keyOpacity
+        }
         setNeedsLayout()
     }
 
@@ -130,6 +141,7 @@ final class VirtualKeyboardOverlay: UIView {
         guard layout.isEnabled else { return }
         for button in layout.buttons where !button.isHidden {
             let view = FloatingKeyboardKeyView()
+            view.alpha = keyOpacity
             view.keyTitle = button.title(chinese: chinese)
             view.accessibilityLabel = button.title(chinese: chinese)
             view.accessibilityValue = editing && selectedButtonID == button.id

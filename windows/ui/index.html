@@ -229,6 +229,17 @@
       <button class="btn" onclick="sendAction('show_wireless_key')" data-i18n="b_show_key">显示配对密钥</button>
     </div>
     <small id="wirelessError" role="status"></small>
+    <details id="webrtcSettings" hidden>
+      <summary data-i18n="remote_title">WebRTC 公网连接（原型）</summary>
+      <div class="row"><label for="webrtcSignal" data-i18n="remote_signal">信令服务 URL</label><input id="webrtcSignal" type="text" placeholder="https://signal.example.com" maxlength="512" spellcheck="false"></div>
+      <div class="row"><label for="webrtcStun" data-i18n="remote_stun">STUN URL（可选）</label><input id="webrtcStun" type="text" placeholder="stun:example.com:3478" maxlength="300" spellcheck="false"></div>
+      <div class="row"><label for="webrtcTurn" data-i18n="remote_turn">TURN/UDP URL（可选）</label><input id="webrtcTurn" type="text" placeholder="turn:example.com:3478" maxlength="300" spellcheck="false"></div>
+      <div class="row"><label for="webrtcUser" data-i18n="remote_user">TURN 用户名</label><input id="webrtcUser" type="text" maxlength="256" autocomplete="off" spellcheck="false"></div>
+      <div class="row"><label for="webrtcPass" data-i18n="remote_pass">TURN 密码</label><input id="webrtcPass" type="password" maxlength="256" autocomplete="off"></div>
+      <div class="row"><label for="webrtcForce" data-i18n="remote_force">仅用 TURN（测试中继）</label><input id="webrtcForce" type="checkbox"></div>
+      <button class="btn" onclick="applyWebRtc()" data-i18n="remote_apply">应用 WebRTC 设置</button>
+      <small id="webrtcStatus" role="status"></small>
+    </details>
   </div>
 
   <div class="card" style="margin-top:14px;">
@@ -257,6 +268,7 @@ const dict = {
   zh: {
     subtitle: 'Windows 扩展屏 · 有线与无线串流',
     sec_wireless:'无线连接', l_wireless:'允许已配对的 iPad 连接', s_wireless:'iPad 选择无线模式；同一 Tailscale 网络可在 iPad 手动填写下方 Tailscale IPv4。',
+    remote_title:'WebRTC 公网连接（原型）', remote_signal:'信令服务 URL', remote_stun:'STUN URL（可选）', remote_turn:'TURN/UDP URL（可选）', remote_user:'TURN 用户名', remote_pass:'TURN 密码', remote_force:'仅用 TURN（测试中继）', remote_apply:'应用 WebRTC 设置',
     l_relay:'中继地址（可选）', s_relay:'跨网时，两端填同一台中继的主机名或 IP，默认 TCP 27422。',
     b_show_key:'显示配对密钥', b_select_key:'选中密钥', b_rotate_key:'更新密钥',
     m_fps:'实时帧率', m_lat:'端到端延迟', m_bw:'实时码率', m_vdd:'虚拟显示器', m_mux:'Apple USB 服务', m_dev:'已连接设备',
@@ -280,6 +292,7 @@ const dict = {
   en: {
     subtitle: 'Windows extended display · wired and wireless streaming',
     sec_wireless:'Wireless connection', l_wireless:'Allow paired iPad connections', s_wireless:'Choose wireless on iPad. On the same Tailscale network, enter the Tailscale IPv4 below manually on iPad.',
+    remote_title:'WebRTC remote display (prototype)', remote_signal:'Signaling service URL', remote_stun:'STUN URL (optional)', remote_turn:'TURN/UDP URL (optional)', remote_user:'TURN username', remote_pass:'TURN password', remote_force:'TURN only (relay test)', remote_apply:'Apply WebRTC settings',
     l_relay:'Relay address (optional)', s_relay:'Enter the same relay hostname or IP on both devices. Default TCP port 27422.',
     b_show_key:'Show pairing key', b_select_key:'Select key', b_rotate_key:'Replace key',
     m_fps:'Live FPS', m_lat:'End-to-End', m_bw:'Bitrate', m_vdd:'Virtual Display', m_mux:'Apple USB Mux', m_dev:'Connected iPad',
@@ -417,6 +430,37 @@ function pushWireless() {
   if (window.chrome?.webview) window.chrome.webview.postMessage(JSON.stringify({cmd:'update_wireless', enabled, relay}));
 }
 
+function applyWebRtc() {
+  const read = id => document.getElementById(id).value.trim();
+  window.chrome?.webview?.postMessage(JSON.stringify({
+    cmd: 'update_webrtc', signaling: read('webrtcSignal'), stun: read('webrtcStun'),
+    turn: read('webrtcTurn'), turn_user: encodeURIComponent(read('webrtcUser')),
+    turn_password: encodeURIComponent(document.getElementById('webrtcPass').value),
+    relay_only: document.getElementById('webrtcForce').checked
+  }));
+}
+
+window.setWebRtcSupported = function(supported) {
+  document.getElementById('webrtcSettings').hidden = !supported;
+};
+
+window.webRtcConfigured = function(error) {
+  const zh = lang === 'zh';
+  const status = document.getElementById('webrtcStatus');
+  if (error === 'config') {
+    status.textContent = zh ? '检查信令 URL 和 TURN/UDP 凭据。公网信令需使用 HTTPS。' :
+      'Check the signaling URL and TURN/UDP credentials. Public signaling requires HTTPS.';
+    return;
+  }
+  if (error === 'pairing') {
+    status.textContent = zh ? '请先允许已配对的 iPad 连接。' : 'Allow paired iPad connections first.';
+    return;
+  }
+  status.textContent = document.getElementById('webrtcSignal').value.trim()
+    ? (zh ? '已应用，等待已配对的 iPad。' : 'Settings applied. Waiting for a paired iPad.')
+    : (zh ? 'WebRTC 已关闭。' : 'WebRTC is off.');
+};
+
 window.wirelessConfigured = function(error, addresses) {
   const enabled = document.getElementById('chkWireless').checked;
   const relay = document.getElementById('txtRelay').value.trim();
@@ -483,12 +527,15 @@ window.updateTelemetry = function(t) {
   document.getElementById('mDec').textContent = t.has_client_stats ? (t.client_hw_decode ? 'HW VideoToolbox' : 'SW Fallback') : '—';
   document.getElementById('mBw').textContent = `${t.bitrate_mbps.toFixed(0)} Mbps`;
   const wireless = t.active_transport === 'Tailscale' || t.active_transport.startsWith('Wireless');
-  document.getElementById('dProtocol').textContent = t.connected ? `${t.active_transport} · ${wireless ? 'AES-GCM / TCP' : 'TXDR v1 / TCP'}` : (lang === 'zh' ? '等待连接' : 'Waiting for connection');
+  const rtc = t.active_transport.startsWith('WebRTC');
+  const protocol = rtc ? 'SRTP / UDP' : wireless ? 'AES-GCM / TCP' : 'TXDR v1 / TCP';
+  document.getElementById('dProtocol').textContent = t.connected ? `${t.active_transport} · ${protocol}` : (lang === 'zh' ? '等待连接' : 'Waiting for connection');
   const rateSource = t.active_transport === 'Wired NIC' ? (lang === 'zh' ? '本机网卡报告' : 'Local NIC report') : (lang === 'zh' ? 'USB 端口报告' : 'USB port report');
   const negotiated = t.negotiated_rate_known ? (t.negotiated_rate_state === 2 ? (lang === 'zh' ? `${rateSource} ≥ ${t.link_rate_mbps} Mb/s 级（准确值未公开）` : `${rateSource} ≥ ${t.link_rate_mbps} Mb/s class (exact value unavailable)`) : `${rateSource} ${t.link_rate_mbps} Mb/s`) : (lang === 'zh' ? '未由此传输报告' : 'Not reported by this transport');
   document.getElementById('dPhy').textContent = negotiated;
   document.getElementById('dCable').textContent = t.physical_capability_known ? `${t.physical_rate_mbps} Mbps` : (lang === 'zh' ? '未知（线材未识别/测试）' : 'Unknown (cable not identified/tested)');
-  const codecName = (t.active_codec === 2 || t.active_codec === 3) ? '10-bit stream' : '8-bit/unknown stream';
+  const codecName = t.active_codec === 4 ? 'H.264 8-bit' :
+    (t.active_codec === 2 || t.active_codec === 3) ? '10-bit stream' : '8-bit/unknown stream';
   const colorName = ['Rec.709','Display P3 SDR','BT.2020 PQ HDR10'][t.active_color_space] || 'color unknown';
   const chromaName = t.active_chroma_mode === 1 ? '4:4:4 dual stream' : '4:2:0/other';
   const streamDetails = `${t.active_width}×${t.active_height} · ${codecName} ${colorName} · ${chromaName} · host ${Number(t.host_fps || 0).toFixed(0)} / client ${Number(t.fps || 0).toFixed(0)} FPS`;
@@ -524,6 +571,7 @@ document.addEventListener('DOMContentLoaded', () => {
   updateResolutionInfo();
   updateDisplayPlacementControl();
   sendAction('get_display_placement');
+  sendAction('get_webrtc_support');
   try {
     const saved = JSON.parse(localStorage.getItem('tetherxdr.wireless'));
     if (saved) {

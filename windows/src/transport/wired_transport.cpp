@@ -204,6 +204,25 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
         }
     }
 
+#ifdef TETHERXDR_ENABLE_WEBRTC
+    if (s == INVALID_SOCKET) {
+        if (auto session = webrtc_host_.Poll(cfg.webrtc, cfg.wireless_pairing_key)) {
+            type = session->Type();
+            outActiveTransport = type == ActiveTransport::WebRtcDirect ? "WebRTC Direct" :
+                type == ActiveTransport::WebRtcRelay ? "WebRTC TURN" : "WebRTC";
+            wireless_acceptor_.Stop();
+            {
+                std::lock_guard<std::mutex> sendLock(send_mu_);
+                webrtc_session_ = session;
+                active_type_.store(type);
+                connected_.store(true);
+            }
+            recv_thread_ = std::thread(&WiredTransport::ReceiveWebRtc, this, session);
+            TXDR_LOG_INFO("Authenticated iPad over " + outActiveTransport + ".");
+            return true;
+        }
+    }
+#endif
     auto wireless = std::unique_ptr<WirelessCrypto>{};
     if (s == INVALID_SOCKET) {
         bool viaRelay = false;
@@ -219,6 +238,9 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
     if (s == INVALID_SOCKET) {
         return false;
     }
+#ifdef TETHERXDR_ENABLE_WEBRTC
+    webrtc_host_.Stop();
+#endif
 
     {
         std::lock_guard<std::mutex> sendLock(send_mu_);
@@ -231,18 +253,34 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
     return true;
 }
 
+void WiredTransport::StopWireless() {
+    wireless_acceptor_.Stop();
+#ifdef TETHERXDR_ENABLE_WEBRTC
+    webrtc_host_.Stop();
+#endif
+}
+
 void WiredTransport::Disconnect() {
     std::lock_guard<std::mutex> lifecycle(lifecycle_mu_);
     bool wasConnected = connected_.exchange(false);
     active_nic_index_.store(0);
+#ifdef TETHERXDR_ENABLE_WEBRTC
+    std::shared_ptr<WebRtcSession> rtcSession;
+#endif
     {
         std::lock_guard<std::mutex> sendLock(send_mu_);
+#ifdef TETHERXDR_ENABLE_WEBRTC
+        rtcSession = std::move(webrtc_session_);
+#endif
         if (sock_ != INVALID_SOCKET) {
             shutdown(sock_, SD_BOTH);
             closesocket(sock_);
             sock_ = INVALID_SOCKET;
         }
     }
+#ifdef TETHERXDR_ENABLE_WEBRTC
+    if (rtcSession) rtcSession->Close();
+#endif
     if (recv_thread_.joinable()) {
         // The receive callback never owns lifecycle operations; external Stop/Connect
         // can safely wait for it to observe shutdown and exit.
@@ -301,7 +339,7 @@ bool WiredTransport::SendBuffersLocked(WSABUF* buffers, DWORD count, DWORD expec
 
 bool WiredTransport::SendPacket(PacketType type, const void* payload, uint32_t payloadSize, uint32_t flags) {
     std::lock_guard<std::mutex> lk(send_mu_);
-    if (!connected_.load() || sock_ == INVALID_SOCKET || payloadSize > 16u * 1024u * 1024u || (payloadSize && !payload)) return false;
+    if (!connected_.load() || payloadSize > 16u * 1024u * 1024u || (payloadSize && !payload)) return false;
 
     PacketHeader hdr{};
     hdr.magic = kProtocolMagic;
@@ -311,6 +349,10 @@ bool WiredTransport::SendPacket(PacketType type, const void* payload, uint32_t p
     hdr.payload_size = payloadSize;
     hdr.seq_id = send_seq_.fetch_add(1);
     hdr.timestamp_us = MonotonicClock::NowMicros();
+#ifdef TETHERXDR_ENABLE_WEBRTC
+    if (webrtc_session_) return webrtc_session_->Send(hdr, payload);
+#endif
+    if (sock_ == INVALID_SOCKET) return false;
 
     WSABUF bufs[2];
     DWORD bufCount = 1;
@@ -327,8 +369,12 @@ bool WiredTransport::SendPacket(PacketType type, const void* payload, uint32_t p
 
 bool WiredTransport::SendVideoFrame(const VideoFrameMeta& meta, const uint8_t* bitstream, uint32_t bitstreamSize) {
     std::lock_guard<std::mutex> lk(send_mu_);
-    if (!connected_.load() || sock_ == INVALID_SOCKET || bitstreamSize == 0 || !bitstream ||
+    if (!connected_.load() || bitstreamSize == 0 || !bitstream ||
         bitstreamSize > 16u * 1024u * 1024u - sizeof(VideoFrameMeta)) return false;
+#ifdef TETHERXDR_ENABLE_WEBRTC
+    if (webrtc_session_) return webrtc_session_->SendVideo(meta, bitstream, bitstreamSize);
+#endif
+    if (sock_ == INVALID_SOCKET) return false;
 
     VideoFrameMeta stamped = meta;
     stamped.send_qpc_us = MonotonicClock::NowMicros();
@@ -383,6 +429,28 @@ bool WiredTransport::SendPing() {
     p.host_send_us = MonotonicClock::NowMicros();
     return SendPacket(PacketType::Ping, &p, sizeof(p));
 }
+
+bool WiredTransport::ConsumeWebRtcKeyframeRequest() {
+#ifdef TETHERXDR_ENABLE_WEBRTC
+    std::lock_guard lock(send_mu_);
+    return webrtc_session_ && webrtc_session_->ConsumeKeyframeRequest();
+#else
+    return false;
+#endif
+}
+
+#ifdef TETHERXDR_ENABLE_WEBRTC
+void WiredTransport::ReceiveWebRtc(const std::shared_ptr<WebRtcSession>& session) {
+    PacketHeader header{};
+    std::vector<uint8_t> payload;
+    while (connected_.load() && session->Receive(header, payload)) {
+        if (on_packet_) on_packet_(header, payload);
+    }
+    const bool trigger = connected_.exchange(false);
+    session->Close();
+    if (trigger && on_disconnect_) on_disconnect_();
+}
+#endif
 
 void WiredTransport::RecvLoop(SOCKET socket) {
     auto recvExact = [&](void* dst, size_t len) -> bool {

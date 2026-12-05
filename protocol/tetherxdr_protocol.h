@@ -51,6 +51,7 @@ enum class VideoCodec : uint8_t {
     Hevc8Bit  = 1,
     Hevc10Bit = 2,
     Av110Bit  = 3,
+    H264      = 4,
 };
 
 enum class ChromaMode : uint8_t {
@@ -72,7 +73,10 @@ enum class TransportMode : uint8_t {
     WiredNic   = 2, // Force direct wired Ethernet / Thunderbolt Bridge IP
 };
 
-enum class ActiveTransport : uint8_t { None = 0, Usb = 1, WiredNic = 2, WirelessDirect = 3, WirelessRelay = 4 };
+enum class ActiveTransport : uint8_t {
+    None = 0, Usb = 1, WiredNic = 2, WirelessDirect = 3, WirelessRelay = 4,
+    WebRtcDirect = 5, WebRtcRelay = 6, WebRtcUnknown = 7,
+};
 
 enum VideoFrameFlags : uint8_t {
     kVideoFlagKeyframe   = 1u << 0,

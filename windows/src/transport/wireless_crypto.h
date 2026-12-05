@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace tetherxdr {
@@ -16,6 +17,8 @@ public:
     static std::string GeneratePairingKey();
     static bool IsPairingKey(const std::string& key);
     static std::string RelayRoom(const std::string& hexKey);
+    static std::string PairingHmac(const std::string& hexKey, std::string_view input);
+    static bool VerifyPairingHmac(const std::string& hexKey, std::string_view input, std::string_view tag);
 
     bool Accept(SOCKET socket, const std::string& hexKey);
     bool Send(SOCKET socket, const std::vector<uint8_t>& plaintext);

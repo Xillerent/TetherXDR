@@ -9,8 +9,8 @@ options:
 settings:
   base:
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "31"
-    TETHERXDR_RELEASE_VERSION: "0.1.0-alpha.28"
+    CURRENT_PROJECT_VERSION: "32"
+    TETHERXDR_RELEASE_VERSION: "0.1.0-alpha.29"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "2"
     SUPPORTS_MACCATALYST: NO
@@ -34,6 +34,8 @@ targets:
         ENABLE_BITCODE: NO
         SWIFT_OPTIMIZATION_LEVEL: "-O"
     dependencies:
+      - package: WebRTC
+        product: WebRTC
       - sdk: Metal.framework
       - sdk: MetalKit.framework
       - sdk: VideoToolbox.framework
@@ -45,3 +47,8 @@ targets:
       - sdk: AudioToolbox.framework
       - sdk: UIKit.framework
       - sdk: SwiftUI.framework
+
+packages:
+  WebRTC:
+    url: https://github.com/stasel/WebRTC.git
+    exactVersion: 158.0.0

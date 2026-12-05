@@ -56,8 +56,10 @@ public:
     ~NvencSession() { Close(); }
 
     bool Open(ApiHolder* sharedApi, ID3D11Device* device, uint32_t width, uint32_t height,
-              uint32_t fps, uint32_t bitrate, GUID presetGuid, std::string& error) {
+              uint32_t fps, uint32_t bitrate, GUID presetGuid, bool sdrH264,
+              std::string& error) {
         api_ = sharedApi;
+        sdr_h264_ = sdrH264;
         NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open{};
         open.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
         open.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
@@ -68,11 +70,12 @@ public:
         NV_ENC_PRESET_CONFIG preset{};
         preset.version = NV_ENC_PRESET_CONFIG_VER;
         preset.presetCfg.version = NV_ENC_CONFIG_VER;
-        if (!Check(api_->api.nvEncGetEncodePresetConfigEx(encoder_, NV_ENC_CODEC_HEVC_GUID,
+        const GUID codecGuid = sdr_h264_ ? NV_ENC_CODEC_H264_GUID : NV_ENC_CODEC_HEVC_GUID;
+        if (!Check(api_->api.nvEncGetEncodePresetConfigEx(encoder_, codecGuid,
                     presetGuid, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset), error,
                     "nvEncGetEncodePresetConfigEx")) return false;
         NV_ENC_CONFIG config = preset.presetCfg;
-        config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN10_GUID;
+        config.profileGUID = sdr_h264_ ? NV_ENC_H264_PROFILE_BASELINE_GUID : NV_ENC_HEVC_PROFILE_MAIN10_GUID;
         config.gopLength = NVENC_INFINITE_GOPLENGTH;
         config.frameIntervalP = 1;
         config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
@@ -80,15 +83,32 @@ public:
         config.rcParams.maxBitRate = config.rcParams.averageBitRate;
         config.rcParams.enableLookahead = 0;
         config.rcParams.enableAQ = 0;
-        config.encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
-        config.encodeCodecConfig.hevcConfig.chromaFormatIDC = 1;
-        config.encodeCodecConfig.hevcConfig.inputBitDepth = NV_ENC_BIT_DEPTH_10;
-        config.encodeCodecConfig.hevcConfig.outputBitDepth = NV_ENC_BIT_DEPTH_10;
-        config.encodeCodecConfig.hevcConfig.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+        if (sdr_h264_) {
+            auto& h264 = config.encodeCodecConfig.h264Config;
+            h264.level = NV_ENC_LEVEL_H264_42;
+            h264.repeatSPSPPS = 1;
+            h264.chromaFormatIDC = 1;
+            h264.inputBitDepth = NV_ENC_BIT_DEPTH_8;
+            h264.outputBitDepth = NV_ENC_BIT_DEPTH_8;
+            h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+            h264.h264VUIParameters.videoSignalTypePresentFlag = 1;
+            h264.h264VUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_COMPONENT;
+            h264.h264VUIParameters.videoFullRangeFlag = 0;
+            h264.h264VUIParameters.colourDescriptionPresentFlag = 1;
+            h264.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+            h264.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+            h264.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        } else {
+            config.encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
+            config.encodeCodecConfig.hevcConfig.chromaFormatIDC = 1;
+            config.encodeCodecConfig.hevcConfig.inputBitDepth = NV_ENC_BIT_DEPTH_10;
+            config.encodeCodecConfig.hevcConfig.outputBitDepth = NV_ENC_BIT_DEPTH_10;
+            config.encodeCodecConfig.hevcConfig.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+        }
 
         NV_ENC_INITIALIZE_PARAMS init{};
         init.version = NV_ENC_INITIALIZE_PARAMS_VER;
-        init.encodeGUID = NV_ENC_CODEC_HEVC_GUID;
+        init.encodeGUID = codecGuid;
         init.presetGUID = presetGuid;
         init.encodeWidth = width; init.encodeHeight = height;
         init.darWidth = width; init.darHeight = height;
@@ -120,8 +140,12 @@ public:
         if (submission_pending_) { error = "NVENC session already has an outstanding frame."; return false; }
         if (!texture || !encoder_) { error = "Encode called with no texture or initialized NVENC session."; return false; }
         D3D11_TEXTURE2D_DESC desc{}; texture->GetDesc(&desc);
-        if (desc.Width != width_ || desc.Height != height_ || desc.Format != DXGI_FORMAT_P010) {
-            error = "NVENC input texture must be P010 and match the configured dimensions."; return false;
+        const DXGI_FORMAT expectedFormat = sdr_h264_ ? DXGI_FORMAT_NV12 : DXGI_FORMAT_P010;
+        const NV_ENC_BUFFER_FORMAT bufferFormat = sdr_h264_ ? NV_ENC_BUFFER_FORMAT_NV12 : NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+        if (desc.Width != width_ || desc.Height != height_ || desc.Format != expectedFormat) {
+            error = sdr_h264_ ? "NVENC H.264 input must be NV12 and match the configured dimensions."
+                               : "NVENC HEVC input texture must be P010 and match the configured dimensions.";
+            return false;
         }
 
         if (registered_texture_.Get() != texture) {
@@ -136,7 +160,7 @@ public:
             reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
             reg.width = width_; reg.height = height_;
             reg.resourceToRegister = texture;
-            reg.bufferFormat = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+            reg.bufferFormat = bufferFormat;
             if (!Check(api_->api.nvEncRegisterResource(encoder_, &reg), error, "nvEncRegisterResource")) return false;
             registered_resource_ = reg.registeredResource;
             registered_texture_ = texture;
@@ -150,7 +174,7 @@ public:
         pic.version = NV_ENC_PIC_PARAMS_VER;
         pic.inputWidth = width_; pic.inputHeight = height_;
         pic.inputBuffer = map.mappedResource;
-        pic.bufferFmt = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+        pic.bufferFmt = bufferFormat;
         pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic.outputBitstream = bitstream_;
         pic.frameIdx = static_cast<uint32_t>(frameIndex);
@@ -219,6 +243,7 @@ private:
     NV_ENC_INPUT_PTR mapped_resource_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> registered_texture_;
     bool submission_pending_ = false;
+    bool sdr_h264_ = false;
     uint32_t width_ = 0, height_ = 0, gop_ = 240;
 };
 
@@ -226,10 +251,15 @@ DualNvEncEngine::DualNvEncEngine() = default;
 DualNvEncEngine::~DualNvEncEngine() { Shutdown(); }
 
 bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t height,
-                                 uint16_t refreshHz, uint32_t bitrateMbps, bool dual444) {
+                                 uint16_t refreshHz, uint32_t bitrateMbps, bool dual444,
+                                 bool sdrH264) {
     Shutdown(); last_error_.clear();
     if (!device || !width || !height || !refreshHz || !bitrateMbps) {
         last_error_ = "NVENC initialization requires a D3D11 device, nonzero dimensions, refresh rate, and bitrate.";
+        return false;
+    }
+    if (sdrH264 && dual444) {
+        last_error_ = "SDR H.264 uses a single NV12 stream and cannot enable dual 4:4:4.";
         return false;
     }
     // Own the API module for the lifetime of both sessions. The static is intentionally
@@ -255,12 +285,12 @@ bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t 
         if (chars > 0 && chars < ARRAYSIZE(presetOverride) && _wcsicmp(presetOverride, L"P4") == 0)
             presetGuid = NV_ENC_PRESET_P4_GUID;
     }
-    if (!base_->Open(&api, device, width, height, refreshHz, baseRate, presetGuid, last_error_)) { Shutdown(); return false; }
+    if (!base_->Open(&api, device, width, height, refreshHz, baseRate, presetGuid, sdrH264, last_error_)) { Shutdown(); return false; }
     if (dual444) {
         chroma_ = std::make_unique<NvencSession>();
         const uint32_t chromaRate = static_cast<uint32_t>(std::min<uint64_t>(total * 2ULL / 3ULL, UINT32_MAX));
         if (!chroma_->Open(&api, device, width, static_cast<uint32_t>(height) * 2u,
-                           refreshHz, chromaRate, presetGuid, last_error_)) { Shutdown(); return false; }
+                           refreshHz, chromaRate, presetGuid, false, last_error_)) { Shutdown(); return false; }
     }
     width_ = width; height_ = height; refresh_hz_ = refreshHz; dual_ = dual444;
     return true;
@@ -271,7 +301,7 @@ void DualNvEncEngine::Shutdown() {
     width_ = height_ = refresh_hz_ = 0; frame_index_ = 0; dual_ = false;
 }
 
-bool DualNvEncEngine::EncodeFrame(ID3D11Texture2D* baseP010, ID3D11Texture2D* chromaP010,
+bool DualNvEncEngine::EncodeFrame(ID3D11Texture2D* baseTexture, ID3D11Texture2D* chromaP010,
                                  bool forceIdr, DualEncodedResult& result) {
     const auto clearResult = [&result] {
         result.base_bitstream.clear();
@@ -284,7 +314,7 @@ bool DualNvEncEngine::EncodeFrame(ID3D11Texture2D* baseP010, ID3D11Texture2D* ch
     const auto start = Clock::now();
     bool baseKey = false, chromaKey = false;
     const uint64_t frameIndex = frame_index_++;
-    if (!base_->Submit(baseP010, forceIdr, frameIndex, last_error_)) return false;
+    if (!base_->Submit(baseTexture, forceIdr, frameIndex, last_error_)) return false;
     if (dual_) {
         std::string chromaError;
         if (!chromaP010 || !chroma_ || !chroma_->Submit(chromaP010, forceIdr, frameIndex, chromaError)) {

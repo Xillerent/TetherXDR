@@ -1,0 +1,436 @@
+import CryptoKit
+import Foundation
+import Security
+import UIKit
+import WebRTC
+
+/// iPad-side answerer for the authenticated, non-trickle TetherXDR WebRTC session.
+/// TXDR packets stay on the reliable data channel; video is delivered as native RTP.
+final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
+    struct Settings {
+        var signalingBaseURL = ""
+        var stunURL = "stun:stun.l.google.com:19302"
+        var turnURL = ""
+        var turnUsername = ""
+        var turnPassword = ""
+        var forceTurn = false
+    }
+
+    var onStatus: ((Bool, String) -> Void)?
+    var onPacket: ((TxdrPacketHeader, Data) -> Void)?
+    var onVideoTrack: ((RTCVideoTrack?) -> Void)?
+    var onHelloAck: ((TxdrHelloAck) -> Void)?
+    var onDisplayTargets: (([TxdrDisplayTarget]) -> Void)?
+    var onDisplayTargetStatus: ((TxdrDisplayTargetStatus) -> Void)?
+    var onDisplayState: ((TxdrDisplayPowerState) -> Void)?
+    var onDisconnectAck: ((Bool) -> Void)?
+
+    private var factory: RTCPeerConnectionFactory?
+    private var peer: RTCPeerConnection?
+    private var control: RTCDataChannel?
+    private var signalingTask: Task<Void, Never>?
+    private var sequence: UInt64 = 1
+    private var key = Data()
+    private var settings = Settings()
+    private var backgrounded = false
+    private var keyboardTimer: DispatchSourceTimer?
+    private var heldKeyboard: [UInt8] = []
+    private var inputTextSequence: UInt64 = 0
+    private var pendingText: ((Bool) -> Void)?
+    private var textTimeout: DispatchWorkItem?
+    private var supportsKeyboard = false
+    private var supportsDisplayTargets = false
+    private var supportsInputText = false
+    private var selectedICEPath = "ICE path"
+
+    override init() {
+        RTCInitializeSSL()
+        super.init()
+        factory = RTCPeerConnectionFactory(encoderFactory: RTCDefaultVideoEncoderFactory(),
+                                          decoderFactory: RTCDefaultVideoDecoderFactory())
+    }
+
+    func connect(pairingKey: String, settings: Settings) {
+        disconnect()
+        guard let decodedKey = Self.decodePairingKey(pairingKey) else {
+            onStatus?(false, "Invalid pairing key")
+            return
+        }
+        self.key = decodedKey
+        self.settings = settings
+        backgrounded = false
+        signalingTask = Task { [weak self] in await self?.runSignaling() }
+    }
+
+    func disconnect() {
+        signalingTask?.cancel()
+        signalingTask = nil
+        keyboardTimer?.cancel()
+        keyboardTimer = nil
+        if !heldKeyboard.isEmpty { send(type: .inputReset, payload: Data()) }
+        heldKeyboard.removeAll()
+        control?.delegate = nil
+        control?.close()
+        control = nil
+        peer?.close()
+        peer = nil
+        onVideoTrack?(nil)
+        pendingText?(false)
+        pendingText = nil
+        textTimeout?.cancel()
+        textTimeout = nil
+        onStatus?(false, "Disconnected")
+    }
+
+    func suspend() {
+        backgrounded = true
+        send(type: .clientBackground, payload: Data())
+        disconnect()
+        backgrounded = true
+    }
+
+    func sendKeyframeRequest() { send(type: .keyframeReq, payload: Data()) }
+    func sendInputReset() { send(type: .inputReset, payload: Data()) }
+    func requestDisplayTargets() { send(type: .displayTargetsRequest, payload: Data()) }
+    func selectDisplayTarget(_ selection: TxdrDisplaySelection, requestID: UInt32) {
+        send(type: .selectDisplayTarget, payload: selection.encode(requestID: requestID))
+    }
+    func sendPenEvent(_ event: TxdrPenEvent) { send(type: .inputPen, payload: event.encode()) }
+    func sendTouchBatch(_ points: [TxdrTouchPoint], palmRejected: Bool) {
+        var payload = Data(capacity: 4 + points.count * TxdrProtocol.touchPointSize)
+        payload.append(UInt8(min(points.count, 10)))
+        payload.append(palmRejected ? 1 : 0)
+        payload.appendLE(UInt16(0))
+        for point in points.prefix(10) { point.encode(into: &payload) }
+        send(type: .inputTouch, payload: payload)
+    }
+    func sendClientStats(_ stats: TxdrClientStats) { send(type: .clientStats, payload: stats.encode()) }
+    func disconnectDisplay(completion: @escaping (Bool) -> Void) {
+        onDisconnectAck = completion
+        send(type: .hostDisconnectReq, payload: Data())
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let callback = self?.onDisconnectAck else { return }
+            self?.onDisconnectAck = nil
+            callback(false)
+        }
+    }
+
+    func sendKeyboardState(_ usages: [UInt8]) {
+        guard supportsKeyboard, usages.count <= TxdrProtocol.virtualKeyboardKeyCount,
+              usages != heldKeyboard else { return }
+        heldKeyboard = usages
+        send(type: .inputKeyboard, payload: Data(usages))
+        keyboardTimer?.cancel()
+        keyboardTimer = nil
+        if !usages.isEmpty {
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
+            timer.setEventHandler { [weak self] in
+                guard let self, !self.heldKeyboard.isEmpty else { return }
+                self.send(type: .inputKeyboard, payload: Data(self.heldKeyboard))
+            }
+            keyboardTimer = timer
+            timer.resume()
+        }
+    }
+
+    func sendText(_ value: String, completion: @escaping (Bool) -> Void) {
+        let payload = Data(value.utf8)
+        guard supportsInputText, !payload.isEmpty, payload.count <= TxdrProtocol.maxInputTextBytes,
+              !payload.contains(0), pendingText == nil else { completion(false); return }
+        pendingText = completion
+        inputTextSequence = sequence
+        let timeout = DispatchWorkItem { [weak self] in self?.finishText(false) }
+        textTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: timeout)
+        send(type: .inputText, payload: payload)
+    }
+
+    private func finishText(_ accepted: Bool) {
+        textTimeout?.cancel()
+        textTimeout = nil
+        let callback = pendingText
+        pendingText = nil
+        callback?(accepted)
+    }
+
+    private func makePeer() throws -> RTCPeerConnection {
+        let configuration = RTCConfiguration()
+        configuration.sdpSemantics = .unifiedPlan
+        configuration.iceTransportPolicy = settings.forceTurn ? .relay : .all
+        var servers: [RTCIceServer] = []
+        if !settings.forceTurn, !settings.stunURL.isEmpty {
+            servers.append(RTCIceServer(urlStrings: [settings.stunURL]))
+        }
+        if !settings.turnURL.isEmpty {
+            servers.append(RTCIceServer(urlStrings: [settings.turnURL], username: settings.turnUsername,
+                                        credential: settings.turnPassword))
+        }
+        configuration.iceServers = servers
+        guard let factory, let peer = factory.peerConnection(with: configuration, constraints: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil), delegate: self) else {
+            throw NSError(domain: "TetherXDR.WebRTC", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not create peer connection"])
+        }
+        self.peer = peer
+        return peer
+    }
+
+    private func runSignaling() async {
+        do {
+            let base = try validatedBaseURL(settings.signalingBaseURL)
+            let room = Self.hmac(key: key, message: Data("TetherXDR WebRTC room v1".utf8)).hex
+            let nonce = Self.randomNonce().hex
+            var request = URLRequest(url: base.appending(path: "/v1/rooms/\(room)/request"))
+            request.httpMethod = "PUT"
+            request.httpBody = Data(nonce.utf8)
+            request.timeoutInterval = 10
+            let (_, response) = try await URLSession.shared.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 204 else { throw Self.error("Room request failed") }
+            onStatus?(false, "Waiting for Windows offer")
+
+            let offerData: Data
+            let offerURL = base.appending(path: "/v1/rooms/\(room)/\(nonce)/offer")
+            var found: Data?
+            for _ in 0..<120 {
+                try Task.checkCancellation()
+                var poll = URLRequest(url: offerURL)
+                poll.timeoutInterval = 5
+                let (body, response) = try await URLSession.shared.data(for: poll)
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 200 { found = body; break }
+                guard code == 404 else { throw Self.error("Offer poll failed (HTTP \(code))") }
+                try await Task.sleep(for: .milliseconds(500))
+            }
+            guard let found else { throw Self.error("Timed out waiting for Windows offer") }
+            offerData = found
+            let sdp = try authenticatedSDP(offerData, kind: "offer", nonce: nonce)
+            try Task.checkCancellation()
+            let peer = try makePeer()
+            let offer = RTCSessionDescription(type: .offer, sdp: sdp)
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                peer.setRemoteDescription(offer) { error in
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume() }
+                }
+            }
+            try Task.checkCancellation()
+            let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+            let answer: RTCSessionDescription = try await withCheckedThrowingContinuation { continuation in
+                peer.answer(for: constraints) { description, error in
+                    if let error { continuation.resume(throwing: error) }
+                    else if let description { continuation.resume(returning: description) }
+                    else { continuation.resume(throwing: Self.error("Could not create SDP answer")) }
+                }
+            }
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                peer.setLocalDescription(answer) { error in
+                    if let error { continuation.resume(throwing: error) }
+                    else { continuation.resume() }
+                }
+            }
+            try await waitForICEGathering(peer)
+            try Task.checkCancellation()
+            guard let local = peer.localDescription?.sdp else { throw Self.error("Missing local answer") }
+            let body = authenticatedEnvelope(local, kind: "answer", nonce: nonce)
+            var answerRequest = URLRequest(url: base.appending(path: "/v1/rooms/\(room)/\(nonce)/answer"))
+            answerRequest.httpMethod = "PUT"
+            answerRequest.httpBody = body
+            answerRequest.timeoutInterval = 10
+            let (_, answerResponse) = try await URLSession.shared.data(for: answerRequest)
+            guard (answerResponse as? HTTPURLResponse)?.statusCode == 204 else { throw Self.error("Answer submission failed") }
+            onStatus?(false, "Negotiated · waiting for reliable control channel")
+        } catch is CancellationError {
+            return
+        } catch {
+            onStatus?(false, error.localizedDescription)
+        }
+    }
+
+    private func validatedBaseURL(_ value: String) throws -> URL {
+        guard let url = URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(), let host = url.host, !host.isEmpty else {
+            throw Self.error("Invalid signaling URL")
+        }
+        let local = host == "localhost" || host == "::1" || host == "127.0.0.1" || host.hasPrefix("10.") ||
+            host.hasPrefix("192.168.") || host.range(of: #"^172\.(1[6-9]|2[0-9]|3[01])\."#, options: .regularExpression) != nil
+        guard scheme == "https" || (scheme == "http" && local) else {
+            throw Self.error("Public signaling URLs must use HTTPS")
+        }
+        return url
+    }
+
+    private func authenticatedSDP(_ envelope: Data, kind: String, nonce: String) throws -> String {
+        guard let split = envelope.range(of: Data("\n".utf8)),
+              let second = envelope.range(of: Data("\n".utf8), in: split.upperBound..<envelope.endIndex),
+              envelope[..<split.lowerBound] == Data("v1".utf8) else { throw Self.error("Malformed signal envelope") }
+        let tag = Data(envelope[split.upperBound..<second.lowerBound])
+        let sdpBytes = Data(envelope[second.upperBound...])
+        let expected = Self.hmac(key: key, message: Data("TetherXDR WebRTC signal v1\n\(nonce)\n\(kind)\n".utf8) + sdpBytes).hex
+        let expectedBytes = Data(expected.utf8)
+        guard tag.count == expectedBytes.count,
+              tag.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw Self.error("Signal authentication failed")
+        }
+        var difference: UInt8 = 0
+        for (actual, expectedByte) in zip(tag, expectedBytes) { difference |= actual ^ expectedByte }
+        guard difference == 0 else { throw Self.error("Signal authentication failed") }
+        guard let sdp = String(data: sdpBytes, encoding: .utf8), !sdp.isEmpty else { throw Self.error("Invalid SDP UTF-8") }
+        return sdp
+    }
+
+    private func authenticatedEnvelope(_ sdp: String, kind: String, nonce: String) -> Data {
+        let bytes = Data(sdp.utf8)
+        let tag = Self.hmac(key: key, message: Data("TetherXDR WebRTC signal v1\n\(nonce)\n\(kind)\n".utf8) + bytes).hex
+        return Data("v1\n\(tag)\n".utf8) + bytes
+    }
+
+    private func waitForICEGathering(_ peer: RTCPeerConnection) async throws {
+        if peer.iceGatheringState == .complete { return }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { [weak self] in
+                while let self, self.peer === peer, peer.iceGatheringState != .complete {
+                    try Task.checkCancellation()
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                guard peer.iceGatheringState == .complete else { throw Self.error("ICE gathering stopped") }
+            }
+            group.addTask { try await Task.sleep(for: .seconds(20)); throw Self.error("ICE gathering timed out") }
+            try await group.next()
+            group.cancelAll()
+        }
+    }
+
+    private func send(type: TxdrPacketType, payload: Data) {
+        guard !backgrounded, let control, control.readyState == .open else { return }
+        var packet = TxdrPacketHeader(type: type, payloadSize: UInt32(payload.count), seqId: sequence,
+                                      timestampUs: MonotonicClock.nowMicros()).encode()
+        sequence &+= 1
+        packet.append(payload)
+        _ = control.sendData(RTCDataBuffer(data: packet, isBinary: true))
+    }
+
+    private func receive(_ data: Data) {
+        guard let header = TxdrPacketHeader(data: data), header.version == TxdrProtocol.version,
+              data.count == TxdrProtocol.headerSize + Int(header.payloadSize) else { return }
+        let payload = Data(data.dropFirst(TxdrProtocol.headerSize))
+        guard let type = TxdrPacketType(rawValue: header.type) else { return }
+        switch type {
+        case .helloAck:
+            guard let ack = TxdrHelloAck(data: payload) else { return }
+            supportsKeyboard = ack.supportsVirtualKeyboard
+            supportsDisplayTargets = ack.supportsDisplayTargets
+            supportsInputText = ack.supportsInputText
+            onHelloAck?(ack)
+            onStatus?(true, "Connected · \(icePathLabel)")
+        case .displayTargets:
+            if supportsDisplayTargets, let targets = TxdrDisplayTarget.decodeList(payload) { onDisplayTargets?(targets) }
+        case .displayTargetStatus:
+            if supportsDisplayTargets, let status = TxdrDisplayTargetStatus(data: payload) { onDisplayTargetStatus?(status) }
+        case .displayState:
+            if let first = payload.first, let state = TxdrDisplayPowerState(rawValue: first) { onDisplayState?(state) }
+        case .inputTextResult:
+            if payload.count == 9, payload.readLE(UInt64.self, at: 0) == inputTextSequence { finishText(payload[payload.startIndex + 8] == 0) }
+        case .hostDisconnectAck:
+            if payload.count == 4 {
+                let callback = onDisconnectAck
+                onDisconnectAck = nil
+                callback?(payload.readLE(UInt16.self, at: 0) == 0)
+            }
+        case .ping:
+            guard payload.count >= TxdrProtocol.pingPongSize else { return }
+            var pong = Data(capacity: TxdrProtocol.pingPongSize)
+            pong.appendLE(payload.readLE(UInt64.self, at: 0))
+            pong.appendLE(MonotonicClock.nowMicros())
+            pong.appendLE(MonotonicClock.nowMicros())
+            send(type: .pong, payload: pong)
+        default: break
+        }
+        onPacket?(header, payload)
+    }
+
+    private var icePathLabel: String {
+        settings.forceTurn ? "TURN relay" : selectedICEPath
+    }
+
+    private static func decodePairingKey(_ text: String) -> Data? {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard clean.utf8.count == 64, clean.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        var data = Data(capacity: 32)
+        var index = clean.startIndex
+        for _ in 0..<32 {
+            let next = clean.index(index, offsetBy: 2)
+            guard let byte = UInt8(clean[index..<next], radix: 16) else { return nil }
+            data.append(byte)
+            index = next
+        }
+        return data
+    }
+
+    private static func hmac(key: Data, message: Data) -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: key)))
+    }
+    private static func randomNonce() -> Data { var bytes = Data(count: 32); _ = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 32, $0.baseAddress!) }; return bytes }
+    private static func error(_ message: String) -> NSError { NSError(domain: "TetherXDR.WebRTC", code: 2, userInfo: [NSLocalizedDescriptionKey: message]) }
+    private func reportICE() {
+        let state = peer?.iceConnectionState
+        let label: String
+        switch state {
+        case .connected, .completed: label = "Connected · \(icePathLabel)"
+        case .checking: label = "Checking ICE path"
+        case .failed: label = "ICE failed"
+        default: label = "WebRTC signaling"
+        }
+        onStatus?(control?.readyState == .open, label)
+    }
+
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) { }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {
+        if let track = stream.videoTracks.first { onVideoTrack?(track) }
+    }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didAdd rtpReceiver: RTCRtpReceiver, streams: [RTCMediaStream]) {
+        if let track = rtpReceiver.track as? RTCVideoTrack { onVideoTrack?(track) }
+    }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) { onVideoTrack?(nil) }
+    func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) { }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) { reportICE() }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) { }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) { }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) { }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
+        guard dataChannel.label == "txdr-control", dataChannel.isOrdered, dataChannel.isReliable else {
+            dataChannel.close()
+            return
+        }
+        control?.close()
+        control = dataChannel
+        dataChannel.delegate = self
+    }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChange state: RTCPeerConnectionState) { reportICE() }
+    func peerConnection(_ peerConnection: RTCPeerConnection, didChangeLocalCandidate local: RTCIceCandidate,
+                        remoteCandidate remote: RTCIceCandidate, lastReceivedMs: Int, changeReason: String) {
+        selectedICEPath = local.sdp.localizedCaseInsensitiveContains(" typ relay") ? "TURN relay" : "Direct ICE"
+        reportICE()
+    }
+
+    func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
+        if dataChannel.readyState == .open {
+            onStatus?(true, "Connected · \(icePathLabel)")
+            let screen = UIScreen.main
+            let native = screen.nativeBounds
+            let request = TxdrHelloReq(nativeWidth: UInt16(max(native.width, native.height)),
+                                       nativeHeight: UInt16(min(native.width, native.height)),
+                                       maxRefreshHz: UInt16(screen.maximumFramesPerSecond),
+                                       scaleX100: UInt16((screen.nativeScale * 100).rounded()),
+                                       capabilityFlags: 0x3F,
+                                       edrHeadroomX100: UInt32((screen.potentialEDRHeadroom * 100).rounded()),
+                                       deviceName: UIDevice.current.name)
+            send(type: .helloReq, payload: request.encode())
+        }
+    }
+    func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
+        if buffer.isBinary { receive(buffer.data) }
+    }
+}
+
+private extension Data {
+    var hex: String { map { String(format: "%02x", $0) }.joined() }
+}

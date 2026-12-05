@@ -52,10 +52,21 @@ struct WirelessPairingDetails {
 }
 
 struct ConnectionPreferences {
+    private struct TurnCredentials: Codable {
+        var username: String
+        var password: String
+    }
     var wireless = false
+    var webRTC = false
     var viaRelay = false
     var address = ""
     var key = ""
+    var signalingURL = ""
+    var stunURL = "stun:stun.l.google.com:19302"
+    var turnURL = ""
+    var turnUsername = ""
+    var turnPassword = ""
+    var forceTurn = false
     var profile = WirelessStreamProfile()
 
     var isTailscaleAddress: Bool {
@@ -91,8 +102,23 @@ struct ConnectionPreferences {
         let d = UserDefaults.standard
         var prefs = Self()
         prefs.wireless = d.bool(forKey: "TetherXDR.remote.enabled")
+        prefs.webRTC = d.bool(forKey: "TetherXDR.remote.webRTC")
         prefs.viaRelay = d.bool(forKey: "TetherXDR.remote.relay")
         prefs.address = d.string(forKey: "TetherXDR.remote.address") ?? ""
+        prefs.signalingURL = d.string(forKey: "TetherXDR.remote.signalingURL") ?? prefs.signalingURL
+        prefs.stunURL = d.string(forKey: "TetherXDR.remote.stunURL") ?? prefs.stunURL
+        prefs.turnURL = d.string(forKey: "TetherXDR.remote.turnURL") ?? ""
+        var turnQuery = keychain
+        turnQuery[kSecAttrAccount as String] = "turn-credentials"
+        turnQuery[kSecReturnData as String] = true
+        var turnResult: CFTypeRef?
+        if SecItemCopyMatching(turnQuery as CFDictionary, &turnResult) == errSecSuccess,
+           let bytes = turnResult as? Data,
+           let credentials = try? JSONDecoder().decode(TurnCredentials.self, from: bytes) {
+            prefs.turnUsername = credentials.username
+            prefs.turnPassword = credentials.password
+        }
+        prefs.forceTurn = d.bool(forKey: "TetherXDR.remote.forceTurn")
         var result: CFTypeRef?
         var request = keychain
         request[kSecReturnData as String] = true
@@ -108,7 +134,7 @@ struct ConnectionPreferences {
     }
 
     @discardableResult func save() -> Bool {
-        if wireless {
+        if wireless || webRTC {
             let data = Data(key.utf8)
             let fields = [kSecValueData as String: data]
             var status = SecItemUpdate(Self.keychain as CFDictionary, fields as CFDictionary)
@@ -122,12 +148,32 @@ struct ConnectionPreferences {
         }
         let d = UserDefaults.standard
         d.set(wireless, forKey: "TetherXDR.remote.enabled")
+        d.set(webRTC, forKey: "TetherXDR.remote.webRTC")
         d.set(viaRelay, forKey: "TetherXDR.remote.relay")
         d.set(address, forKey: "TetherXDR.remote.address")
+        d.set(signalingURL, forKey: "TetherXDR.remote.signalingURL")
+        d.set(stunURL, forKey: "TetherXDR.remote.stunURL")
+        d.set(turnURL, forKey: "TetherXDR.remote.turnURL")
+        d.set(forceTurn, forKey: "TetherXDR.remote.forceTurn")
         d.set(profile.quality, forKey: "TetherXDR.remote.quality")
         d.set(profile.fps, forKey: "TetherXDR.remote.fps")
         d.set(profile.custom, forKey: "TetherXDR.remote.custom")
         d.set(profile.customMbps, forKey: "TetherXDR.remote.mbps")
+        var turnQuery = Self.keychain
+        turnQuery[kSecAttrAccount as String] = "turn-credentials"
+        if turnURL.isEmpty && turnUsername.isEmpty && turnPassword.isEmpty {
+            SecItemDelete(turnQuery as CFDictionary)
+        } else if let bytes = try? JSONEncoder().encode(TurnCredentials(username: turnUsername, password: turnPassword)) {
+            let fields = [kSecValueData as String: bytes]
+            var status = SecItemUpdate(turnQuery as CFDictionary, fields as CFDictionary)
+            if status == errSecItemNotFound {
+                var add = turnQuery
+                add[kSecValueData as String] = bytes
+                add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+                status = SecItemAdd(add as CFDictionary, nil)
+            }
+            guard status == errSecSuccess else { return false }
+        }
         return true
     }
 }

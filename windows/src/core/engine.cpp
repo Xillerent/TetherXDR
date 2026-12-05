@@ -287,7 +287,8 @@ void TetherEngine::UpdateConfig(const AppConfig& newCfg) {
         }
         if (prev.transport_mode != newCfg.transport_mode || prev.tcp_port != newCfg.tcp_port ||
             prev.wired_nic_ip != newCfg.wired_nic_ip ||
-            prev.wireless_pairing_key != newCfg.wireless_pairing_key || prev.wireless_relay != newCfg.wireless_relay) {
+            prev.wireless_pairing_key != newCfg.wireless_pairing_key || prev.wireless_relay != newCfg.wireless_relay ||
+            prev.webrtc != newCfg.webrtc) {
             reconnect_requested_.store(true);
         }
         if (prev.width != newCfg.width || prev.height != newCfg.height || prev.refresh_hz != newCfg.refresh_hz ||
@@ -512,7 +513,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         break;
     }
     case PacketType::WirelessProfile: {
-        if (!transport_.IsWireless() || payload.size() != sizeof(WirelessProfilePayload)) break;
+        if (!transport_.IsWireless() || transport_.IsWebRtc() || payload.size() != sizeof(WirelessProfilePayload)) break;
         WirelessProfilePayload requested;
         std::memcpy(&requested, payload.data(), sizeof(requested));
         if (!IsValidWirelessProfile(requested)) break;
@@ -738,6 +739,7 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
 
     bool physicalMirror = false;
     bool explicitDisplaySelection = false;
+    const bool sdrH264 = cfg.codec == VideoCodec::H264;
     std::string selectedId;
     uint16_t outputWidth = cfg.width, outputHeight = cfg.height;
     {
@@ -749,6 +751,12 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
         if (physicalMirror) {
             outputWidth = mirror_output_width_;
             outputHeight = mirror_output_height_;
+            if (sdrH264 && outputWidth && outputHeight && (outputWidth > cfg.width || outputHeight > cfg.height)) {
+                const double fit = std::min(static_cast<double>(cfg.width) / outputWidth,
+                                            static_cast<double>(cfg.height) / outputHeight);
+                outputWidth = static_cast<uint16_t>(outputWidth * fit) & ~1u;
+                outputHeight = static_cast<uint16_t>(outputHeight * fit) & ~1u;
+            }
         }
     }
     auto displayConfig = cfg;
@@ -796,12 +804,12 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
     input_target_ready_.store(transport_.IsConnected());
 
     bool dual444 = (cfg.chroma_mode == ChromaMode::DualHw444BaseY);
-    if (!capture_.Initialize(capture_monitor_.device_name, outputWidth, outputHeight, dual444, cfg.color_space)) {
+    if (!capture_.Initialize(capture_monitor_.device_name, outputWidth, outputHeight, dual444, cfg.color_space, sdrH264)) {
         TXDR_LOG_ERR("DxgiCapture::Initialize failed.");
         return SetupResult::Capture;
     }
 
-    if (!encoder_.Initialize(capture_.GetDevice(), outputWidth, outputHeight, cfg.refresh_hz, cfg.bitrate_mbps, dual444)) {
+    if (!encoder_.Initialize(capture_.GetDevice(), outputWidth, outputHeight, cfg.refresh_hz, cfg.bitrate_mbps, dual444, sdrH264)) {
         TXDR_LOG_ERR("NVENC initialization failed: " + encoder_.LastError());
         capture_.Shutdown();
         return SetupResult::Encoder;
@@ -1099,6 +1107,14 @@ void TetherEngine::MainLoop() {
                 streamConfig.color_space = ColorSpace::SrgbRec709;
                 // Avoid forcing the physical display's mirror timing on a wireless profile.
                 streamConfig.mirror_mode = false;
+            }
+            if (transport_.IsWebRtc()) {
+                streamConfig.width = 1920;
+                streamConfig.height = 1080;
+                streamConfig.refresh_hz = 60;
+                streamConfig.bitrate_mbps = 8;
+                streamConfig.codec = VideoCodec::H264;
+                streamConfig.audio_enabled = false;
             }
             const auto& cfg = streamConfig;
             const uint16_t targetFps = std::max<uint16_t>(1, cfg.refresh_hz);
@@ -1457,7 +1473,8 @@ void TetherEngine::MainLoop() {
             reconfig_requested_.store(true);
             continue;
         }
-        if (capStatus == 0 && (!lastFrame.base_p010 || !idr_requested_.load())) continue;
+        if (transport_.ConsumeWebRtcKeyframeRequest()) idr_requested_.store(true);
+        if (capStatus == 0 && ((!lastFrame.base_p010 && !lastFrame.base_nv12) || !idr_requested_.load())) continue;
 
         const bool forceIdr = idr_requested_.exchange(false);
         if (capStatus > 0) {
@@ -1470,7 +1487,8 @@ void TetherEngine::MainLoop() {
             gpuFrame.capture_us = 0;
             gpuFrame.convert_us = 0;
         }
-        if (!encoder_.EncodeFrame(gpuFrame.base_p010, gpuFrame.chroma_p010, forceIdr, enc)) {
+        auto* baseTexture = gpuFrame.base_nv12 ? gpuFrame.base_nv12 : gpuFrame.base_p010;
+        if (!encoder_.EncodeFrame(baseTexture, gpuFrame.chroma_p010, forceIdr, enc)) {
             TXDR_LOG_ERR("NVENC frame failed: " + encoder_.LastError());
             transport_.Disconnect();
             HandleClientDisconnected();

@@ -4,6 +4,7 @@
 
 #include <d3dcompiler.h>
 #include <d3d11_4.h>
+#include <d3d11_3.h>
 #include <cstring>
 #include <vector>
 
@@ -136,6 +137,9 @@ void DxgiCapture::Shutdown() {
     base_y_uav_.Reset();
     base_uv_uav_.Reset();
     base_p010_.Reset();
+    nv12_uv_uav_.Reset();
+    nv12_y_uav_.Reset();
+    base_nv12_.Reset();
     chroma_y_uav_.Reset();
     chroma_uv_uav_.Reset();
     chroma_p010_.Reset();
@@ -150,12 +154,19 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
                              uint16_t outWidth,
                              uint16_t outHeight,
                              bool enableDual444,
-                             ColorSpace colorSpace) {
+                             ColorSpace colorSpace,
+                             bool sdrH264) {
     Shutdown();
     out_width_ = outWidth;
     out_height_ = outHeight;
     dual_444_ = enableDual444;
-    color_space_ = colorSpace;
+    sdr_h264_ = sdrH264;
+    color_space_ = sdrH264 ? ColorSpace::SrgbRec709 : colorSpace;
+
+    if (sdr_h264_ && dual_444_) {
+        TXDR_LOG_ERR("SDR H.264 capture is single-stream NV12 and cannot enable dual 4:4:4.");
+        return false;
+    }
 
     // P010 is 4:2:0; odd or zero dimensions cannot describe valid plane layouts.
     // Also keep the stacked chroma texture within D3D11's 2D texture limits.
@@ -324,6 +335,55 @@ bool DxgiCapture::CreateComputeShaders() {
 }
 
 bool DxgiCapture::CreateOutputTextures() {
+    if (sdr_h264_) {
+        // D3D11.3 plane UAVs expose NV12 luma/chroma as R8/R8G8 UNORM. This is
+        // intentionally a separate resource path; P010's existing views stay intact.
+        ComPtr<ID3D11Device3> device3;
+        if (FAILED(device_.As(&device3))) {
+            TXDR_LOG_ERR("SDR H.264 NV12 capture requires ID3D11Device3 plane UAV support.");
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = out_width_; td.Height = out_height_; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_NV12; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+        HRESULT hr = device_->CreateTexture2D(&td, nullptr, &base_nv12_);
+        if (FAILED(hr)) {
+            TXDR_LOG_ERR("CreateTexture2D(DXGI_FORMAT_NV12) with UAV binding failed (hr=" + std::to_string(hr) + ").");
+            return false;
+        }
+        D3D11_UNORDERED_ACCESS_VIEW_DESC1 yd{};
+        yd.Format = DXGI_FORMAT_R8_UNORM;
+        yd.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        yd.Texture2D.PlaneSlice = 0;
+        ComPtr<ID3D11UnorderedAccessView1> yView1;
+        hr = device3->CreateUnorderedAccessView1(base_nv12_.Get(), &yd, &yView1);
+        if (FAILED(hr)) {
+            TXDR_LOG_ERR("NV12 luma R8_UNORM plane UAV is unsupported (hr=" + std::to_string(hr) + ").");
+            return false;
+        }
+        if (FAILED(yView1.As(&nv12_y_uav_))) {
+            TXDR_LOG_ERR("Converting NV12 luma plane UAV to the D3D11 base interface failed.");
+            return false;
+        }
+        D3D11_UNORDERED_ACCESS_VIEW_DESC1 uvd{};
+        uvd.Format = DXGI_FORMAT_R8G8_UNORM;
+        uvd.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+        uvd.Texture2D.PlaneSlice = 1;
+        ComPtr<ID3D11UnorderedAccessView1> uvView1;
+        hr = device3->CreateUnorderedAccessView1(base_nv12_.Get(), &uvd, &uvView1);
+        if (FAILED(hr)) {
+            TXDR_LOG_ERR("NV12 chroma R8G8_UNORM plane UAV is unsupported (hr=" + std::to_string(hr) + ").");
+            return false;
+        }
+        if (FAILED(uvView1.As(&nv12_uv_uav_))) {
+            TXDR_LOG_ERR("Converting NV12 chroma plane UAV to the D3D11 base interface failed.");
+            return false;
+        }
+        return true;
+    }
+
     auto createP010 = [&](uint32_t w, uint32_t h,
                           ComPtr<ID3D11Texture2D>& tex,
                           ComPtr<ID3D11UnorderedAccessView>& yUav,
@@ -511,7 +571,9 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
 
     // Single pass: luma Y, 4:2:0 UV, and optional full-resolution Cb/Cr.
     ID3D11UnorderedAccessView* yUavs[] = {
-        base_y_uav_.Get(), dual_444_ ? chroma_y_uav_.Get() : nullptr, base_uv_uav_.Get()
+        sdr_h264_ ? nv12_y_uav_.Get() : base_y_uav_.Get(),
+        dual_444_ ? chroma_y_uav_.Get() : nullptr,
+        sdr_h264_ ? nv12_uv_uav_.Get() : base_uv_uav_.Get()
     };
     context_->CSSetUnorderedAccessViews(0, ARRAYSIZE(yUavs), yUavs, nullptr);
     context_->CSSetShader(cs_p010_luma_dual_.Get(), nullptr, 0);
@@ -526,11 +588,12 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
 
     uint64_t t2 = MonotonicClock::NowMicros();
 
-    outFrame.base_p010 = base_p010_.Get();
+    outFrame.base_nv12 = sdr_h264_ ? base_nv12_.Get() : nullptr;
+    outFrame.base_p010 = sdr_h264_ ? nullptr : base_p010_.Get();
     outFrame.chroma_p010 = dual_444_ ? chroma_p010_.Get() : nullptr;
     outFrame.width = out_width_;
     outFrame.height = out_height_;
-    outFrame.is_hdr_scrgb = (acquired_format_ == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    outFrame.is_hdr_scrgb = !sdr_h264_ && (acquired_format_ == DXGI_FORMAT_R16G16B16A16_FLOAT);
     outFrame.capture_us = static_cast<uint32_t>(t1 - t0);
     outFrame.convert_us = static_cast<uint32_t>(t2 - t1);
     outFrame.capture_qpc_us = t0;

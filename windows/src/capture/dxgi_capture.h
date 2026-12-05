@@ -12,6 +12,7 @@
 namespace tetherxdr {
 
 struct CapturedGpuFrame {
+    ID3D11Texture2D* base_nv12 = nullptr;    // W x H NV12, for SDR H.264
     ID3D11Texture2D* base_p010 = nullptr;     // W x H P010 (10-bit Y + 4:2:0 UV)
     ID3D11Texture2D* chroma_p010 = nullptr;   // W x (2*H) P010 (stacked Cb + Cr in Y plane), null if 4:2:0 mode
     uint16_t width = 0;
@@ -31,7 +32,8 @@ public:
                     uint16_t outWidth,
                     uint16_t outHeight,
                     bool enableDual444,
-                    ColorSpace colorSpace);
+                    ColorSpace colorSpace,
+                    bool sdrH264 = false);
     void Shutdown();
 
     // Acquires latest frame from desktop duplication and converts on GPU to P010 (zero CPU pixel copy)
@@ -71,6 +73,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> base_y_uav_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> base_uv_uav_;
 
+    // NV12 output is used only by the explicit SDR/H.264 mode.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> base_nv12_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> nv12_y_uav_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> nv12_uv_uav_;
+
     Microsoft::WRL::ComPtr<ID3D11Texture2D> chroma_p010_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> chroma_y_uav_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> chroma_uv_uav_;
@@ -78,6 +85,7 @@ private:
     uint16_t out_width_ = 2420;
     uint16_t out_height_ = 1668;
     bool dual_444_ = false;
+    bool sdr_h264_ = false;
     ColorSpace color_space_ = ColorSpace::DisplayP3Sdr;
 };
 

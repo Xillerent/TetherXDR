@@ -61,6 +61,7 @@ enum TxdrVideoCodec: UInt8 {
     case hevc8Bit  = 1
     case hevc10Bit = 2
     case av110Bit  = 3
+    case h264      = 4
 }
 
 enum TxdrChromaMode: UInt8 {

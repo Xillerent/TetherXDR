@@ -26,6 +26,24 @@ set(WV2_LIB_FILE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/build/native/
 set(TETHERXDR_TRANSPORT_SOURCES src/transport/usbmux_client.cpp src/transport/wired_transport.cpp
     src/transport/wireless_acceptor.cpp src/transport/wireless_crypto.cpp)
 
+option(TETHERXDR_ENABLE_WEBRTC "Build the native WebRTC remote display prototype" OFF)
+if(TETHERXDR_ENABLE_WEBRTC)
+    include(FetchContent)
+    set(BUILD_SHARED_LIBS OFF)
+    set(NO_WEBSOCKET ON)
+    set(NO_EXAMPLES ON)
+    set(NO_TESTS ON)
+    FetchContent_Declare(libdatachannel
+        GIT_REPOSITORY https://github.com/paullouisageneau/libdatachannel.git
+        GIT_TAG af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc # v0.25.0
+        GIT_SUBMODULES deps/libjuice deps/libsrtp deps/plog deps/usrsctp)
+    FetchContent_MakeAvailable(libdatachannel)
+    add_library(tetherxdr_webrtc STATIC src/transport/webrtc_host.cpp)
+    target_include_directories(tetherxdr_webrtc PRIVATE src ../protocol)
+    target_compile_definitions(tetherxdr_webrtc PUBLIC TETHERXDR_ENABLE_WEBRTC)
+    target_link_libraries(tetherxdr_webrtc PRIVATE LibDataChannel::LibDataChannel winhttp ws2_32)
+endif()
+
 set(TETHERXDR_SOURCES
     src/main.cpp
     src/core/engine.cpp
@@ -72,6 +90,9 @@ target_link_libraries(TetherXDR PRIVATE
     advapi32
     cfgmgr32
 )
+if(TETHERXDR_ENABLE_WEBRTC)
+    target_link_libraries(TetherXDR PRIVATE tetherxdr_webrtc)
+endif()
 
 option(TETHERXDR_BUILD_TESTS "Build local hardware verification tools" OFF)
 option(TETHERXDR_BUILD_USB_LINK_DIAGNOSTIC "Build the read-only USB link speed diagnostic" OFF)
@@ -101,6 +122,9 @@ if(TETHERXDR_BUILD_TESTS)
     add_executable(tetherxdr_transport_loopback tests/transport_loopback.cpp ${TETHERXDR_TRANSPORT_SOURCES})
     target_include_directories(tetherxdr_transport_loopback PRIVATE src ../protocol)
     target_link_libraries(tetherxdr_transport_loopback PRIVATE ws2_32 iphlpapi bcrypt)
+    if(TETHERXDR_ENABLE_WEBRTC)
+        target_link_libraries(tetherxdr_transport_loopback PRIVATE tetherxdr_webrtc)
+    endif()
     add_executable(tetherxdr_usb_device_smoke tests/usb_device_smoke.cpp src/transport/usbmux_client.cpp)
     target_include_directories(tetherxdr_usb_device_smoke PRIVATE src)
     target_link_libraries(tetherxdr_usb_device_smoke PRIVATE ws2_32)
@@ -111,6 +135,9 @@ if(TETHERXDR_BUILD_TESTS)
     target_include_directories(tetherxdr_host_stream_smoke PRIVATE src ../protocol ${NV_HEADER_DIRS})
     target_link_libraries(tetherxdr_host_stream_smoke PRIVATE
         d3d11 dxgi d3dcompiler ws2_32 iphlpapi bcrypt setupapi user32 gdi32 dwmapi advapi32 avrt mmdevapi winmm ole32 cfgmgr32)
+    if(TETHERXDR_ENABLE_WEBRTC)
+        target_link_libraries(tetherxdr_host_stream_smoke PRIVATE tetherxdr_webrtc)
+    endif()
     add_executable(tetherxdr_cursor_compositor_smoke tests/cursor_compositor_smoke.cpp src/capture/cursor_compositor.cpp)
     target_include_directories(tetherxdr_cursor_compositor_smoke PRIVATE src)
     target_link_libraries(tetherxdr_cursor_compositor_smoke PRIVATE d3d11 d3dcompiler)

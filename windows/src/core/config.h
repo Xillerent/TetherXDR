@@ -8,6 +8,16 @@ namespace tetherxdr {
 
 enum class VirtualDisplayPlacement : uint32_t { WindowsManaged, Remember, LeftOfPrimary };
 
+struct WebRtcConfig {
+    std::string signaling_url;
+    std::string stun_url;
+    std::string turn_url;
+    std::string turn_user;
+    std::string turn_password;
+    bool relay_only = false;
+    bool operator==(const WebRtcConfig&) const = default;
+};
+
 struct AppConfig {
     uint16_t width = 2420;
     uint16_t height = 1668;
@@ -19,6 +29,7 @@ struct AppConfig {
     std::string wired_nic_ip = "";                       // Optional manual direct wired IP
     std::string wireless_pairing_key;                    // Empty disables inbound wireless connections
     std::string wireless_relay;                          // Optional relay hostname and port
+    WebRtcConfig webrtc;                                 // Empty signaling URL disables WebRTC
     bool wireless_session = false;                      // Only set on the effective streaming configuration
     uint16_t tcp_port = kDefaultTcpPort;
     uint32_t bitrate_mbps = 180;                         // 40..300 Mbps

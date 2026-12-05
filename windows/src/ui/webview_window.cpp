@@ -285,6 +285,43 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
             cfg.display_placement = static_cast<VirtualDisplayPlacement>(mode);
             engine_.UpdateConfig(cfg);
         }
+    } else if (cmd == "get_webrtc_support") {
+        if (webview_) {
+#ifdef TETHERXDR_ENABLE_WEBRTC
+            webview_->ExecuteScript(L"window.setWebRtcSupported(true);", nullptr);
+#else
+            webview_->ExecuteScript(L"window.setWebRtcSupported(false);", nullptr);
+#endif
+        }
+#ifdef TETHERXDR_ENABLE_WEBRTC
+    } else if (cmd == "update_webrtc") {
+        auto cfg = engine_.GetConfig();
+        WebRtcConfig remote;
+        remote.signaling_url = getStr("signaling");
+        remote.stun_url = getStr("stun");
+        remote.turn_url = getStr("turn");
+        auto decodeCredential = [&](const char* field) {
+            auto value = getStr(field);
+            if (!value.empty() && SUCCEEDED(UrlUnescapeA(value.data(), nullptr, nullptr, URL_UNESCAPE_INPLACE))) {
+                value.resize(std::char_traits<char>::length(value.c_str()));
+            }
+            return value;
+        };
+        remote.turn_user = decodeCredential("turn_user");
+        remote.turn_password = decodeCredential("turn_password");
+        remote.relay_only = getBool("relay_only", false);
+        if (remote.signaling_url.empty()) remote = {};
+        const wchar_t* error = L"";
+        if (!WebRtcHost::ValidConfig(remote)) {
+            error = L"config";
+        } else if (!remote.signaling_url.empty() && cfg.wireless_pairing_key.empty()) {
+            error = L"pairing";
+        } else {
+            cfg.webrtc = std::move(remote);
+            engine_.UpdateConfig(cfg);
+        }
+        if (webview_) webview_->ExecuteScript((std::wstring(L"window.webRtcConfigured('") + error + L"');").c_str(), nullptr);
+#endif
     } else if (cmd == "update_wireless") {
         auto cfg = engine_.GetConfig();
         const auto relay = getStr("relay");

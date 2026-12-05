@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <algorithm>
+#include <limits>
 #include <array>
 #include <climits>
 #include <cstring>
@@ -242,6 +243,23 @@ std::string WirelessCrypto::GeneratePairingKey() {
 bool WirelessCrypto::IsPairingKey(const std::string& key) {
     std::array<uint8_t, kKeyBytes> decoded{};
     return DecodeKey(key, decoded);
+}
+
+std::string WirelessCrypto::PairingHmac(const std::string& hexKey, std::string_view input) {
+    std::array<uint8_t, kKeyBytes> raw{};
+    std::array<uint8_t, 32> digest{};
+    if (input.size() > std::numeric_limits<ULONG>::max() || !DecodeKey(hexKey, raw)) return {};
+    const bool ok = Hmac(raw.data(), static_cast<ULONG>(raw.size()),
+                         reinterpret_cast<const uint8_t*>(input.data()), static_cast<ULONG>(input.size()), digest);
+    SecureZeroMemory(raw.data(), raw.size());
+    return ok ? Hex(digest.data(), digest.size()) : std::string{};
+}
+
+bool WirelessCrypto::VerifyPairingHmac(const std::string& hexKey, std::string_view input, std::string_view tag) {
+    const std::string expected = PairingHmac(hexKey, input);
+    return tag.size() == 64 && expected.size() == tag.size() &&
+           ConstantTimeEqual(reinterpret_cast<const uint8_t*>(tag.data()),
+                             reinterpret_cast<const uint8_t*>(expected.data()), tag.size());
 }
 
 std::string WirelessCrypto::RelayRoom(const std::string& hexKey) {

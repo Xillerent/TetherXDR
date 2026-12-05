@@ -10,6 +10,9 @@
 #include "core/config.h"
 #include "tetherxdr_protocol.h"
 #include "transport/wireless_acceptor.h"
+#ifdef TETHERXDR_ENABLE_WEBRTC
+#include "transport/webrtc_host.h"
+#endif
 
 namespace tetherxdr {
 
@@ -21,14 +24,20 @@ public:
     bool Connect(const AppConfig& cfg, std::string& outActiveTransport, bool* usbDevicePresent = nullptr,
                  int32_t* connectedUsbId = nullptr, int32_t preferredUsbId = 0);
     void Disconnect();
-    void StopWireless() { wireless_acceptor_.Stop(); }
+    void StopWireless();
     uint32_t ActiveNicIndex() const { return active_nic_index_.load(); }
     bool IsConnected() const { return connected_.load(); }
     ActiveTransport ActiveType() const { return active_type_.load(); }
+    bool IsWebRtc() const {
+        const auto type = ActiveType();
+        return type == ActiveTransport::WebRtcDirect || type == ActiveTransport::WebRtcRelay ||
+               type == ActiveTransport::WebRtcUnknown;
+    }
     bool IsWireless() const {
         const auto type = ActiveType();
-        return type == ActiveTransport::WirelessDirect || type == ActiveTransport::WirelessRelay;
+        return type == ActiveTransport::WirelessDirect || type == ActiveTransport::WirelessRelay || IsWebRtc();
     }
+    bool ConsumeWebRtcKeyframeRequest();
 
     bool SendPacket(PacketType type, const void* payload, uint32_t payloadSize, uint32_t flags = 0);
     bool SendVideoFrame(const VideoFrameMeta& meta, const uint8_t* bitstream, uint32_t bitstreamSize);
@@ -50,6 +59,11 @@ private:
 
     SOCKET sock_ = INVALID_SOCKET;
     WirelessAcceptor wireless_acceptor_;
+#ifdef TETHERXDR_ENABLE_WEBRTC
+    WebRtcHost webrtc_host_;
+    std::shared_ptr<WebRtcSession> webrtc_session_;
+    void ReceiveWebRtc(const std::shared_ptr<WebRtcSession>& session);
+#endif
     std::unique_ptr<WirelessCrypto> wireless_crypto_;
     std::vector<uint8_t> wireless_send_buffer_;
     std::atomic<ActiveTransport> active_type_{ActiveTransport::None};

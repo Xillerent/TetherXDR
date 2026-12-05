@@ -27,13 +27,39 @@ struct XDRConnectionView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Picker(text("连接模式", "Connection mode"), selection: $preferences.wireless) {
-                    Text(text("有线", "Wired")).tag(false)
-                    Text(text("无线", "Wireless")).tag(true)
+                Picker(text("连接模式", "Connection mode"), selection: Binding(
+                    get: { preferences.webRTC ? 2 : (preferences.wireless ? 1 : 0) },
+                    set: { value in
+                        preferences.webRTC = value == 2
+                        preferences.wireless = value == 1
+                    })) {
+                    Text(text("有线", "Wired")).tag(0)
+                    Text(text("无线", "Wireless TCP")).tag(1)
+                    Text("WebRTC").tag(2)
                 }
                 .pickerStyle(.segmented)
 
-                if preferences.wireless {
+                if preferences.webRTC {
+                    Section(text("WebRTC 连接", "WebRTC connection")) {
+                        TextField("HTTPS signaling base URL", text: $preferences.signalingURL)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                        TextField("STUN URL", text: $preferences.stunURL)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField("TURN URL (optional)", text: $preferences.turnURL)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField("TURN ephemeral username", text: $preferences.turnUsername)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        SecureField("TURN ephemeral password", text: $preferences.turnPassword)
+                        Toggle(text("强制 TURN 中继", "Force TURN relay"), isOn: $preferences.forceTurn)
+                        SecureField(text("Windows 配对密钥", "Windows pairing key"), text: $preferences.key)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Text(text("Windows 必须提供同一配对密钥。优先尝试直连 ICE；强制 TURN 可固定走中继。公开 signaling 地址必须使用 HTTPS。",
+                                  "Use the same pairing key as Windows. ICE tries a direct path first; Force TURN pins the route to a relay. Public signaling URLs require HTTPS."))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+
+                if preferences.wireless && !preferences.webRTC {
                     Section(text("连接 Windows", "Connect to Windows")) {
                         if let requestPairing {
                             Button(readingPairing ? text("正在读取…", "Reading…") : text("从 USB 读取配对信息", "Read pairing details from USB")) {
@@ -108,7 +134,8 @@ struct XDRConnectionView: View {
                 ToolbarItem(placement: .cancellationAction) { Button(text("取消", "Cancel"), action: cancel) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(text("应用", "Apply")) { saveFailed = !apply(preferences) }
-                        .disabled(preferences.wireless && preferences.destination == nil)
+                        .disabled((preferences.wireless && !preferences.webRTC && preferences.destination == nil) ||
+                                  (preferences.webRTC && !WirelessCrypto.isPairingKey(preferences.key)))
                 }
             }
             .alert(text("无法保存配对密钥", "Could not save pairing key"), isPresented: $saveFailed) {

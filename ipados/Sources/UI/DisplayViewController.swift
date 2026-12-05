@@ -2,6 +2,7 @@ import UIKit
 import SwiftUI
 import QuartzCore
 import CoreVideo
+import WebRTC
 
 final class TelemetryState {
     var connected: Bool = false
@@ -53,6 +54,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private let renderer = MetalVideoRenderer()
     private let decoder = DualVideoDecoderCoordinator()
     private let server = WiredStreamServer()
+    private let webRTC = WebRTCRemoteClient()
+    private let webRTCVideoView = RTCMTLVideoView(frame: .zero)
+    private var webRTCVideoTrack: RTCVideoTrack?
     private let audioPlayer = LowLatencyAudioPlayer()
     private let decodeQueue = DispatchQueue(label: "com.tetherxdr.decode", qos: .userInteractive)
 
@@ -156,6 +160,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         setupVirtualKeyboard()
         setupDeviceKeyboard()
         setupBindings()
+        view.insertSubview(webRTCVideoView, aboveSubview: metalTouchView)
         startDisplayLink()
         startHudTimer()
         NotificationCenter.default.addObserver(self, selector: #selector(updateGlassAppearance),
@@ -183,8 +188,13 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             self?.finishBackgroundTransition(generation: generation)
         }
         guard !manuallyDisconnected else { return }
-        server.suspend { [weak self] in
-            DispatchQueue.main.async { self?.finishBackgroundTransition(generation: generation) }
+        if connectionPreferences.webRTC {
+            webRTC.suspend()
+            finishBackgroundTransition(generation: generation)
+        } else {
+            server.suspend { [weak self] in
+                DispatchQueue.main.async { self?.finishBackgroundTransition(generation: generation) }
+            }
         }
         server.onConnectionStateChanged?(false, "Waiting for Windows")
     }
@@ -212,6 +222,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         } else {
             metalTouchView.frame = bounds
         }
+        webRTCVideoView.frame = metalTouchView.frame
+        webRTCVideoView.isHidden = !connectionPreferences.webRTC
         renderer?.updateDrawableSize(bounds: metalTouchView.bounds, scale: scale)
         layoutFloatingOverlays()
     }
@@ -220,13 +232,20 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         displayLink?.invalidate()
         hudTimer?.invalidate()
         server.stop()
+        webRTC.disconnect()
         audioPlayer.stop()
     }
 
     private func setupMetalView() {
+        webRTCVideoView.frame = view.bounds
+        webRTCVideoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        webRTCVideoView.videoContentMode = .scaleAspectFit
+        webRTCVideoView.isHidden = true
         metalTouchView.frame = view.bounds
         metalTouchView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(metalTouchView)
+        webRTCVideoView.isUserInteractionEnabled = false
+        view.insertSubview(webRTCVideoView, aboveSubview: metalTouchView)
         renderer?.attach(to: metalTouchView.metalLayer)
         // Disjoint touch counts avoid recognizer failure chains and added latency.
         // Root-level recognizers also see touches over the waiting card and overlays.
@@ -256,7 +275,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         keyboardOverlay.frame = view.bounds
         keyboardOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         keyboardOverlay.onKeysChanged = { [weak self] usages in
-            self?.server.sendKeyboardState(usages)
+            self?.sendKeyboardState(usages)
             if !usages.isEmpty { self?.wakeFromOledBlack() }
         }
         keyboardOverlay.onLayoutChanged = { [weak self] layout in
@@ -322,13 +341,13 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 return
             }
             self.wakeFromOledBlack()
-            self.server.sendText(text, completion: completion)
+            self.sendText(text, completion: completion)
         }
         deviceKeyboard.onEnter = { [weak self] in
             guard let self, self.canUseDeviceKeyboard else { return }
             self.wakeFromOledBlack()
-            self.server.sendKeyboardState([0x28])
-            self.server.sendKeyboardState([])
+            self.sendKeyboardState([0x28])
+            self.sendKeyboardState([])
         }
     }
 
@@ -563,7 +582,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func resetInputForwarding() {
         metalTouchView.setInputCaptureEnabled(false)
-        server.sendInputReset()
+        sendInputReset()
         updateInputForwarding()
     }
 
@@ -626,7 +645,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             case let .editKeyboardButton(id, updateSettings):
                 self.showKeyboardButtonEditor(id, updateSettings: updateSettings)
             case .requestKeyframe:
-                self.server.sendKeyframeRequest()
+                self.sendKeyframeRequest()
             case .switchLanguage:
                 self.isChinese.toggle()
                 UserDefaults.standard.set(self.isChinese, forKey: "TetherXDR.isChinese")
@@ -742,7 +761,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         case .requestKeyframe:
             // This local action is intentionally a no-op while waiting or manually disconnected.
             guard telemetry.connected, !manuallyDisconnected else { return }
-            server.sendKeyframeRequest()
+            sendKeyframeRequest()
         case .toggleOLEDProtection:
             oledProtectEnabled.toggle()
             UserDefaults.standard.set(oledProtectEnabled, forKey: "TetherXDR.oledProtectEnabled")
@@ -822,7 +841,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         }
         displayRequestTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: timeout)
-        server.requestDisplayTargets()
+        requestDisplayTargets()
     }
 
     private func selectDisplayTarget(_ selection: TxdrDisplaySelection) {
@@ -841,9 +860,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         state.timedOut = false
         state.error = nil
         updateInputForwarding()
-        server.sendInputReset()
+        sendInputReset()
         wakeFromOledBlack()
-        server.selectDisplayTarget(selection, requestID: request)
+        if connectionPreferences.webRTC { webRTC.selectDisplayTarget(selection, requestID: request) }
+        else { server.selectDisplayTarget(selection, requestID: request) }
         displayRequestTimeout?.cancel()
         let timeout = DispatchWorkItem { [weak self, weak state] in
             guard let self, self.pendingDisplayRequest == request else { return }
@@ -851,7 +871,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             self.waitingForDisplaySnapshot = true
             state?.pending = false
             state?.timedOut = true
-            self.server.requestDisplayTargets()
+            self.requestDisplayTargets()
         }
         displayRequestTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: timeout)
@@ -889,7 +909,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             self.connectionPreferences = next
             if self.manuallyDisconnected {
                 self.reconnectDisplay()
-            } else if previous.wireless != next.wireless || previous.destination != next.destination {
+            } else if previous.webRTC != next.webRTC || previous.wireless != next.wireless || previous.destination != next.destination ||
+                      previous.signalingURL != next.signalingURL || previous.stunURL != next.stunURL ||
+                      previous.turnURL != next.turnURL || previous.turnUsername != next.turnUsername ||
+                      previous.turnPassword != next.turnPassword || previous.forceTurn != next.forceTurn || previous.key != next.key {
                 self.endStream()
                 self.startSelectedConnection(rebindWired: true)
             } else if next.wireless && previous.profile != next.profile {
@@ -908,15 +931,42 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func startSelectedConnection(rebindWired: Bool = false, recoveringExtendedDisplay: Bool = false) {
-        if !connectionPreferences.wireless {
+        if connectionPreferences.webRTC {
+            server.stop()
+            webRTC.connect(pairingKey: connectionPreferences.key, settings: .init(
+                signalingBaseURL: connectionPreferences.signalingURL,
+                stunURL: connectionPreferences.stunURL,
+                turnURL: connectionPreferences.turnURL,
+                turnUsername: connectionPreferences.turnUsername,
+                turnPassword: connectionPreferences.turnPassword,
+                forceTurn: connectionPreferences.forceTurn))
+        } else if !connectionPreferences.wireless {
+            webRTC.disconnect()
             server.startListening(rebind: rebindWired, recoveringExtendedDisplay: recoveringExtendedDisplay)
         } else if let destination = connectionPreferences.destination {
+            webRTC.disconnect()
             server.startWireless(destination, profile: connectionPreferences.profile,
                                  recoveringExtendedDisplay: recoveringExtendedDisplay)
         } else {
+            webRTC.disconnect()
             server.stop()
             telemetry.statusText = isChinese ? "请在 XDR → 连接与画质中填写配对信息。" : "Enter pairing details in Connection and Quality."
         }
+    }
+
+    private func sendKeyframeRequest() { connectionPreferences.webRTC ? webRTC.sendKeyframeRequest() : server.sendKeyframeRequest() }
+    private func sendInputReset() { connectionPreferences.webRTC ? webRTC.sendInputReset() : server.sendInputReset() }
+    private func requestDisplayTargets() { connectionPreferences.webRTC ? webRTC.requestDisplayTargets() : server.requestDisplayTargets() }
+    private func sendKeyboardState(_ usages: [UInt8]) { connectionPreferences.webRTC ? webRTC.sendKeyboardState(usages) : server.sendKeyboardState(usages) }
+    private func sendPenEvent(_ event: TxdrPenEvent) { connectionPreferences.webRTC ? webRTC.sendPenEvent(event) : server.sendPenEvent(event) }
+    private func sendTouchBatch(_ points: [TxdrTouchPoint], palmRejected: Bool) {
+        if connectionPreferences.webRTC { webRTC.sendTouchBatch(points, palmRejected: palmRejected) }
+        else { server.sendTouchBatch(points, palmRejected: palmRejected) }
+    }
+    private func sendClientStats(_ stats: TxdrClientStats) { connectionPreferences.webRTC ? webRTC.sendClientStats(stats) : server.sendClientStats(stats) }
+    private func sendText(_ value: String, completion: @escaping (Bool) -> Void) {
+        if connectionPreferences.webRTC { webRTC.sendText(value, completion: completion) }
+        else { server.sendText(value, completion: completion) }
     }
 
     private func showAppInformation() {
@@ -964,24 +1014,31 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         UserDefaults.standard.set(true, forKey: "TetherXDR.manuallyDisconnected")
         endStream()
         refreshLocalizedTexts()
-        server.disconnectDisplay { [weak self] result in
+        let finish: (String?) -> Void = { [weak self] failure in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.awaitingDisconnect = false
                 self.endStream()
-                switch result {
-                case .removed: break
-                case .removalFailed:
-                    self.disconnectMessage = self.isChinese
-                        ? "Windows 撤除扩展屏失败，可重新连接后重试。"
-                        : "Windows could not remove the display. Reconnect to retry."
-                case .unconfirmed:
-                    self.disconnectMessage = self.isChinese
-                        ? "本机已断开，尚未收到 Windows 的撤屏确认。"
-                        : "Disconnected locally. Windows display removal is unconfirmed."
-                }
+                self.disconnectMessage = failure
                 self.finishBackgroundTransition(generation: self.backgroundGeneration)
                 self.refreshLocalizedTexts()
+            }
+        }
+        if connectionPreferences.webRTC {
+            webRTC.disconnectDisplay { removed in
+                finish(removed ? nil : (self.isChinese
+                    ? "本机已断开，尚未收到 Windows 的撤屏确认。"
+                    : "Disconnected locally. Windows display removal is unconfirmed."))
+            }
+        } else {
+            server.disconnectDisplay { result in
+                switch result {
+                case .removed: finish(nil)
+                case .removalFailed:
+                    finish(self.isChinese ? "Windows 撤除扩展屏失败，可重新连接后重试。" : "Windows could not remove the display. Reconnect to retry.")
+                case .unconfirmed:
+                    finish(self.isChinese ? "本机已断开，尚未收到 Windows 的撤屏确认。" : "Disconnected locally. Windows display removal is unconfirmed.")
+                }
             }
         }
     }
@@ -1049,12 +1106,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private func setupBindings() {
         metalTouchView.onPenEvent = { [weak self] ev in
             self?.wakeFromOledBlack()
-            self?.server.sendPenEvent(ev)
+            self?.sendPenEvent(ev)
         }
 
         metalTouchView.onTouchBatch = { [weak self] pts, palm in
             self?.wakeFromOledBlack()
-            self?.server.sendTouchBatch(pts, palmRejected: palm)
+            self?.sendTouchBatch(pts, palmRejected: palm)
         }
 
         renderer?.onFramePresented = { [weak self] renderUs, outputFlags, outputWidth, outputHeight in
@@ -1265,6 +1322,27 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 }
             }
         }
+
+        webRTC.onStatus = { [weak self] connected, message in
+            DispatchQueue.main.async {
+                guard let self, self.connectionPreferences.webRTC else { return }
+                self.server.onConnectionStateChanged?(connected, message)
+                if connected { self.telemetry.transportLabel = message.contains("TURN") ? "WebRTC · TURN" : "WebRTC · ICE" }
+            }
+        }
+        webRTC.onHelloAck = { [weak self] ack in self?.server.onHelloAck?(ack) }
+        webRTC.onDisplayTargets = { [weak self] targets in self?.server.onDisplayTargets?(targets) }
+        webRTC.onDisplayTargetStatus = { [weak self] status in self?.server.onDisplayTargetStatus?(status) }
+        webRTC.onDisplayState = { [weak self] state in self?.server.onDisplayState?(state) }
+        webRTC.onVideoTrack = { [weak self] track in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.webRTCVideoTrack?.remove(self.webRTCVideoView)
+                self.webRTCVideoTrack = track
+                track?.add(self.webRTCVideoView)
+                self.webRTCVideoView.isHidden = track == nil || !self.connectionPreferences.webRTC
+            }
+        }
     }
 
     private func wakeFromOledBlack() {
@@ -1351,7 +1429,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
                     queueWaitUs: meanQueueWaitUs
                 )
-                self.server.sendClientStats(stats)
+                self.sendClientStats(stats)
 
                 // Client-side OLED burn-in safety if stream freezes/idles
                 if self.oledProtectEnabled && !self.isOledBlackActive {
@@ -1414,6 +1492,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         case 3: return connectionPreferences.isTailscaleAddress ? "Tailscale" :
             (isChinese ? "无线直连" : "Wireless Direct")
         case 4: return isChinese ? "跨网中继" : "Wireless Relay"
+        case 5: return isChinese ? "WebRTC 直连" : "WebRTC Direct"
+        case 6: return isChinese ? "WebRTC 中继" : "WebRTC Relay"
+        case 7: return "WebRTC"
         default: return "USB usbmuxd"
         }
     }

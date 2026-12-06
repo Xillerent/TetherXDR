@@ -506,7 +506,7 @@ bool RunLive(const std::filesystem::path& outputDir) {
         return false;
     }
     DualNvEncEngine encoder;
-    if (!encoder.Initialize(capture.GetDevice(), kWidth, kHeight, kRefreshHz, 180, false)) {
+    if (!encoder.Initialize(capture.GetDevice(), kWidth, kHeight, kRefreshHz, 180000, false)) {
         std::cerr << "Single-stream NVENC initialization failed: " << encoder.LastError() << '\n';
         return false;
     }
@@ -531,7 +531,7 @@ bool RunLive(const std::filesystem::path& outputDir) {
         return false;
     }
     encoder.Shutdown();
-    if (!encoder.Initialize(capture.GetDevice(), kWidth, kHeight, kRefreshHz, 180, true)) {
+    if (!encoder.Initialize(capture.GetDevice(), kWidth, kHeight, kRefreshHz, 180000, true)) {
         std::cerr << "Dual-stream NVENC initialization failed: " << encoder.LastError() << '\n';
         return false;
     }

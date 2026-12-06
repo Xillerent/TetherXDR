@@ -234,6 +234,7 @@
       <div class="row"><label for="webrtcSignal" data-i18n="remote_signal">信令服务 URL</label><input id="webrtcSignal" type="text" placeholder="https://signal.example.com" maxlength="512" spellcheck="false"></div>
       <div class="row"><label for="webrtcStun" data-i18n="remote_stun">STUN URL（可选）</label><input id="webrtcStun" type="text" placeholder="stun:example.com:3478" maxlength="300" spellcheck="false"></div>
       <div class="row"><label for="webrtcTurn" data-i18n="remote_turn">TURN/UDP URL（可选）</label><input id="webrtcTurn" type="text" placeholder="turn:example.com:3478" maxlength="300" spellcheck="false"></div>
+      <div class="row"><label for="webrtcBind" data-i18n="remote_bind">媒体本机 IPv4（可选）</label><input id="webrtcBind" type="text" placeholder="192.168.1.10" maxlength="15" spellcheck="false"></div>
       <div class="row"><label for="webrtcUser" data-i18n="remote_user">TURN 用户名</label><input id="webrtcUser" type="text" maxlength="256" autocomplete="off" spellcheck="false"></div>
       <div class="row"><label for="webrtcPass" data-i18n="remote_pass">TURN 密码</label><input id="webrtcPass" type="password" maxlength="256" autocomplete="off"></div>
       <div class="row"><label for="webrtcForce" data-i18n="remote_force">仅用 TURN（测试中继）</label><input id="webrtcForce" type="checkbox"></div>
@@ -436,6 +437,7 @@ function applyWebRtc() {
     cmd: 'update_webrtc', signaling: read('webrtcSignal'), stun: read('webrtcStun'),
     turn: read('webrtcTurn'), turn_user: encodeURIComponent(read('webrtcUser')),
     turn_password: encodeURIComponent(document.getElementById('webrtcPass').value),
+    bind_ipv4: read('webrtcBind'),
     relay_only: document.getElementById('webrtcForce').checked
   }));
 }
@@ -448,8 +450,8 @@ window.webRtcConfigured = function(error) {
   const zh = lang === 'zh';
   const status = document.getElementById('webrtcStatus');
   if (error === 'config') {
-    status.textContent = zh ? '检查信令 URL 和 TURN/UDP 凭据。公网信令需使用 HTTPS。' :
-      'Check the signaling URL and TURN/UDP credentials. Public signaling requires HTTPS.';
+    status.textContent = zh ? '检查信令 URL、TURN/UDP 凭据和本机 IPv4。公网信令需使用 HTTPS。' :
+      'Check the signaling URL, TURN/UDP credentials, and local IPv4. Public signaling requires HTTPS.';
     return;
   }
   if (error === 'pairing') {

@@ -14,6 +14,7 @@ struct WebRtcConfig {
     std::string turn_url;
     std::string turn_user;
     std::string turn_password;
+    std::string bind_ipv4;
     bool relay_only = false;
     bool operator==(const WebRtcConfig&) const = default;
 };

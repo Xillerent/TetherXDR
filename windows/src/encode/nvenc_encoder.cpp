@@ -79,11 +79,16 @@ public:
         config.gopLength = NVENC_INFINITE_GOPLENGTH;
         config.frameIntervalP = 1;
         config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        config.rcParams.averageBitRate = std::max<uint32_t>(bitrate, 1000000u);
+        config.rcParams.averageBitRate = std::max<uint32_t>(bitrate, sdr_h264_ ? 100000u : 1000000u);
         config.rcParams.maxBitRate = config.rcParams.averageBitRate;
         config.rcParams.enableLookahead = 0;
         config.rcParams.enableAQ = 0;
         if (sdr_h264_) {
+            if (bitrate < 1000000) {
+                // Bound the instantaneous frame budget on low-capacity TURN links.
+                config.rcParams.vbvBufferSize = config.rcParams.averageBitRate / fps;
+                config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
+            }
             auto& h264 = config.encodeCodecConfig.h264Config;
             h264.level = NV_ENC_LEVEL_H264_42;
             h264.repeatSPSPPS = 1;
@@ -122,7 +127,8 @@ public:
         create.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
         if (!Check(api_->api.nvEncCreateBitstreamBuffer(encoder_, &create), error, "nvEncCreateBitstreamBuffer")) return false;
         bitstream_ = create.bitstreamBuffer;
-        width_ = width; height_ = height; gop_ = std::max<uint32_t>(fps * 2u, 1u);
+        width_ = width; height_ = height;
+        gop_ = std::max<uint32_t>(fps * ((sdr_h264_ && bitrate < 1000000) ? 1u : 2u), 1u);
         return true;
     }
 
@@ -251,10 +257,10 @@ DualNvEncEngine::DualNvEncEngine() = default;
 DualNvEncEngine::~DualNvEncEngine() { Shutdown(); }
 
 bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t height,
-                                 uint16_t refreshHz, uint32_t bitrateMbps, bool dual444,
+                                 uint16_t refreshHz, uint32_t bitrateKbps, bool dual444,
                                  bool sdrH264, bool preferFastPreset) {
     Shutdown(); last_error_.clear();
-    if (!device || !width || !height || !refreshHz || !bitrateMbps) {
+    if (!device || !width || !height || !refreshHz || !bitrateKbps) {
         last_error_ = "NVENC initialization requires a D3D11 device, nonzero dimensions, refresh rate, and bitrate.";
         return false;
     }
@@ -269,7 +275,7 @@ bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t 
     base_ = std::make_unique<NvencSession>();
     // Allocate the target bitrate in proportion to coded pixels; the two streams sum to
     // the requested target instead of each independently consuming the full bitrate.
-    const uint64_t total = static_cast<uint64_t>(bitrateMbps) * 1000000ULL;
+    const uint64_t total = static_cast<uint64_t>(bitrateKbps) * 1000ULL;
     const uint64_t divisor = dual444 ? 3ULL : 1ULL;
     const uint32_t baseRate = static_cast<uint32_t>(std::min<uint64_t>(total / divisor, UINT32_MAX));
     // P2 leaves time for capture and TCP delivery within a high-refresh wireless frame.

@@ -300,6 +300,7 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
         remote.signaling_url = getStr("signaling");
         remote.stun_url = getStr("stun");
         remote.turn_url = getStr("turn");
+        remote.bind_ipv4 = getStr("bind_ipv4");
         auto decodeCredential = [&](const char* field) {
             auto value = getStr(field);
             if (!value.empty() && SUCCEEDED(UrlUnescapeA(value.data(), nullptr, nullptr, URL_UNESCAPE_INPLACE))) {

@@ -165,7 +165,7 @@ bool RunMode(ID3D11Device* device, bool dual, const std::filesystem::path& outpu
     if (dual && !CreateSyntheticP010(device, kWidth, static_cast<uint16_t>(kHeight * 2), chroma)) return false;
 
     DualNvEncEngine encoder;
-    if (!encoder.Initialize(device, kWidth, kHeight, kFps, 180, dual)) {
+    if (!encoder.Initialize(device, kWidth, kHeight, kFps, 180000, dual)) {
         std::cerr << "Encoder initialization failed: " << encoder.LastError() << '\n';
         return false;
     }

@@ -21,6 +21,9 @@
 namespace {
 using SteadyClock = std::chrono::steady_clock;
 constexpr auto kUserDisplaySettings = L"Software\\TetherXDR";
+constexpr uint32_t kWebRtcDirectKbps = 8000;
+constexpr uint32_t kWebRtcRelayKbps = 450;
+constexpr uint32_t kWebRtcBoundRelayKbps = 2500;
 
 struct PhysicalDisplayRecord {
     tetherxdr::DisplayTargetEntry wire{};
@@ -750,7 +753,8 @@ void TetherEngine::HandleClientDisconnected() {
     ping_sent_us_.store(0);
 }
 
-TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& cfg, bool reuseDisplay) {
+TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& cfg, uint32_t bitrateKbps,
+                                                               bool reuseDisplay) {
     const bool chooseCurrentPosition = streaming_active_.load() && cfg.display_placement == VirtualDisplayPlacement::Remember &&
                                        last_applied_display_placement_ != VirtualDisplayPlacement::Remember;
     if (chooseCurrentPosition && active_monitor_.found) {
@@ -783,10 +787,16 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
     }
     auto displayConfig = cfg;
     if (cfg.wireless_session) displayConfig.refresh_hz = cfg.refresh_hz > 60 ? 120 : 60;
+    if (sdrH264) {
+        // Keep the virtual display on its supported mode when the relay
+        // profile sends a smaller video stream.
+        displayConfig.width = 1920;
+        displayConfig.height = 1080;
+    }
     if (explicitDisplaySelection) displayConfig.mirror_mode = false; // Stream selection never alters physical display topology.
     active_monitor_ = reuseDisplay ? vdd_.FindVirtualMonitor() : MonitorTargetInfo{};
     if (active_monitor_.found && !displayConfig.mirror_mode &&
-        (active_monitor_.width != cfg.width || active_monitor_.height != cfg.height ||
+        (active_monitor_.width != displayConfig.width || active_monitor_.height != displayConfig.height ||
          active_monitor_.refresh_hz != displayConfig.refresh_hz)) {
         active_monitor_ = {};
     }
@@ -833,7 +843,7 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
 
     const bool fastWirelessPreset = cfg.wireless_session && !sdrH264 && cfg.refresh_hz >= 90;
     if (!encoder_.Initialize(capture_.GetDevice(), outputWidth, outputHeight, cfg.refresh_hz,
-                             cfg.bitrate_mbps, dual444, sdrH264, fastWirelessPreset)) {
+                             bitrateKbps, dual444, sdrH264, fastWirelessPreset)) {
         TXDR_LOG_ERR("NVENC initialization failed: " + encoder_.LastError());
         capture_.Shutdown();
         return SetupResult::Encoder;
@@ -961,6 +971,7 @@ void TetherEngine::MainLoop() {
     DualEncodedResult enc{}; // Reuse bitstream storage across frames.
     CapturedGpuFrame lastFrame{}; // Textures belong to the current capture pipeline.
     AppConfig streamConfig;
+    uint32_t streamBitrateKbps = 0;
     bool firstFrameSent = false;
     FrameDeadlineWaiter frameWaiter;
     SteadyClock::time_point nextCaptureDeadline{};
@@ -1140,11 +1151,14 @@ void TetherEngine::MainLoop() {
                 // Avoid forcing the physical display's mirror timing on a wireless profile.
                 streamConfig.mirror_mode = false;
             }
+            streamBitrateKbps = streamConfig.bitrate_mbps * 1000u;
             if (transport_.IsWebRtc()) {
-                streamConfig.width = 1920;
-                streamConfig.height = 1080;
-                streamConfig.refresh_hz = 60;
-                streamConfig.bitrate_mbps = 8;
+                const bool direct = transport_.ActiveType() == ActiveTransport::WebRtcDirect;
+                const bool boundRelay = !direct && !streamConfig.webrtc.bind_ipv4.empty();
+                streamConfig.width = direct ? 1920 : boundRelay ? 1280 : 960;
+                streamConfig.height = direct ? 1080 : boundRelay ? 720 : 540;
+                streamConfig.refresh_hz = direct ? 60 : 30;
+                streamBitrateKbps = direct ? kWebRtcDirectKbps : boundRelay ? kWebRtcBoundRelayKbps : kWebRtcRelayKbps;
                 streamConfig.codec = VideoCodec::H264;
                 streamConfig.audio_enabled = false;
             }
@@ -1155,7 +1169,7 @@ void TetherEngine::MainLoop() {
             nextCaptureDeadline = SteadyClock::now();
             const bool reuseDisplay = (displayHeld && !settingsChanged) ||
                                       (cfg.wireless_session && streaming_active_.load());
-            const auto setup = StartStreamingPipeline(cfg, reuseDisplay);
+            const auto setup = StartStreamingPipeline(cfg, streamBitrateKbps, reuseDisplay);
             if (setup != SetupResult::Ready) {
                 uint32_t failedRequestId = 0;
                 bool hadDisplaySwitch = false;
@@ -1430,7 +1444,7 @@ void TetherEngine::MainLoop() {
             diagnostic.refresh_hz = streamConfig.refresh_hz;
             diagnostic.color_space = static_cast<uint8_t>(streamConfig.color_space);
             diagnostic.chroma_mode = static_cast<uint8_t>(streamConfig.chroma_mode);
-            diagnostic.target_bitrate_kbps = streamConfig.bitrate_mbps * 1000u;
+            diagnostic.target_bitrate_kbps = streamBitrateKbps;
             diagnostic.measured_payload_kbps = static_cast<uint32_t>(bytesWindow * 8.0 / (seconds * 1000.0));
             diagnostic.host_output_fps = static_cast<float>(framesWindow / seconds);
             {

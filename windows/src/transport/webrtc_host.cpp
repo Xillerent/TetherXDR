@@ -155,6 +155,15 @@ rtc::Configuration PeerConfig(const WebRtcConfig& config) {
     peer.disableAutoNegotiation = true;
     peer.maxMessageSize = kMessageLimit;
     peer.mtu = 1200;
+    if (!config.bind_ipv4.empty()) {
+        IN_ADDR address{};
+        if (InetPtonA(AF_INET, config.bind_ipv4.c_str(), &address) != 1 ||
+            address.S_un.S_addr == INADDR_ANY || address.S_un.S_addr == INADDR_BROADCAST ||
+            (ntohl(address.S_un.S_addr) >> 28) >= 14) {
+            throw std::invalid_argument("Invalid local WebRTC IPv4 address");
+        }
+        peer.bindAddress = config.bind_ipv4;
+    }
     if (!config.stun_url.empty() && !config.relay_only) {
         rtc::IceServer stun(config.stun_url);
         if (stun.type != rtc::IceServer::Type::Stun) throw std::invalid_argument("Invalid STUN URL");
@@ -387,6 +396,7 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
     const auto room = WirelessCrypto::PairingHmac(key, kRoomLabel);
     if (!endpoint || room.empty()) return;
     Rendezvous http(*endpoint, room);
+    if (!config.bind_ipv4.empty()) TXDR_LOG_INFO("WebRTC media will bind to " + config.bind_ipv4 + ".");
     std::string lastId;
     bool unavailable = false;
     while (!stop.stop_requested()) {

@@ -40,7 +40,7 @@ private:
     void ReleaseVirtualKeyboard();
     void PumpVirtualKeyboard(uint64_t nowUs);
     enum class SetupResult : uint32_t { Ready, Display, Capture, Encoder };
-    SetupResult StartStreamingPipeline(const AppConfig& cfg, bool reuseDisplay);
+    SetupResult StartStreamingPipeline(const AppConfig& cfg, uint32_t bitrateKbps, bool reuseDisplay);
     void StopStreamingPipeline();
     void ApplyPreferredDisplayPlacement(VirtualDisplayPlacement placement);
     void RememberDisplayRect(const RECT& rect);

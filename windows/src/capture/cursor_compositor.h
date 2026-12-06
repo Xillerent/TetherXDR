@@ -32,6 +32,8 @@ class CursorCompositor {
 public:
     bool Initialize(ID3D11Device* device);
     void Reset();
+    void SetEnabled(bool enabled) { enabled_ = enabled; }
+    bool IsEnabled() const { return enabled_; }
     bool UpdateShape(ID3D11Device* device, const DXGI_OUTDUPL_POINTER_SHAPE_INFO& info,
                      const void* bytes, size_t byteCount);
     void UpdatePosition(const DXGI_OUTDUPL_POINTER_POSITION& position);
@@ -57,6 +59,7 @@ private:
     DXGI_OUTDUPL_POINTER_SHAPE_INFO shape_info_{};
     POINT top_left_{};
     bool visible_ = false;
+    bool enabled_ = true;
 };
 
 } // namespace tetherxdr

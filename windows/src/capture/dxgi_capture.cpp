@@ -54,6 +54,7 @@ public:
             pool_ = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
                 wrapped.as<directx::Direct3D11::IDirect3DDevice>(), format, kBuffers, size_);
             session_ = pool_.CreateCaptureSession(item);
+            cursor_capture_setting_available_ = true;
             operation = "subscribing to capture events";
             pool_.FrameArrived([signal = signal_](auto&&, auto&&) { SetEvent(signal->event.get()); });
             item.Closed([signal = signal_](auto&&, auto&&) {
@@ -66,6 +67,22 @@ public:
         } catch (const winrt::hresult_error& error) {
             TXDR_LOG_WARN(std::string("Windows Graphics Capture failed while ") + operation +
                           ": " + std::to_string(error.code().value));
+            return false;
+        }
+    }
+
+    bool SetCursorCaptureEnabled(bool enabled) {
+        if (!session_ || !cursor_capture_setting_available_) return false;
+        if (cursor_capture_setting_known_ && cursor_capture_enabled_ == enabled) return true;
+        try {
+            session_.IsCursorCaptureEnabled(enabled);
+            cursor_capture_enabled_ = enabled;
+            cursor_capture_setting_known_ = true;
+            return true;
+        } catch (const winrt::hresult_error& error) {
+            cursor_capture_setting_available_ = false;
+            TXDR_LOG_WARN("WGC cursor capture setting is unsupported or failed: " +
+                          std::to_string(error.code().value));
             return false;
         }
     }
@@ -124,6 +141,9 @@ private:
     wgc::Direct3D11CaptureFrame frame_{nullptr};
     wgc::Direct3D11CaptureFramePool pool_{nullptr};
     wgc::GraphicsCaptureSession session_{nullptr};
+    bool cursor_capture_setting_available_ = false;
+    bool cursor_capture_setting_known_ = false;
+    bool cursor_capture_enabled_ = true;
 };
 
 namespace {
@@ -343,6 +363,9 @@ void DxgiCapture::Shutdown() {
     graphics_capture_.reset();
     duplication_.Reset();
     cursor_.Reset();
+    cursor_.SetEnabled(true);
+    remote_mouse_activity_.Clear();
+    remote_cursor_hidden_ = false;
     acquired_srv_.Reset();
     acquired_copy_.Reset();
     cross_adapter_readback_.Reset();
@@ -361,6 +384,14 @@ void DxgiCapture::Shutdown() {
     capture_context_.Reset();
     context_.Reset();
     device_.Reset();
+}
+
+void DxgiCapture::NotifyRemoteMouseActivity() {
+    remote_mouse_activity_.Notify(MonotonicClock::NowMicros());
+}
+
+void DxgiCapture::ClearRemoteMouseActivity() {
+    remote_mouse_activity_.Clear();
 }
 
 bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
@@ -717,6 +748,19 @@ bool DxgiCapture::UpdateDuplicationPointer(const DXGI_OUTDUPL_FRAME_INFO& frameI
 int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& outFrame) {
     outFrame = {};
     const uint64_t t0 = MonotonicClock::NowMicros();
+    const bool hideCursor = remote_mouse_activity_.IsActive(t0);
+    if (hideCursor != remote_cursor_hidden_) {
+        const bool wgcApplied = !graphics_capture_ || graphics_capture_->SetCursorCaptureEnabled(!hideCursor);
+        cursor_.SetEnabled(!hideCursor);
+        remote_cursor_hidden_ = hideCursor;
+        static const bool traceInput = GetEnvironmentVariableW(L"TETHERXDR_INPUT_TRACE", nullptr, 0) != 0;
+        if (traceInput) {
+            TXDR_LOG_INFO(std::string("[cursor-activity] backend=") + (graphics_capture_ ? "WGC" : "DXGI") +
+                          " remote_mouse=" + (hideCursor ? "active" : "idle") +
+                          " hardware_cursor_hidden=" + ((graphics_capture_ && !wgcApplied) ? "false" : (hideCursor ? "true" : "false")) +
+                          " setter=" + ((graphics_capture_ && !wgcApplied) ? "unsupported-or-failed" : "ok"));
+        }
+    }
     DXGI_OUTDUPL_FRAME_INFO frameInfo{};
     ComPtr<ID3D11Texture2D> srcTex;
     HRESULT hr = S_OK;

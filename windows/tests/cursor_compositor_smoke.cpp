@@ -1,5 +1,6 @@
 // Offline D3D11 test for the same cursor shader and shape decoder used by capture.
 #include "capture/cursor_compositor.h"
+#include "capture/remote_cursor_activity.h"
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -138,6 +139,17 @@ bool RunChecks() {
     std::vector<uint8_t> rendered;
     bool ok = true;
 
+    RemoteCursorActivity activity;
+    ok &= !activity.IsActive(1'000'000);
+    activity.Notify(1'000'000);
+    ok &= activity.IsActive(1'000'000) && activity.IsActive(1'999'999);
+    ok &= !activity.IsActive(2'000'000);
+    activity.Notify(3'000'000);
+    ok &= activity.IsActive(3'500'000);
+    activity.Clear();
+    ok &= !activity.IsActive(3'500'000);
+    if (!ok) std::cerr << "remote mouse activity timer failed\n";
+
     DXGI_OUTDUPL_POINTER_SHAPE_INFO color{};
     color.Width = 2; color.Height = 1; color.Pitch = 8; color.HotSpot = POINT{1, 0};
     color.Type = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR;
@@ -149,6 +161,13 @@ bool RunChecks() {
     ok &= CheckPixel(rendered, 1, 1, {40, 80, 120}, "hotspot was not subtracted");
     ok &= CheckPixel(rendered, 3, 1, {20, 40, 188}, "color alpha blend");
     ok &= CheckPixel(rendered, 0, 0, {40, 80, 120}, "color cursor outside shape");
+
+    cursor.SetEnabled(false);
+    ok &= Render(device.Get(), context.Get(), shader.Get(), input.Get(), cursor, rendered);
+    ok &= CheckPixel(rendered, 2, 1, {40, 80, 120}, "disabled remote mouse cursor preserves desktop pixel");
+    cursor.SetEnabled(true);
+    ok &= Render(device.Get(), context.Get(), shader.Get(), input.Get(), cursor, rendered);
+    ok &= CheckPixel(rendered, 2, 1, {255, 0, 0}, "cursor overlay restored after remote mouse idle");
 
     // Re-running against the unchanged desktop with only position changed
     // exercises the pointer-only update path used by DXGI static desktops.

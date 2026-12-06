@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include "core/config.h"
+#include "capture/remote_cursor_activity.h"
 #include "capture/cursor_compositor.h"
 
 namespace tetherxdr {
@@ -40,6 +41,8 @@ public:
                     bool sdrH264 = false,
                     bool highQualityChroma = false);
     void Shutdown();
+    void NotifyRemoteMouseActivity();
+    void ClearRemoteMouseActivity();
 
     // Acquires the latest desktop frame and converts it to P010 or NV12 on the encoding GPU.
     // Returns: 1 = new frame ready, 0 = timeout (no screen change), -1 = access lost (need reinit)
@@ -62,6 +65,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> capture_context_;
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
     std::unique_ptr<GraphicsCapture> graphics_capture_;
+    RemoteCursorActivity remote_mouse_activity_;
+    bool remote_cursor_hidden_ = false; // capture thread only
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_p010_luma_dual_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> cb_params_;

@@ -144,7 +144,10 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
     func setMouseInputEnabled(_ enabled: Bool) {
         guard mouseInputEnabled != enabled else { return }
-        if !enabled { releaseMouseButtons() }
+        if !enabled {
+            releaseMouseButtons()
+            lastMouseEvent = nil
+        }
         mouseInputEnabled = enabled
     }
 
@@ -153,7 +156,6 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         switch recognizer.state {
         case .began, .changed:
             let point = recognizer.location(in: self)
-            guard shouldForwardMouseAt?(point) ?? true else { return }
             sendMouseEvent(at: point, buttons: 0)
         case .ended, .cancelled, .failed:
             // The protocol has absolute position and button state but no range bit.

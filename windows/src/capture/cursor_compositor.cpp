@@ -200,7 +200,7 @@ bool CursorCompositor::UpdateConstantBuffer(ID3D11DeviceContext* context,
     const int64_t bottom = static_cast<int64_t>(params.top) + params.height;
     const bool intersects = params.left < static_cast<int64_t>(sourceWidth) && params.top < static_cast<int64_t>(sourceHeight) &&
                             right > 0 && bottom > 0;
-    params.enabled = visible_ && shape_view_ && intersects && frameWidth && frameHeight && sourceWidth && sourceHeight;
+    params.enabled = enabled_ && visible_ && shape_view_ && intersects && frameWidth && frameHeight && sourceWidth && sourceHeight;
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     const HRESULT hr = context->Map(params_buffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);

@@ -184,9 +184,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var webRTCVideoRenderer: CountingRTCVideoRenderer?
     private var webRTCMetalView: MTKView?
     private var webRTCDrawableProxy: RTCMTLDrawablePresentationProxy?
-    // Build46's verified presentation mode remains the default. This switch is
-    // intentionally session-only so the two-drawable candidate can be A/B tested.
-    private var webRTCUsesTwoDrawables = false
     private var webRTCPresentationGeneration: UInt64 = 0
     private var webRTCReceivedFrameSequence: UInt64 = 0
     private let audioPlayer = LowLatencyAudioPlayer()
@@ -929,17 +926,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let recoverInput = Item(title: isChinese ? "恢复笔和触控" : "Recover Pen and Touch", icon: "pencil") { [weak self] in
             self?.resetInputForwarding()
         }
-        let drawableExperiment = Item(
-            title: isChinese
-                ? "WebRTC 缓冲对照：\(webRTCUsesTwoDrawables ? "2 层（实验）" : "3 层（基准）")"
-                : "WebRTC Buffer A/B: \(webRTCUsesTwoDrawables ? "2 (trial)" : "3 (baseline)")",
-            icon: "square.stack.3d.up"
-        ) { [weak self] in
-            guard let self else { return }
-            self.webRTCUsesTwoDrawables.toggle()
-            self.applyWebRTCDrawableLimit()
-            self.updateHudLabel()
-        }
         let nativeKeyboard = Item(title: isChinese ? "唤起设备键盘" : "Show Device Keyboard", icon: "keyboard",
                                   enabled: canUseDeviceKeyboard) { [weak self] in
             self?.showDeviceKeyboard()
@@ -949,10 +935,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                           enabled: !awaitingDisconnect, opensPage: true) { [weak self] in
             self?.showDisplayTargetPicker()
         }
-        var items = [nativeKeyboard, screen, connection, settings]
-        if connectionPreferences.webRTC { items.append(drawableExperiment) }
-        items.append(contentsOf: [recoverInput, appInfo, connectionAction()])
-        let menu = XDRMenuController(items: items)
+        let menu = XDRMenuController(items: [nativeKeyboard, screen, connection, settings, recoverInput,
+                                             appInfo, connectionAction()])
         menu.popoverPresentationController?.sourceView = pillButton
         menu.popoverPresentationController?.sourceRect = pillButton.bounds
         present(menu, animated: true)
@@ -1624,7 +1608,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private func installWebRTCMetalViewObserver() {
         guard let metalView = webRTCVideoView.subviews.first(where: { $0 is MTKView }) as? MTKView else { return }
         webRTCMetalView = metalView
-        applyWebRTCDrawableLimit()
+        (metalView.layer as? CAMetalLayer)?.maximumDrawableCount = 3
         configureWebRTCFrameRate(telemetry.refreshHz)
         guard let forwarder = metalView.delegate else { return }
         let proxy = RTCMTLDrawablePresentationProxy()
@@ -1634,10 +1618,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         // additionally requests draws at the negotiated refresh rate.
         metalView.isPaused = false
         webRTCDrawableProxy = proxy
-    }
-
-    private func applyWebRTCDrawableLimit() {
-        (webRTCMetalView?.layer as? CAMetalLayer)?.maximumDrawableCount = webRTCUsesTwoDrawables ? 2 : 3
     }
 
     private func configureWebRTCFrameRate(_ fps: UInt16) {
@@ -1911,8 +1891,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             hudMetrics.line([
                 (.decoder, text("解码器 \(decTag)", "Decoder \(decTag)")),
                 (.pipelineFPS, isWebRTC
-                    ? text("WebRTC 收到/呈现/主机 \(decimal(telemetry.decodedFps))/\(presentationFPS)/\(decimal(telemetry.hostOutputFps)) FPS · drawable \(webRTCUsesTwoDrawables ? 2 : 3) 层",
-                           "WebRTC recv/present/host \(decimal(telemetry.decodedFps))/\(presentationFPS)/\(decimal(telemetry.hostOutputFps)) FPS · drawable \(webRTCUsesTwoDrawables ? 2 : 3)")
+                    ? text("WebRTC 收到/呈现/主机 \(decimal(telemetry.decodedFps))/\(presentationFPS)/\(decimal(telemetry.hostOutputFps)) FPS",
+                           "WebRTC recv/present/host \(decimal(telemetry.decodedFps))/\(presentationFPS)/\(decimal(telemetry.hostOutputFps)) FPS")
                     : text("解码/提交 \(decimal(telemetry.decodedFps))/\(decimal(telemetry.submittedFps)) FPS",
                            "Decoded/submitted \(decimal(telemetry.decodedFps))/\(decimal(telemetry.submittedFps)) FPS")),
                 (.presentedSize, text("已呈现 \(presentedSize)", "Presented size \(presentedSize)"))

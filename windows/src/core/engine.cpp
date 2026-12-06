@@ -634,6 +634,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
 
     case PacketType::InputReset:
         if (payload.empty()) {
+            capture_.ClearRemoteMouseActivity();
             input_.RecreateDevices();
             ReleaseVirtualKeyboard();
             TXDR_LOG_INFO("Reset Windows pen and touch devices at iPad request.");
@@ -645,7 +646,11 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         if (config_.touch_input_enabled && transport_.IsWebRtc() && payload.size() == sizeof(MouseEventPayload)) {
             MouseEventPayload event{};
             std::memcpy(&event, payload.data(), sizeof(event));
-            input_.InjectMouseEvent(event);
+            if (std::isfinite(event.x) && std::isfinite(event.y) && event.x >= 0.0f && event.x <= 1.0f &&
+                event.y >= 0.0f && event.y <= 1.0f && event.buttons <= 7) {
+                capture_.NotifyRemoteMouseActivity();
+                input_.InjectMouseEvent(event);
+            }
         }
         break;
     }
@@ -655,6 +660,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         if (config_.pen_input_enabled && payload.size() >= sizeof(PenEventPayload)) {
             PenEventPayload ev{};
             std::memcpy(&ev, payload.data(), sizeof(ev));
+            capture_.ClearRemoteMouseActivity();
             if (transport_.IsWebRtc()) {
                 if (ev.state == static_cast<uint16_t>(PenEventState::Move)) {
                     const auto now = MonotonicClock::NowMicros();
@@ -697,6 +703,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             if (payload.size() >= sizeof(TouchBatchHeader) + count * sizeof(TouchPoint)) {
                 std::vector<TouchPoint> pts(count);
                 if (count > 0) {
+                    capture_.ClearRemoteMouseActivity();
                     std::memcpy(pts.data(), payload.data() + sizeof(TouchBatchHeader), count * sizeof(TouchPoint));
                     if (traceInput && std::any_of(pts.begin(), pts.end(),
                         [](const TouchPoint& p) { return p.state == 1 || p.state == 3; })) {
@@ -790,6 +797,7 @@ void TetherEngine::PumpVirtualKeyboard(uint64_t nowUs) {
 void TetherEngine::HandleClientDisconnected() {
     TXDR_LOG_INFO("iPad stream disconnected.");
     input_target_ready_.store(false);
+    capture_.ClearRemoteMouseActivity();
     input_.ResetActivePointers();
     ReleaseVirtualKeyboard();
     std::lock_guard<std::mutex> lk(tel_mu_);
@@ -1007,6 +1015,7 @@ void TetherEngine::ApplyPreferredDisplayPlacement(VirtualDisplayPlacement placem
 
 void TetherEngine::StopStreamingPipeline() {
     streaming_active_.store(false);
+    capture_.ClearRemoteMouseActivity();
     audio_.Stop();
     encoder_.Shutdown();
     capture_.Shutdown();

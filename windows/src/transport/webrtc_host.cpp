@@ -364,6 +364,17 @@ bool WebRtcSession::ConsumeKeyframeRequest() {
 
 bool WebRtcSession::SupportsHighRateVideo() const { return impl_->high_rate_video; }
 
+void WebRtcSession::SetImmediatePlayout(bool enabled) {
+    auto& rtp = *impl_->rtp;
+    if (!rtp.playoutDelayId) return;
+    // WiredTransport serializes this update with SendVideo.
+    const uint16_t minDelay = enabled ? 0 : 1;
+    if (rtp.playoutDelayMin == minDelay) return;
+    rtp.playoutDelayMin = minDelay;
+    TXDR_LOG_INFO(enabled ? "WebRTC iPad supports immediate presentation (0-30 ms playout hint)."
+                          : "WebRTC switched to a 10-30 ms playout hint.");
+}
+
 ActiveTransport WebRtcSession::Type() const {
     rtc::Candidate local, remote;
     if (!impl_->peer->getSelectedCandidatePair(&local, &remote)) return ActiveTransport::WebRtcUnknown;

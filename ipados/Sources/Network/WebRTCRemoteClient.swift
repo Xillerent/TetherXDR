@@ -575,7 +575,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
                                    nativeHeight: UInt16(min(native.width, native.height)),
                                    maxRefreshHz: UInt16(screen.maximumFramesPerSecond),
                                    scaleX100: UInt16((screen.nativeScale * 100).rounded()),
-                                   capabilityFlags: 0x3F,
+                                   capabilityFlags: 0x3F | TxdrHelloReq.webRTCImmediatePlayoutCapability,
                                    edrHeadroomX100: UInt32((screen.potentialEDRHeadroom * 100).rounded()),
                                    deviceName: UIDevice.current.name)
         send(type: .helloReq, payload: request.encode(webRTCQuality: settings.quality))

@@ -11,6 +11,7 @@ static constexpr uint16_t kDefaultTcpPort  = 27420u;      // Fixed iPad local li
 static constexpr uint16_t kDefaultUdpPort  = 27421u;      // Optional direct wired NIC UDP port
 static constexpr uint16_t kWirelessTcpPort = 27421u;
 static constexpr uint16_t kRelayTcpPort = 27422u;
+static constexpr uint32_t kCapabilityWebRtcImmediatePlayout = 1u << 6;
 
 enum class PacketType : uint16_t {
     HelloReq      = 0x0001, // Client -> Host
@@ -192,7 +193,9 @@ struct HelloReqPayload {
     uint16_t native_height;      // 1668
     uint16_t max_refresh_hz;     // 120
     uint16_t scale_x100;         // 200 (2.0x)
-    uint32_t capability_flags;   // bit0=HEVC10, bit1=AV1_10, bit2=DUAL_444, bit3=EDR_HDR, bit4=PENCIL_PRO, bit5=AUDIO_PCM
+    // bits 0..5: HEVC10, AV1_10, DUAL_444, EDR_HDR, PENCIL_PRO, AUDIO_PCM.
+    // bit 6: the WebRTC renderer supports immediate playout.
+    uint32_t capability_flags;
     uint32_t edr_headroom_x100;  // e.g. 160 = 1.6x or 1600 nits hint
     char     device_name[64];    // UTF-8 e.g. "iPad Pro 11 (M4)"
 };

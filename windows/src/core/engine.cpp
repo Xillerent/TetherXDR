@@ -589,6 +589,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             std::memcpy(&req, payload.data(), sizeof(req));
             req.device_name[63] = '\0';
             if (transport_.IsWebRtc()) {
+                transport_.SetWebRtcImmediatePlayout((req.capability_flags & kCapabilityWebRtcImmediatePlayout) != 0);
                 std::lock_guard<std::mutex> lk(cfg_mu_);
                 web_rtc_quality_ = ReadWebRtcQuality(payload, req);
             } else if (transport_.IsWireless()) {

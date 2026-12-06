@@ -16,6 +16,11 @@ struct DisplayTargetProtocolTests {
                                                              colorQuality: 1, targetBitrateMbps: 20))
         precondition(customWebRTC.count == 90 && customWebRTC.prefix(88) == webRTCHello &&
                      customWebRTC.readLE(UInt16.self, at: 88) == 20)
+        var immediateHello = hello
+        immediateHello.capabilityFlags = TxdrHelloReq.webRTCImmediatePlayoutCapability
+        let immediateWebRTC = immediateHello.encode(webRTCQuality: .init())
+        precondition(immediateWebRTC.count == 88 &&
+                     immediateWebRTC.readLE(UInt32.self, at: 8) == 0x40)
 
         let id = #"\\.\DISPLAY1"#
         var target = Data()

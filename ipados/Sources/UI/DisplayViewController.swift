@@ -9,6 +9,8 @@ import WebRTC
 private final class CountingRTCVideoRenderer: NSObject, RTCVideoRenderer {
     private let target: RTCVideoRenderer
     private let onFrameReceived: () -> Void
+    private let timestampLock = NSLock()
+    private var lastImmediateTimestampNs: Int64 = 0
 
     init(target: RTCVideoRenderer, onFrameReceived: @escaping () -> Void) {
         self.target = target
@@ -20,7 +22,20 @@ private final class CountingRTCVideoRenderer: NSObject, RTCVideoRenderer {
     func renderFrame(_ frame: RTCVideoFrame?) {
         guard let frame else { return }
         onFrameReceived()
-        target.renderFrame(frame)
+        guard frame.timeStampNs <= 0 else {
+            target.renderFrame(frame)
+            return
+        }
+        // Immediate playout can give every decoded frame a zero render timestamp.
+        // RTCMTLVideoView uses the timestamp to identify an already-drawn frame.
+        timestampLock.lock()
+        let timestampNs = max(Int64(clamping: DispatchTime.now().uptimeNanoseconds),
+                              lastImmediateTimestampNs + 1)
+        lastImmediateTimestampNs = timestampNs
+        timestampLock.unlock()
+        let immediateFrame = RTCVideoFrame(buffer: frame.buffer, rotation: frame.rotation, timeStampNs: timestampNs)
+        immediateFrame.timeStamp = frame.timeStamp
+        target.renderFrame(immediateFrame)
     }
 }
 

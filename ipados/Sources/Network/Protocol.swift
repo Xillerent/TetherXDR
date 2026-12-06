@@ -136,6 +136,8 @@ struct TxdrPacketHeader {
 }
 
 struct TxdrHelloReq {
+    static let webRTCImmediatePlayoutCapability: UInt32 = 1 << 6
+
     var nativeWidth: UInt16
     var nativeHeight: UInt16
     var maxRefreshHz: UInt16

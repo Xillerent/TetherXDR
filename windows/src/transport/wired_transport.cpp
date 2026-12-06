@@ -457,6 +457,15 @@ bool WiredTransport::SupportsHighRateWebRtcVideo() {
 #endif
 }
 
+void WiredTransport::SetWebRtcImmediatePlayout(bool enabled) {
+#ifdef TETHERXDR_ENABLE_WEBRTC
+    std::lock_guard lock(send_mu_);
+    if (webrtc_session_) webrtc_session_->SetImmediatePlayout(enabled);
+#else
+    (void)enabled;
+#endif
+}
+
 bool WiredTransport::ConsumeWebRtcKeyframeRequest() {
 #ifdef TETHERXDR_ENABLE_WEBRTC
     std::lock_guard lock(send_mu_);

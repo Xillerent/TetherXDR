@@ -448,6 +448,15 @@ bool WiredTransport::QueryWirelessTcpStats(WirelessTcpStats& out) {
     return true;
 }
 
+bool WiredTransport::SupportsHighRateWebRtcVideo() {
+#ifdef TETHERXDR_ENABLE_WEBRTC
+    std::lock_guard lock(send_mu_);
+    return webrtc_session_ && webrtc_session_->SupportsHighRateVideo();
+#else
+    return false;
+#endif
+}
+
 bool WiredTransport::ConsumeWebRtcKeyframeRequest() {
 #ifdef TETHERXDR_ENABLE_WEBRTC
     std::lock_guard lock(send_mu_);

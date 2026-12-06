@@ -26,6 +26,21 @@ constexpr size_t kMessageLimit = 60 * 1024;
 constexpr size_t kQueueLimit = 256 * 1024;
 constexpr size_t kSdpLimit = 256 * 1024;
 constexpr std::string_view kRoomLabel = "TetherXDR WebRTC room v1";
+constexpr uint8_t kH264PayloadType = 102;
+
+bool SupportsH264Level52(const rtc::Description& answer) {
+    for (int index = 0; index < answer.mediaCount(); ++index) {
+        const auto entry = answer.media(index);
+        const auto media = std::get_if<const rtc::Description::Media*>(&entry);
+        if (!media || (*media)->type() != "video") continue;
+        const auto* codec = (*media)->rtpMap(kH264PayloadType);
+        if (!codec) continue;
+        for (const auto& fmtp : codec->fmtps) {
+            if (fmtp.find("profile-level-id=42e034") != std::string::npos) return true;
+        }
+    }
+    return false;
+}
 
 class HttpHandle {
 public:
@@ -197,13 +212,12 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
     explicit Impl(const WebRtcConfig& config) : peer(std::make_shared<rtc::PeerConnection>(PeerConfig(config))) {}
 
     void Start() {
-        constexpr uint8_t payloadType = 102;
         constexpr uint32_t ssrc = 0x54584452; // per isolated PeerConnection
         rtc::Description::Video media("video", rtc::Description::Direction::SendOnly);
-        media.addH264Codec(payloadType, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e02a");
+        media.addH264Codec(kH264PayloadType, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e034");
         media.addSSRC(ssrc, "TetherXDR", "tetherxdr", "display");
         video = peer->addTrack(media);
-        auto rtp = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "TetherXDR", payloadType,
+        auto rtp = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "TetherXDR", kH264PayloadType,
                                                                  rtc::H264RtpPacketizer::ClockRate);
         auto packetizer = std::make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, rtp, 1100);
         packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(rtp));
@@ -255,6 +269,7 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
     std::atomic<bool> closed{false};
     std::atomic<bool> closing{false};
     std::atomic<bool> keyframe{false};
+    bool high_rate_video = false; // Written before the session is published.
     std::mutex mu;
     std::condition_variable cv;
     std::deque<rtc::binary> packets;
@@ -323,6 +338,8 @@ bool WebRtcSession::SendVideo(const VideoFrameMeta& meta, const uint8_t* data, s
 }
 
 bool WebRtcSession::ConsumeKeyframeRequest() { return impl_->keyframe.exchange(false); }
+
+bool WebRtcSession::SupportsHighRateVideo() const { return impl_->high_rate_video; }
 
 ActiveTransport WebRtcSession::Type() const {
     rtc::Candidate local, remote;
@@ -441,7 +458,11 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
                 if (current.status == 200 && current.body != lastId) break;
             }
             if (!answer || stop.stop_requested()) continue;
-            impl->peer->setRemoteDescription(rtc::Description(*answer, rtc::Description::Type::Answer));
+            rtc::Description remote(*answer, rtc::Description::Type::Answer);
+            impl->high_rate_video = SupportsH264Level52(remote);
+            TXDR_LOG_INFO(impl->high_rate_video ? "WebRTC H.264 Level 5.2 negotiated."
+                                               : "WebRTC peer uses the legacy H.264 profile.");
+            impl->peer->setRemoteDescription(std::move(remote));
             deadline = std::chrono::steady_clock::now() + 18s;
             while (!impl->control->isOpen() && !impl->closed.load() &&
                    std::chrono::steady_clock::now() < deadline && WaitStep(stop, 50ms)) {}

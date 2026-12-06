@@ -957,9 +957,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func webRTCQuality(_ preferences: ConnectionPreferences) -> TxdrWebRTCQuality {
-        TxdrWebRTCQuality(width: UInt16(clamping: preferences.webRTCQualityWidth),
-                          height: UInt16(clamping: preferences.webRTCQualityHeight),
-                          fps: UInt16(clamping: preferences.webRTCQualityFps))
+        let native = preferences.webRTCQualityWidth == -1 && preferences.webRTCQualityHeight == -1
+        return TxdrWebRTCQuality(width: native ? .max : UInt16(clamping: preferences.webRTCQualityWidth),
+                                 height: native ? .max : UInt16(clamping: preferences.webRTCQualityHeight),
+                                 fps: UInt16(clamping: preferences.webRTCQualityFps))
     }
 
     private func startSelectedConnection(rebindWired: Bool = false, recoveringExtendedDisplay: Bool = false) {

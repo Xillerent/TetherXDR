@@ -24,17 +24,27 @@ constexpr auto kUserDisplaySettings = L"Software\\TetherXDR";
 constexpr uint32_t kWebRtcDirectKbps = 8000;
 constexpr uint32_t kWebRtcRelayKbps = 450;
 constexpr uint32_t kWebRtcBoundRelayKbps = 2500;
+constexpr uint32_t kH264Level52MacroblocksPerSecond = 2073600;
 
-tetherxdr::WebRtcQualityPayload ReadWebRtcQuality(const std::vector<uint8_t>& hello) {
+tetherxdr::WebRtcQualityPayload ReadWebRtcQuality(const std::vector<uint8_t>& hello,
+                                                const tetherxdr::HelloReqPayload& device) {
     tetherxdr::WebRtcQualityPayload quality{};
     if (hello.size() < sizeof(tetherxdr::HelloReqPayload) + sizeof(quality)) return quality;
     std::memcpy(&quality, hello.data() + sizeof(tetherxdr::HelloReqPayload), sizeof(quality));
-    if (!((quality.width == 960 && quality.height == 540) ||
+    if (quality.width == UINT16_MAX && quality.height == UINT16_MAX) {
+        quality.width = device.native_width & ~1u;
+        quality.height = device.native_height & ~1u;
+        if (quality.width < 960 || quality.width > 3840 || quality.height < 540 || quality.height > 2160 ||
+            quality.width < quality.height) {
+            quality.width = quality.height = 0;
+        }
+    } else if (!((quality.width == 960 && quality.height == 540) ||
           (quality.width == 1280 && quality.height == 720) ||
           (quality.width == 1920 && quality.height == 1080))) {
         quality.width = quality.height = 0;
     }
-    if (quality.fps != 30 && quality.fps != 60) quality.fps = 0;
+    if (quality.fps != 30 && quality.fps != 60 && quality.fps != 90 && quality.fps != 120) quality.fps = 0;
+    if (quality.fps > device.max_refresh_hz) quality.fps = 0;
     return quality;
 }
 
@@ -567,7 +577,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             req.device_name[63] = '\0';
             if (transport_.IsWebRtc()) {
                 std::lock_guard<std::mutex> lk(cfg_mu_);
-                web_rtc_quality_ = ReadWebRtcQuality(payload);
+                web_rtc_quality_ = ReadWebRtcQuality(payload, req);
             } else if (transport_.IsWireless()) {
                 std::lock_guard<std::mutex> lk(cfg_mu_);
                 session_native_width_ = req.native_width;
@@ -803,7 +813,8 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
     }
     auto displayConfig = cfg;
     if (cfg.wireless_session) displayConfig.refresh_hz = cfg.refresh_hz > 60 ? 120 : 60;
-    if (sdrH264) {
+    const bool nativeWebRtcMode = sdrH264 && !physicalMirror && (cfg.width > 1920 || cfg.height > 1080);
+    if (sdrH264 && !nativeWebRtcMode) {
         // Keep the virtual display on its supported mode when the relay
         // profile sends a smaller video stream.
         displayConfig.width = 1920;
@@ -817,7 +828,14 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
         active_monitor_ = {};
     }
     if (!active_monitor_.found && cfg.auto_vdd_manage) {
-        if (!vdd_.ActivateVirtualDisplay(displayConfig, active_monitor_)) {
+        bool activated = vdd_.ActivateVirtualDisplay(displayConfig, active_monitor_);
+        if (!activated && nativeWebRtcMode) {
+            TXDR_LOG_WARN("Native WebRTC display mode unavailable; retrying at 1920x1080.");
+            displayConfig.width = outputWidth = 1920;
+            displayConfig.height = outputHeight = 1080;
+            activated = vdd_.ActivateVirtualDisplay(displayConfig, active_monitor_);
+        }
+        if (!activated) {
             input_target_ready_.store(false);
             input_.ResetActivePointers();
             TXDR_LOG_ERR("Failed to locate/activate display target.");
@@ -1186,11 +1204,26 @@ void TetherEngine::MainLoop() {
                     streamConfig.height = quality.height;
                 }
                 if (quality.fps != 0) streamConfig.refresh_hz = quality.fps;
+                const bool highRate = transport_.SupportsHighRateWebRtcVideo();
+                if (!highRate) {
+                    if (streamConfig.width > 1920 || streamConfig.height > 1080) {
+                        streamConfig.width = 1920;
+                        streamConfig.height = 1080;
+                    }
+                    streamConfig.refresh_hz = std::min<uint16_t>(streamConfig.refresh_hz, 60);
+                } else {
+                    const uint32_t macroblocks = ((streamConfig.width + 15u) / 16u) * ((streamConfig.height + 15u) / 16u);
+                    for (const uint16_t fps : {uint16_t(90), uint16_t(60), uint16_t(30)}) {
+                        if (macroblocks * streamConfig.refresh_hz <= kH264Level52MacroblocksPerSecond) break;
+                        streamConfig.refresh_hz = std::min(streamConfig.refresh_hz, fps);
+                    }
+                }
                 streamBitrateKbps = direct ? kWebRtcDirectKbps : boundRelay ? kWebRtcBoundRelayKbps : kWebRtcRelayKbps;
                 if (direct) {
                     const uint32_t pixelsPerSecond = uint32_t(streamConfig.width) * streamConfig.height * streamConfig.refresh_hz;
-                    streamBitrateKbps = std::max(1000u, static_cast<uint32_t>(
-                        uint64_t(kWebRtcDirectKbps) * pixelsPerSecond / (1920u * 1080u * 60u)));
+                    const auto scaledKbps = static_cast<uint32_t>(
+                        uint64_t(kWebRtcDirectKbps) * pixelsPerSecond / (1920u * 1080u * 60u));
+                    streamBitrateKbps = std::clamp(scaledKbps, 1000u, 24000u);
                 }
                 streamConfig.codec = VideoCodec::H264;
                 streamConfig.chroma_mode = ChromaMode::Yuv420;

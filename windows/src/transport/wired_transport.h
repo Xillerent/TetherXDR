@@ -44,6 +44,7 @@ public:
         return type == ActiveTransport::WirelessDirect || type == ActiveTransport::WirelessRelay || IsWebRtc();
     }
     bool ConsumeWebRtcKeyframeRequest();
+    bool SupportsHighRateWebRtcVideo();
 
     bool SendPacket(PacketType type, const void* payload, uint32_t payloadSize, uint32_t flags = 0);
     bool SendVideoFrame(const VideoFrameMeta& meta, const uint8_t* bitstream, uint32_t bitstreamSize);

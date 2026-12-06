@@ -49,18 +49,21 @@ struct XDRConnectionView: View {
                                 case 960: preferences.webRTCQualityHeight = 540
                                 case 1280: preferences.webRTCQualityHeight = 720
                                 case 1920: preferences.webRTCQualityHeight = 1080
+                                case -1: preferences.webRTCQualityHeight = -1
                                 default: preferences.webRTCQualityHeight = 0
                                 }
                             })) {
                             Text(text("自动", "Auto")).tag(0)
+                            Text(text("原画", "Native")).tag(-1)
                             Text("540p").tag(960)
                             Text("720p").tag(1280)
                             Text("1080p").tag(1920)
                         }
                         Picker(text("帧率", "Frame rate"), selection: $preferences.webRTCQualityFps) {
                             Text(text("自动", "Auto")).tag(0)
-                            Text("30 FPS").tag(30)
-                            Text("60 FPS").tag(60)
+                            ForEach([30, 60, 90, 120].filter { $0 <= fpsLimit }, id: \.self) { fps in
+                                Text("\(fps) FPS").tag(fps)
+                            }
                         }
                         .pickerStyle(.segmented)
                     }
@@ -159,6 +162,7 @@ struct XDRConnectionView: View {
             }
             .onAppear {
                 if preferences.profile.fps > fpsLimit { preferences.profile.fps = min(fpsLimit, 60) }
+                if preferences.webRTCQualityFps > fpsLimit { preferences.webRTCQualityFps = 0 }
             }
         }
     }

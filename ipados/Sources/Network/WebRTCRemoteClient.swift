@@ -3,7 +3,22 @@ import Foundation
 import Network
 import Security
 import UIKit
+import VideoToolbox
 import WebRTC
+
+private final class WebRTCDecoderFactory: RTCDefaultVideoDecoderFactory {
+    override func supportedCodecs() -> [RTCVideoCodecInfo] {
+        let codecs = super.supportedCodecs()
+        guard VTIsHardwareDecodeSupported(kCMVideoCodecType_H264) else { return codecs }
+        return codecs.map { codec in
+            guard codec.name == "H264",
+                  codec.parameters["profile-level-id"]?.hasPrefix("42e0") == true else { return codec }
+            var parameters = codec.parameters
+            parameters["profile-level-id"] = "42e034"
+            return RTCVideoCodecInfo(name: codec.name, parameters: parameters)
+        }
+    }
+}
 
 /// iPad-side answerer for the authenticated, non-trickle TetherXDR WebRTC session.
 /// TXDR packets stay on the reliable data channel; video is delivered as native RTP.
@@ -57,7 +72,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         RTCInitializeSSL()
         super.init()
         factory = RTCPeerConnectionFactory(encoderFactory: RTCDefaultVideoEncoderFactory(),
-                                          decoderFactory: RTCDefaultVideoDecoderFactory())
+                                          decoderFactory: WebRTCDecoderFactory())
     }
 
     func connect(pairingKey: String, settings: Settings) {

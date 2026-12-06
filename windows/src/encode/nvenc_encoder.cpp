@@ -90,7 +90,9 @@ public:
                 config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
             }
             auto& h264 = config.encodeCodecConfig.h264Config;
-            h264.level = NV_ENC_LEVEL_H264_42;
+            const uint32_t macroblocks = ((width + 15u) / 16u) * ((height + 15u) / 16u);
+            h264.level = macroblocks <= 8704u && macroblocks * fps <= 522240u
+                ? NV_ENC_LEVEL_H264_42 : NV_ENC_LEVEL_H264_52;
             h264.repeatSPSPPS = 1;
             h264.chromaFormatIDC = 1;
             h264.inputBitDepth = NV_ENC_BIT_DEPTH_8;

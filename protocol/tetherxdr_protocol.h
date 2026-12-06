@@ -199,6 +199,7 @@ struct HelloReqPayload {
 static_assert(sizeof(HelloReqPayload) == 80, "HelloReqPayload must be 80 bytes");
 
 // Optional HelloReq tail for WebRTC only. Zero selects the automatic value.
+// A width and height of 0xffff requests the native dimensions from HelloReq.
 struct WebRtcQualityPayload {
     uint16_t width;
     uint16_t height;

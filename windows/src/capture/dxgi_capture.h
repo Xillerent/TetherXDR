@@ -43,6 +43,10 @@ public:
     void Shutdown();
     void NotifyRemoteMouseActivity();
     void ClearRemoteMouseActivity();
+    void SetHostCursorOverlayActive(bool active);
+    bool IsHostCursorOverlayIsolated() const { return host_cursor_isolated_.load(std::memory_order_acquire); }
+    bool CanHideSystemCursor() const { return cursor_hiding_supported_.load(std::memory_order_acquire); }
+    const char* CaptureBackendName() const { return wgc_backend_.load(std::memory_order_acquire) ? "WGC" : "DXGI"; }
 
     // Acquires the latest desktop frame and converts it to P010 or NV12 on the encoding GPU.
     // Returns: 1 = new frame ready, 0 = timeout (no screen change), -1 = access lost (need reinit)
@@ -66,7 +70,12 @@ private:
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
     std::unique_ptr<GraphicsCapture> graphics_capture_;
     RemoteCursorActivity remote_mouse_activity_;
-    bool remote_cursor_hidden_ = false; // capture thread only
+    std::atomic<bool> host_cursor_overlay_requested_{false};
+    std::atomic<bool> host_cursor_isolated_{false};
+    std::atomic<bool> cursor_hiding_supported_{false};
+    std::atomic<bool> wgc_backend_{false};
+    bool cursor_hide_requested_ = false; // capture thread only
+    bool cursor_actually_hidden_ = false; // capture thread only
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_p010_luma_dual_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> cb_params_;

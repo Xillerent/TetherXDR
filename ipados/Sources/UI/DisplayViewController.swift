@@ -99,6 +99,8 @@ private final class RTCMTLDrawablePresentationProxy: NSObject, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+        // Metal exposes actual drawable presentation timestamps on the device.
+        #if !targetEnvironment(simulator)
         lock.lock()
         let token = generation
         let sequence = receivedFrameSequence
@@ -128,6 +130,7 @@ private final class RTCMTLDrawablePresentationProxy: NSObject, MTKViewDelegate {
                 callback?(token, micros)
             }
         }
+        #endif
         forwarder?.draw(in: view)
     }
 

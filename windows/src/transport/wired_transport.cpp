@@ -369,6 +369,25 @@ bool WiredTransport::SendPacket(PacketType type, const void* payload, uint32_t p
     return SendBuffersLocked(bufs, bufCount, static_cast<DWORD>(sizeof(hdr)) + payloadSize);
 }
 
+bool WiredTransport::TrySendWebRtcCursor(const HostCursorPayload& cursor) {
+    std::unique_lock<std::mutex> lk(send_mu_, std::try_to_lock);
+    if (!lk.owns_lock() || !connected_.load() || !IsWebRtc()) return false;
+#ifdef TETHERXDR_ENABLE_WEBRTC
+    if (!webrtc_session_) return false;
+    PacketHeader hdr{};
+    hdr.magic = kProtocolMagic;
+    hdr.version = kProtocolVersion;
+    hdr.type = static_cast<uint16_t>(PacketType::HostCursor);
+    hdr.payload_size = sizeof(cursor);
+    hdr.seq_id = send_seq_.fetch_add(1);
+    hdr.timestamp_us = MonotonicClock::NowMicros();
+    return webrtc_session_->Send(hdr, &cursor);
+#else
+    (void)cursor;
+    return false;
+#endif
+}
+
 bool WiredTransport::SendVideoFrame(const VideoFrameMeta& meta, const uint8_t* bitstream, uint32_t bitstreamSize) {
     std::lock_guard<std::mutex> lk(send_mu_);
     if (!connected_.load() || bitstreamSize == 0 || !bitstream ||

@@ -55,6 +55,12 @@ public:
                 wrapped.as<directx::Direct3D11::IDirect3DDevice>(), format, kBuffers, size_);
             session_ = pool_.CreateCaptureSession(item);
             cursor_capture_setting_available_ = true;
+            // Validate cursor isolation before advertising the overlay path. On
+            // older Windows builds this property can be absent at runtime.
+            cursor_capture_setting_known_ = false;
+            if (!SetCursorCaptureEnabled(true)) {
+                TXDR_LOG_WARN("WGC cursor exclusion is unavailable; using the captured cursor fallback.");
+            }
             operation = "subscribing to capture events";
             pool_.FrameArrived([signal = signal_](auto&&, auto&&) { SetEvent(signal->event.get()); });
             item.Closed([signal = signal_](auto&&, auto&&) {
@@ -86,6 +92,8 @@ public:
             return false;
         }
     }
+
+    bool CanSetCursorCaptureEnabled() const { return cursor_capture_setting_available_; }
 
     int Acquire(uint32_t timeoutMs, ID3D11Texture2D** texture, uint32_t* sourceFrameAgeUs,
                 bool* sourceFrameAgeValid) {
@@ -365,7 +373,12 @@ void DxgiCapture::Shutdown() {
     cursor_.Reset();
     cursor_.SetEnabled(true);
     remote_mouse_activity_.Clear();
-    remote_cursor_hidden_ = false;
+    host_cursor_overlay_requested_.store(false, std::memory_order_release);
+    host_cursor_isolated_.store(false, std::memory_order_release);
+    cursor_hiding_supported_.store(false, std::memory_order_release);
+    wgc_backend_.store(false, std::memory_order_release);
+    cursor_hide_requested_ = false;
+    cursor_actually_hidden_ = false;
     acquired_srv_.Reset();
     acquired_copy_.Reset();
     cross_adapter_readback_.Reset();
@@ -392,6 +405,10 @@ void DxgiCapture::NotifyRemoteMouseActivity() {
 
 void DxgiCapture::ClearRemoteMouseActivity() {
     remote_mouse_activity_.Clear();
+}
+
+void DxgiCapture::SetHostCursorOverlayActive(bool active) {
+    host_cursor_overlay_requested_.store(active, std::memory_order_release);
 }
 
 bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
@@ -518,6 +535,8 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
                 auto source = std::make_unique<GraphicsCapture>();
                 if (!source->Initialize(monitor, device_.Get(), format)) continue;
                 graphics_capture_ = std::move(source);
+                wgc_backend_.store(true, std::memory_order_release);
+                cursor_hiding_supported_.store(graphics_capture_->CanSetCursorCaptureEnabled(), std::memory_order_release);
                 output_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
                 TXDR_LOG_INFO("Windows Graphics Capture delivers cross-adapter frames directly to the encoding GPU.");
                 return CreateComputeShaders() && CreateOutputTextures();
@@ -542,11 +561,14 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
             hr = output1->DuplicateOutput(captureDevice.Get(), &duplication_);
         }
     }
-
     if (FAILED(hr) || !duplication_) {
         TXDR_LOG_ERR("DXGI DuplicateOutput1 failed with hr=" + std::to_string(hr));
         return false;
     }
+    wgc_backend_.store(false, std::memory_order_release);
+    // Desktop Duplication reports the pointer separately from desktop pixels,
+    // but wait for pointer metadata before advertising isolation to the client.
+    cursor_hiding_supported_.store(false, std::memory_order_release);
     DXGI_OUTDUPL_DESC duplicationDesc{};
     duplication_->GetDesc(&duplicationDesc);
     output_rotation_ = duplicationDesc.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED
@@ -748,19 +770,29 @@ bool DxgiCapture::UpdateDuplicationPointer(const DXGI_OUTDUPL_FRAME_INFO& frameI
 int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& outFrame) {
     outFrame = {};
     const uint64_t t0 = MonotonicClock::NowMicros();
-    const bool hideCursor = remote_mouse_activity_.IsActive(t0);
-    if (hideCursor != remote_cursor_hidden_) {
-        const bool wgcApplied = !graphics_capture_ || graphics_capture_->SetCursorCaptureEnabled(!hideCursor);
-        cursor_.SetEnabled(!hideCursor);
-        remote_cursor_hidden_ = hideCursor;
+    const bool hostOverlayRequested = host_cursor_overlay_requested_.load(std::memory_order_acquire);
+    const bool hideCursor = remote_mouse_activity_.IsActive(t0) || hostOverlayRequested;
+    if (hideCursor != cursor_hide_requested_) {
+        bool applied = true;
+        if (graphics_capture_) {
+            applied = graphics_capture_->SetCursorCaptureEnabled(!hideCursor);
+        } else {
+            cursor_.SetEnabled(!hideCursor);
+        }
+        if (applied) cursor_actually_hidden_ = hideCursor;
+        else cursor_hiding_supported_.store(false, std::memory_order_release);
+        cursor_hide_requested_ = hideCursor;
         static const bool traceInput = GetEnvironmentVariableW(L"TETHERXDR_INPUT_TRACE", nullptr, 0) != 0;
         if (traceInput) {
-            TXDR_LOG_INFO(std::string("[cursor-activity] backend=") + (graphics_capture_ ? "WGC" : "DXGI") +
-                          " remote_mouse=" + (hideCursor ? "active" : "idle") +
-                          " hardware_cursor_hidden=" + ((graphics_capture_ && !wgcApplied) ? "false" : (hideCursor ? "true" : "false")) +
-                          " setter=" + ((graphics_capture_ && !wgcApplied) ? "unsupported-or-failed" : "ok"));
+            TXDR_LOG_INFO(std::string("[cursor-activity] backend=") + CaptureBackendName() +
+                          " hide_requested=" + (hideCursor ? "true" : "false") +
+                          " hardware_cursor_hidden=" + (cursor_actually_hidden_ ? "true" : "false") +
+                          " setter=" + (applied ? "ok" : "unsupported-or-failed"));
         }
     }
+    const bool isolated = hostOverlayRequested && !remote_mouse_activity_.IsActive(t0) && cursor_actually_hidden_ &&
+        cursor_hiding_supported_.load(std::memory_order_acquire);
+    host_cursor_isolated_.store(isolated, std::memory_order_release);
     DXGI_OUTDUPL_FRAME_INFO frameInfo{};
     ComPtr<ID3D11Texture2D> srcTex;
     HRESULT hr = S_OK;
@@ -778,6 +810,9 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) return 0;
         if (FAILED(hr)) return -1;
         pointerChanged = UpdateDuplicationPointer(frameInfo);
+        if (frameInfo.LastMouseUpdateTime.QuadPart != 0 || frameInfo.PointerShapeBufferSize != 0) {
+            cursor_hiding_supported_.store(true, std::memory_order_release);
+        }
         hr = desktopRes.As(&srcTex);
         if (FAILED(hr) || !srcTex) {
             duplication_->ReleaseFrame();

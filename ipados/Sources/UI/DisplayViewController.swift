@@ -1555,8 +1555,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         proxy.forwarder = forwarder
         metalView.delegate = proxy
         // Use the same negotiated CADisplayLink as the wired renderer.
-        metalView.enableSetNeedsDisplay = false
-        metalView.isPaused = true
+        // RTCMTLVideoView uses the MTKView pause state to gate frame reception.
+        metalView.isPaused = false
         webRTCDrawableProxy = proxy
     }
 

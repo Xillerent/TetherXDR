@@ -2,6 +2,10 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.39 · Build 41 · 2026-12-06
+
+- 在显示回调请求 WebRTC 渲染时持续启用 Metal 视图，避免暂停状态阻止新帧进入渲染器。
+
 ## v0.1.0-alpha.38 · Build 40 · 2026-12-06
 
 - WebRTC 视频跟随协商后的显示回调绘制，浮窗继续按 GPU drawable 实际呈现计数。

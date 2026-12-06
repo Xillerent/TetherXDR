@@ -5,12 +5,155 @@
 #include <d3dcompiler.h>
 #include <d3d11_4.h>
 #include <d3d11_3.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <vector>
 
 namespace tetherxdr {
 
 using Microsoft::WRL::ComPtr;
+namespace wgc = winrt::Windows::Graphics::Capture;
+namespace directx = winrt::Windows::Graphics::DirectX;
+
+class DxgiCapture::GraphicsCapture {
+public:
+    ~GraphicsCapture() {
+        frame_ = nullptr;
+        try {
+            if (session_) session_.Close();
+            if (pool_) pool_.Close();
+        } catch (const winrt::hresult_error&) {}
+        session_ = nullptr;
+        pool_ = nullptr;
+        if (mta_) CoDecrementMTAUsage(mta_);
+    }
+
+    bool Initialize(HMONITOR monitor, ID3D11Device* device, directx::DirectXPixelFormat format) {
+        const char* operation = "initializing COM";
+        try {
+            winrt::check_hresult(CoIncrementMTAUsage(&mta_));
+            if (!monitor || !wgc::GraphicsCaptureSession::IsSupported() || !signal_->event) return false;
+            operation = "wrapping the D3D11 device";
+            ComPtr<IDXGIDevice> dxgi;
+            winrt::check_hresult(device->QueryInterface(IID_PPV_ARGS(&dxgi)));
+            winrt::com_ptr<::IInspectable> wrapped;
+            winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(), wrapped.put()));
+            operation = "creating the capture item";
+            auto factory = winrt::get_activation_factory<wgc::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+            wgc::GraphicsCaptureItem item{nullptr};
+            winrt::check_hresult(factory->CreateForMonitor(
+                monitor, winrt::guid_of<wgc::GraphicsCaptureItem>(), winrt::put_abi(item)));
+            size_ = item.Size();
+            operation = "creating the capture frame pool";
+            pool_ = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
+                wrapped.as<directx::Direct3D11::IDirect3DDevice>(), format, kBuffers, size_);
+            session_ = pool_.CreateCaptureSession(item);
+            operation = "subscribing to capture events";
+            pool_.FrameArrived([signal = signal_](auto&&, auto&&) { SetEvent(signal->event.get()); });
+            item.Closed([signal = signal_](auto&&, auto&&) {
+                signal->closed.store(true);
+                SetEvent(signal->event.get());
+            });
+            operation = "starting the capture session";
+            session_.StartCapture();
+            return true;
+        } catch (const winrt::hresult_error& error) {
+            TXDR_LOG_WARN(std::string("Windows Graphics Capture failed while ") + operation +
+                          ": " + std::to_string(error.code().value));
+            return false;
+        }
+    }
+
+    int Acquire(uint32_t timeoutMs, ID3D11Texture2D** texture) {
+        try {
+            frame_ = nullptr;
+            auto next = pool_.TryGetNextFrame();
+            if (!next && WaitForSingleObject(signal_->event.get(), timeoutMs) == WAIT_OBJECT_0)
+                next = pool_.TryGetNextFrame();
+            if (signal_->closed.load()) return -1;
+            if (!next) return 0;
+            frame_ = next;
+            for (int index = 1; index < kBuffers; ++index) {
+                next = pool_.TryGetNextFrame();
+                if (!next) break;
+                frame_ = next;
+            }
+            const auto content = frame_.ContentSize();
+            if (content.Width != size_.Width || content.Height != size_.Height) return -1;
+            const auto access = frame_.Surface().as<
+                ::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+            winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(texture)));
+            return 1;
+        } catch (const winrt::hresult_error& error) {
+            TXDR_LOG_WARN("Windows Graphics Capture frame failed: " + std::to_string(error.code().value));
+            return -1;
+        }
+    }
+
+private:
+    static constexpr int kBuffers = 2;
+    struct FrameSignal {
+        winrt::handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
+        std::atomic<bool> closed{false};
+    };
+    std::shared_ptr<FrameSignal> signal_ = std::make_shared<FrameSignal>();
+    CO_MTA_USAGE_COOKIE mta_ = nullptr;
+    winrt::Windows::Graphics::SizeInt32 size_{};
+    wgc::Direct3D11CaptureFrame frame_{nullptr};
+    wgc::Direct3D11CaptureFramePool pool_{nullptr};
+    wgc::GraphicsCaptureSession session_{nullptr};
+};
+
+namespace {
+HRESULT CreateCaptureDevice(IDXGIAdapter* adapter, ID3D11Device** device, ID3D11DeviceContext** context) {
+    constexpr D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    constexpr UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    HRESULT hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels,
+                                  ARRAYSIZE(levels), D3D11_SDK_VERSION, device, nullptr, context);
+    if (hr == E_INVALIDARG) {
+        hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, &levels[1], 1,
+                               D3D11_SDK_VERSION, device, nullptr, context);
+    }
+    return hr;
+}
+
+D3D11_BOX DesktopUpdateBox(IDXGIOutputDuplication* duplication, const DXGI_OUTDUPL_FRAME_INFO& frameInfo,
+                           const D3D11_TEXTURE2D_DESC& surface, std::vector<RECT>& dirtyRects,
+                           std::vector<DXGI_OUTDUPL_MOVE_RECT>& moveRects) {
+    const D3D11_BOX full{0, 0, 0, surface.Width, surface.Height, 1};
+    if (frameInfo.TotalMetadataBufferSize == 0) return full;
+
+    const auto bytes = frameInfo.TotalMetadataBufferSize;
+    dirtyRects.resize(bytes / sizeof(RECT));
+    moveRects.resize(bytes / sizeof(DXGI_OUTDUPL_MOVE_RECT));
+    UINT dirtyBytes = 0, moveBytes = 0;
+    if (FAILED(duplication->GetFrameDirtyRects(
+            static_cast<UINT>(dirtyRects.size() * sizeof(RECT)), dirtyRects.data(), &dirtyBytes)) ||
+        FAILED(duplication->GetFrameMoveRects(
+            static_cast<UINT>(moveRects.size() * sizeof(DXGI_OUTDUPL_MOVE_RECT)), moveRects.data(), &moveBytes))) {
+        return full;
+    }
+
+    const RECT bounds{0, 0, static_cast<LONG>(surface.Width), static_cast<LONG>(surface.Height)};
+    RECT updated{};
+    const auto addRect = [&](const RECT& rect) {
+        RECT clipped{};
+        if (IntersectRect(&clipped, &rect, &bounds)) UnionRect(&updated, &updated, &clipped);
+    };
+    for (size_t i = 0; i < dirtyBytes / sizeof(RECT); ++i) addRect(dirtyRects[i]);
+    // The current duplication texture already contains the moved pixels.
+    for (size_t i = 0; i < moveBytes / sizeof(DXGI_OUTDUPL_MOVE_RECT); ++i) addRect(moveRects[i].DestinationRect);
+    if (IsRectEmpty(&updated)) return full;
+    return {static_cast<UINT>(updated.left), static_cast<UINT>(updated.top), 0,
+            static_cast<UINT>(updated.right), static_cast<UINT>(updated.bottom), 1};
+}
+}
 
 struct ConvertParamsCB {
     uint32_t outW;
@@ -125,15 +268,19 @@ void CS_LumaAndDual444(uint3 tid : SV_DispatchThreadID) {
 }
 )";
 
+DxgiCapture::DxgiCapture() = default;
+
 DxgiCapture::~DxgiCapture() {
     Shutdown();
 }
 
 void DxgiCapture::Shutdown() {
+    graphics_capture_.reset();
     duplication_.Reset();
     cursor_.Reset();
     acquired_srv_.Reset();
     acquired_copy_.Reset();
+    cross_adapter_readback_.Reset();
     base_y_uav_.Reset();
     base_uv_uav_.Reset();
     base_p010_.Reset();
@@ -146,6 +293,7 @@ void DxgiCapture::Shutdown() {
     cs_p010_luma_dual_.Reset();
     cb_params_.Reset();
     linear_sampler_.Reset();
+    capture_context_.Reset();
     context_.Reset();
     device_.Reset();
 }
@@ -183,6 +331,7 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
     }
 
     ComPtr<IDXGIAdapter1> matchedAdapter;
+    ComPtr<IDXGIAdapter1> nvidiaAdapter;
     ComPtr<IDXGIOutput> matchedOutput;
 
     for (UINT ai = 0; ; ++ai) {
@@ -192,6 +341,8 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
         DXGI_ADAPTER_DESC1 aDesc{};
         adapter->GetDesc1(&aDesc);
         if (aDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+        if (!nvidiaAdapter && aDesc.VendorId == 0x10de) nvidiaAdapter = adapter;
+        if (matchedOutput && !targetDisplayDevice.empty()) continue;
 
         for (UINT oi = 0; ; ++oi) {
             ComPtr<IDXGIOutput> output;
@@ -209,11 +360,6 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
                 matchedOutput = output;
             }
         }
-        if (matchedOutput && !targetDisplayDevice.empty()) {
-            DXGI_OUTPUT_DESC oDesc{};
-            matchedOutput->GetDesc(&oDesc);
-            if (targetDisplayDevice == oDesc.DeviceName) break;
-        }
     }
 
     if (!matchedAdapter || !matchedOutput) {
@@ -227,31 +373,22 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
     WideCharToMultiByte(CP_UTF8, 0, chosenDesc.Description, -1, gpuNameUtf8, sizeof(gpuNameUtf8), nullptr, nullptr);
     TXDR_LOG_INFO(std::string("DXGI Capture bound to GPU: ") + gpuNameUtf8);
 
-    D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-    UINT createFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-    HRESULT hr = D3D11CreateDevice(
-        matchedAdapter.Get(),
-        D3D_DRIVER_TYPE_UNKNOWN,
-        nullptr,
-        createFlags,
-        levels,
-        ARRAYSIZE(levels),
-        D3D11_SDK_VERSION,
-        &device_,
-        nullptr,
-        &context_);
-
-    // D3D11 runtimes predating 11.1 reject a feature-level list containing 11.1.
-    if (hr == E_INVALIDARG) {
-        const D3D_FEATURE_LEVEL fallbackLevels[] = { D3D_FEATURE_LEVEL_11_0 };
-        hr = D3D11CreateDevice(matchedAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
-            createFlags, fallbackLevels, ARRAYSIZE(fallbackLevels), D3D11_SDK_VERSION,
-            &device_, nullptr, &context_);
-    }
-
+    ComPtr<ID3D11Device> captureDevice;
+    HRESULT hr = CreateCaptureDevice(matchedAdapter.Get(), &captureDevice, &capture_context_);
     if (FAILED(hr)) {
-        TXDR_LOG_ERR("D3D11CreateDevice failed with hr=" + std::to_string(hr));
+        TXDR_LOG_ERR("Creating the DXGI capture device failed: " + std::to_string(hr));
         return false;
+    }
+    if (chosenDesc.VendorId != 0x10de && nvidiaAdapter) {
+        hr = CreateCaptureDevice(nvidiaAdapter.Get(), &device_, &context_);
+        if (FAILED(hr)) {
+            TXDR_LOG_ERR("Creating the NVENC adapter device failed: " + std::to_string(hr));
+            return false;
+        }
+        TXDR_LOG_INFO("Using cross-adapter desktop capture and NVIDIA encoding.");
+    } else {
+        device_ = captureDevice;
+        context_ = capture_context_;
     }
 
     if (!cursor_.Initialize(device_.Get())) {
@@ -264,6 +401,27 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
         mt->SetMultithreadProtected(TRUE);
     }
 
+    if (capture_context_.Get() != context_.Get()) {
+        ComPtr<IDXGIOutput6> advancedOutput;
+        DXGI_OUTPUT_DESC1 advancedDesc{};
+        const bool highBitDepth = SUCCEEDED(matchedOutput.As(&advancedOutput)) &&
+            SUCCEEDED(advancedOutput->GetDesc1(&advancedDesc)) && advancedDesc.BitsPerColor > 8;
+        const auto format = color_space_ == ColorSpace::Bt2020PqHdr10 || highBitDepth
+            ? directx::DirectXPixelFormat::R16G16B16A16Float
+            : directx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (attempt != 0) Sleep(80); // A newly attached indirect monitor can still be enumerating.
+            DXGI_OUTPUT_DESC output{};
+            auto source = std::make_unique<GraphicsCapture>();
+            if (SUCCEEDED(matchedOutput->GetDesc(&output)) && source->Initialize(output.Monitor, device_.Get(), format)) {
+                graphics_capture_ = std::move(source);
+                output_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
+                TXDR_LOG_INFO("Windows Graphics Capture delivers cross-adapter frames directly to the encoding GPU.");
+                return CreateComputeShaders() && CreateOutputTextures();
+            }
+        }
+    }
+
     // Prefer IDXGIOutput5::DuplicateOutput1 for native HDR FP16 & 10-bit SDR zero-copy capture
     ComPtr<IDXGIOutput5> output5;
     hr = E_NOINTERFACE;
@@ -273,12 +431,12 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
             DXGI_FORMAT_R10G10B10A2_UNORM,
             DXGI_FORMAT_B8G8R8A8_UNORM
         };
-        hr = output5->DuplicateOutput1(device_.Get(), 0, ARRAYSIZE(formats), formats, &duplication_);
+        hr = output5->DuplicateOutput1(captureDevice.Get(), 0, ARRAYSIZE(formats), formats, &duplication_);
     }
     if (FAILED(hr) || !duplication_) {
         ComPtr<IDXGIOutput1> output1;
         if (SUCCEEDED(matchedOutput.As(&output1))) {
-            hr = output1->DuplicateOutput(device_.Get(), &duplication_);
+            hr = output1->DuplicateOutput(captureDevice.Get(), &duplication_);
         }
     }
 
@@ -441,24 +599,7 @@ bool DxgiCapture::CreateOutputTextures() {
     return true;
 }
 
-int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& outFrame) {
-    outFrame = {};
-    if (!duplication_) return -1;
-
-    uint64_t t0 = MonotonicClock::NowMicros();
-    DXGI_OUTDUPL_FRAME_INFO frameInfo{};
-    ComPtr<IDXGIResource> desktopRes;
-    HRESULT hr = duplication_->AcquireNextFrame(timeoutMs, &frameInfo, &desktopRes);
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        return 0;
-    }
-    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
-        return -1;
-    }
-    if (FAILED(hr)) {
-        return -1;
-    }
-
+bool DxgiCapture::UpdateDuplicationPointer(const DXGI_OUTDUPL_FRAME_INFO& frameInfo) {
     // DXGI reports pointer-only updates through AcquireNextFrame too. Position is
     // meaningful only when LastMouseUpdateTime is nonzero; shape bytes are sent
     // only when the system cursor shape changes.
@@ -474,7 +615,7 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
             std::vector<uint8_t> shapeBytes(bufferSize);
             UINT required = 0;
             DXGI_OUTDUPL_POINTER_SHAPE_INFO shapeInfo{};
-            hr = duplication_->GetFramePointerShape(bufferSize, shapeBytes.data(), &required, &shapeInfo);
+            HRESULT hr = duplication_->GetFramePointerShape(bufferSize, shapeBytes.data(), &required, &shapeInfo);
             if (hr == DXGI_ERROR_MORE_DATA && required > bufferSize && required <= kMaxPointerShapeBytes) {
                 shapeBytes.resize(required);
                 hr = duplication_->GetFramePointerShape(required, shapeBytes.data(), &required, &shapeInfo);
@@ -494,34 +635,52 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
         }
     }
 
+    const bool visible = cursor_.IsVisible() && cursor_.GetShapeView();
+    const POINT position = cursor_.GetTopLeft();
+    return visible != previouslyVisible ||
+        (visible && (position.x != previousPosition.x || position.y != previousPosition.y ||
+                     frameInfo.PointerShapeBufferSize != 0));
+}
+
+int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& outFrame) {
+    outFrame = {};
+    const uint64_t t0 = MonotonicClock::NowMicros();
+    DXGI_OUTDUPL_FRAME_INFO frameInfo{};
     ComPtr<ID3D11Texture2D> srcTex;
-    hr = desktopRes.As(&srcTex);
-    if (FAILED(hr) || !srcTex) {
-        duplication_->ReleaseFrame();
-        TXDR_LOG_ERR("DXGI frame resource was not an ID3D11Texture2D (hr=" + std::to_string(hr) + ").");
-        return -1;
+    HRESULT hr = S_OK;
+    bool pointerChanged = false;
+    if (graphics_capture_) {
+        const int status = graphics_capture_->Acquire(timeoutMs, &srcTex);
+        if (status <= 0) return status;
+    } else {
+        if (!duplication_) return -1;
+        ComPtr<IDXGIResource> desktopRes;
+        hr = duplication_->AcquireNextFrame(timeoutMs, &frameInfo, &desktopRes);
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) return 0;
+        if (FAILED(hr)) return -1;
+        pointerChanged = UpdateDuplicationPointer(frameInfo);
+        hr = desktopRes.As(&srcTex);
+        if (FAILED(hr) || !srcTex) {
+            duplication_->ReleaseFrame();
+            TXDR_LOG_ERR("DXGI frame resource was not an ID3D11Texture2D (hr=" + std::to_string(hr) + ").");
+            return -1;
+        }
     }
 
     D3D11_TEXTURE2D_DESC srcDesc{};
     srcTex->GetDesc(&srcDesc);
     const bool cached = acquired_srv_ && acquired_w_ == srcDesc.Width &&
         acquired_h_ == srcDesc.Height && acquired_format_ == srcDesc.Format;
-    const bool pointerOnly = cached && frameInfo.LastPresentTime.QuadPart == 0 &&
+    const bool pointerOnly = duplication_ && cached && frameInfo.LastPresentTime.QuadPart == 0 &&
         frameInfo.AccumulatedFrames == 0 && frameInfo.TotalMetadataBufferSize == 0;
-    if (pointerOnly) {
-        const bool visible = cursor_.IsVisible() && cursor_.GetShapeView();
-        const POINT position = cursor_.GetTopLeft();
-        const bool pointerChanged = visible != previouslyVisible ||
-            (visible && (position.x != previousPosition.x || position.y != previousPosition.y ||
-                         frameInfo.PointerShapeBufferSize != 0));
-        if (!pointerChanged) {
-            duplication_->ReleaseFrame();
-            return 0;
-        }
+    if (pointerOnly && !pointerChanged) {
+        duplication_->ReleaseFrame();
+        return 0;
     }
     if (!cached) {
         acquired_copy_.Reset();
         acquired_srv_.Reset();
+        cross_adapter_readback_.Reset();
         D3D11_TEXTURE2D_DESC cpDesc = srcDesc;
         cpDesc.Usage = D3D11_USAGE_DEFAULT;
         cpDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -529,16 +688,47 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
         cpDesc.MiscFlags = 0;
         if (FAILED(device_->CreateTexture2D(&cpDesc, nullptr, &acquired_copy_)) ||
             FAILED(device_->CreateShaderResourceView(acquired_copy_.Get(), nullptr, &acquired_srv_))) {
-            duplication_->ReleaseFrame();
+            if (duplication_) duplication_->ReleaseFrame();
             return -1;
+        }
+        if (duplication_ && capture_context_.Get() != context_.Get()) {
+            ComPtr<ID3D11Device> captureDevice;
+            capture_context_->GetDevice(&captureDevice);
+            cpDesc.Usage = D3D11_USAGE_STAGING;
+            cpDesc.BindFlags = 0;
+            cpDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(captureDevice->CreateTexture2D(&cpDesc, nullptr, &cross_adapter_readback_))) {
+                duplication_->ReleaseFrame();
+                TXDR_LOG_ERR("Creating the cross-adapter desktop staging texture failed.");
+                return -1;
+            }
         }
         acquired_w_ = srcDesc.Width;
         acquired_h_ = srcDesc.Height;
         acquired_format_ = srcDesc.Format;
+        if (cross_adapter_readback_) {
+            TXDR_LOG_INFO("Cross-adapter DXGI source format=" + std::to_string(static_cast<int>(srcDesc.Format)));
+        }
     }
 
-    if (!pointerOnly) context_->CopyResource(acquired_copy_.Get(), srcTex.Get());
-    duplication_->ReleaseFrame();
+    if (!pointerOnly && cross_adapter_readback_) {
+        const D3D11_BOX box = cached && output_rotation_ == DXGI_MODE_ROTATION_IDENTITY
+            ? DesktopUpdateBox(duplication_.Get(), frameInfo, srcDesc, dirty_rects_, move_rects_)
+            : D3D11_BOX{0, 0, 0, srcDesc.Width, srcDesc.Height, 1};
+        capture_context_->CopySubresourceRegion(cross_adapter_readback_.Get(), 0, 0, 0, 0, srcTex.Get(), 0, &box);
+        D3D11_MAPPED_SUBRESOURCE pixels{};
+        hr = capture_context_->Map(cross_adapter_readback_.Get(), 0, D3D11_MAP_READ, 0, &pixels);
+        if (FAILED(hr)) {
+            duplication_->ReleaseFrame();
+            TXDR_LOG_ERR("Reading the cross-adapter desktop staging texture failed: " + std::to_string(hr));
+            return -1;
+        }
+        context_->UpdateSubresource(acquired_copy_.Get(), 0, &box, pixels.pData, pixels.RowPitch, 0);
+        capture_context_->Unmap(cross_adapter_readback_.Get(), 0);
+    } else if (!pointerOnly) {
+        context_->CopyResource(acquired_copy_.Get(), srcTex.Get());
+    }
+    if (duplication_) duplication_->ReleaseFrame();
     uint64_t t1 = MonotonicClock::NowMicros();
 
     // Update constant buffer

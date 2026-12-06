@@ -89,6 +89,7 @@ target_link_libraries(TetherXDR PRIVATE
     d3d11
     dxgi
     d3dcompiler
+    windowsapp
     ws2_32
     bcrypt
     iphlpapi
@@ -130,7 +131,7 @@ if(TETHERXDR_BUILD_TESTS)
     add_executable(tetherxdr_vdd_capture_smoke tests/vdd_capture_smoke.cpp src/vdd/vdd_manager.cpp
         src/capture/dxgi_capture.cpp src/capture/cursor_compositor.cpp src/encode/nvenc_encoder.cpp)
     target_include_directories(tetherxdr_vdd_capture_smoke PRIVATE src ../protocol ${NV_HEADER_DIRS})
-    target_link_libraries(tetherxdr_vdd_capture_smoke PRIVATE d3d11 dxgi d3dcompiler setupapi user32 gdi32 advapi32 dwmapi cfgmgr32)
+    target_link_libraries(tetherxdr_vdd_capture_smoke PRIVATE d3d11 dxgi d3dcompiler setupapi user32 gdi32 advapi32 dwmapi cfgmgr32 ole32 windowsapp)
     add_executable(tetherxdr_gpu_smoke tests/gpu_smoke.cpp src/encode/nvenc_encoder.cpp)
     target_include_directories(tetherxdr_gpu_smoke PRIVATE src ../protocol ${NV_HEADER_DIRS})
     target_link_libraries(tetherxdr_gpu_smoke PRIVATE d3d11 dxgi)
@@ -149,7 +150,7 @@ if(TETHERXDR_BUILD_TESTS)
         src/audio/wasapi_capture.cpp)
     target_include_directories(tetherxdr_host_stream_smoke PRIVATE src ../protocol ${NV_HEADER_DIRS})
     target_link_libraries(tetherxdr_host_stream_smoke PRIVATE
-        d3d11 dxgi d3dcompiler ws2_32 iphlpapi bcrypt setupapi user32 gdi32 dwmapi advapi32 avrt mmdevapi winmm ole32 cfgmgr32)
+        d3d11 dxgi d3dcompiler ws2_32 iphlpapi bcrypt setupapi user32 gdi32 dwmapi advapi32 avrt mmdevapi winmm ole32 cfgmgr32 windowsapp)
     if(TETHERXDR_ENABLE_WEBRTC)
         target_link_libraries(tetherxdr_host_stream_smoke PRIVATE tetherxdr_webrtc)
     endif()

@@ -5,7 +5,9 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <vector>
 #include "core/config.h"
 #include "capture/cursor_compositor.h"
 
@@ -25,7 +27,7 @@ struct CapturedGpuFrame {
 
 class DxgiCapture {
 public:
-    DxgiCapture() = default;
+    DxgiCapture();
     ~DxgiCapture();
 
     bool Initialize(const std::wstring& targetDisplayDevice,
@@ -36,7 +38,7 @@ public:
                     bool sdrH264 = false);
     void Shutdown();
 
-    // Acquires latest frame from desktop duplication and converts on GPU to P010 (zero CPU pixel copy)
+    // Acquires the latest desktop frame and converts it to P010 or NV12 on the encoding GPU.
     // Returns: 1 = new frame ready, 0 = timeout (no screen change), -1 = access lost (need reinit)
     int AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& outFrame);
 
@@ -47,12 +49,16 @@ public:
     bool IsDual444() const { return dual_444_; }
 
 private:
+    class GraphicsCapture;
     bool CreateComputeShaders();
     bool CreateOutputTextures();
+    bool UpdateDuplicationPointer(const DXGI_OUTDUPL_FRAME_INFO& frameInfo);
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> capture_context_;
     Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
+    std::unique_ptr<GraphicsCapture> graphics_capture_;
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_p010_luma_dual_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> cb_params_;
@@ -61,6 +67,9 @@ private:
     // Staging copy of last acquired desktop texture (for clean SRV binding & format consistency)
     Microsoft::WRL::ComPtr<ID3D11Texture2D> acquired_copy_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> acquired_srv_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> cross_adapter_readback_;
+    std::vector<RECT> dirty_rects_;
+    std::vector<DXGI_OUTDUPL_MOVE_RECT> move_rects_;
     DXGI_FORMAT acquired_format_ = DXGI_FORMAT_UNKNOWN;
     uint32_t acquired_w_ = 0;
     uint32_t acquired_h_ = 0;

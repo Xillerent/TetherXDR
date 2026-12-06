@@ -2,6 +2,12 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.33 · Build 35 · 2026-12-06
+
+- Windows 支持用核显渲染虚拟扩展屏，用 NVIDIA 显卡编码。遇到虚拟屏激活后主屏掉帧的设备，可将 MttVDD 渲染适配器改为核显。
+- 跨显卡连接优先由 Windows Graphics Capture 直接向编码显卡交付画面。该方式不可用时，Windows 通过桌面复制回退到跨显卡复制，并尽量只复制变化区域。
+- 在 RTX 4080 Laptop GPU 和 Intel UHD Graphics 的测试机上，USB 扩展屏以 2420×1668 双流 4:4:4 工作。全屏动效压测期间，iPad 实际呈现多数约 114–120 FPS，主屏恢复到连接前的帧率。
+
 ## v0.1.0-alpha.32 · Build 34 · 2026-12-05
 
 - Windows 与 iPadOS 同版本归档。最新 Windows 启动入口使用同一版本号下已归档的双端包。

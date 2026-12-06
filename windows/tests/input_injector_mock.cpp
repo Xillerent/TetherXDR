@@ -17,6 +17,7 @@ struct Call { HSYNTHETICPOINTERDEVICE device; std::vector<POINTER_TYPE_INFO> poi
 inline std::vector<Call> calls;
 inline int created = 0;
 inline bool failNextInject = false;
+inline ULONGLONG now = 10000;
 inline int virtualScreenX = 0;
 inline int virtualScreenY = 0;
 inline HWND foregroundWindow = nullptr;
@@ -41,7 +42,7 @@ inline BOOL WINAPI Inject(HSYNTHETICPOINTERDEVICE device, const POINTER_TYPE_INF
     calls.push_back(std::move(c));
     return TRUE;
 }
-inline ULONGLONG WINAPI Tick() { return 10000; }
+inline ULONGLONG WINAPI Tick() { return now; }
 inline int WINAPI SystemMetric(int metric) {
     if (metric == SM_XVIRTUALSCREEN) return virtualScreenX;
     if (metric == SM_YVIRTUALSCREEN) return virtualScreenY;
@@ -202,6 +203,15 @@ int main() {
     injector.InjectPenEvent(pen);
     flags = mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags;
     check((flags & (POINTER_FLAG_UP | POINTER_FLAG_CANCELED)) == (POINTER_FLAG_UP | POINTER_FLAG_CANCELED), "pen cancellation emits canceled UP");
+    pen.state = static_cast<uint16_t>(PenEventState::Down);
+    mock::failNextInject = true;
+    injector.InjectPenEvent(pen);
+    pen.state = static_cast<uint16_t>(PenEventState::Move);
+    injector.InjectPenEvent(pen);
+    flags = mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags;
+    check((flags & (POINTER_FLAG_NEW | POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT)) ==
+          (POINTER_FLAG_NEW | POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT),
+          "failed pen DOWN resumes with DOWN on the next real MOVE");
 
     std::vector<TouchPoint> fingers;
     for (uint32_t id = 1; id <= 10; ++id) fingers.push_back(TouchPoint{id, 1, 0, id / 11.0f, .5f, 9, 11, .5f});
@@ -214,6 +224,20 @@ int main() {
               (POINTER_FLAG_NEW | POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT), "touch DOWN/NEW");
         check(t.pointerInfo.pointerId == i + 1, "touch contacts sorted by stable pointer id");
     }
+    const auto keepaliveCount = mock::calls.size();
+    mock::now += 60;
+    injector.KeepTouchAlive();
+    check(mock::calls.size() == keepaliveCount + 1 && mock::calls.back().points.size() == 10,
+          "touch keepalive repeats all active contacts");
+    for (const auto& info : mock::calls.back().points) {
+        const auto flags = info.touchInfo.pointerInfo.pointerFlags;
+        check((flags & (POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)) ==
+              (POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT),
+              "touch keepalive preserves active contact state");
+    }
+    mock::now += 10;
+    injector.KeepTouchAlive();
+    check(mock::calls.size() == keepaliveCount + 1, "touch keepalive skips frames within 50 ms of a successful batch");
     fingers.clear();
     fingers.push_back(TouchPoint{2, 2, 0, .3f, .4f, 9, 11, .5f});
     injector.InjectTouchBatch(fingers);
@@ -225,6 +249,11 @@ int main() {
         if (t.pointerInfo.pointerId == 2) moved = (t.pointerInfo.pointerFlags & POINTER_FLAG_UPDATE) != 0;
     }
     check(moved == 1, "one finger update with nine held contacts");
+    POINT lastSuccessfulTouchPosition{};
+    for (const auto& info : mock::calls.back().points) {
+        if (info.touchInfo.pointerInfo.pointerId == 1)
+            lastSuccessfulTouchPosition = info.touchInfo.pointerInfo.ptPixelLocation;
+    }
     fingers = {TouchPoint{1, 3, 0, .1f, .5f, 9, 11, .5f}, TouchPoint{2, 4, 0, .3f, .4f, 9, 11, .5f}};
     injector.InjectTouchBatch(fingers);
     check(mock::calls.back().points.size() == 10, "simultaneous finger UP and CANCEL with eight held");
@@ -236,10 +265,19 @@ int main() {
                                                        (POINTER_FLAG_UP | POINTER_FLAG_CANCELED);
     }
     check(sawUp && sawCancel, "touch UP and CANCEL flags preserved");
+    for (const auto& info : mock::calls.back().points) {
+        if (info.touchInfo.pointerInfo.pointerId == 1)
+            check(info.touchInfo.pointerInfo.ptPixelLocation.x == lastSuccessfulTouchPosition.x &&
+                  info.touchInfo.pointerInfo.ptPixelLocation.y == lastSuccessfulTouchPosition.y,
+                  "touch UP reuses the last successful UPDATE coordinate");
+    }
 
     // A rejected touch batch may leave local prebuilt state inconsistent with
     // the OS. Recovery must discard that device and start fresh on the retry.
     const auto priorDevice = mock::calls.back().device;
+    callCount = mock::calls.size();
+    injector.InjectTouchBatch({TouchPoint{99, 2, 0, .4f, .5f, 9, 11, .5f}});
+    check(mock::calls.size() == callCount, "stray touch MOVE cannot create a contact");
     mock::failNextInject = true;
     injector.InjectTouchBatch({TouchPoint{42, 1, 0, .4f, .5f, 9, 11, .5f}});
     fingers = {TouchPoint{42, 1, 0, .4f, .5f, 9, 11, .5f}};
@@ -248,12 +286,26 @@ int main() {
     check((mock::calls.back().points[0].touchInfo.pointerInfo.pointerFlags &
            (POINTER_FLAG_NEW | POINTER_FLAG_DOWN)) == (POINTER_FLAG_NEW | POINTER_FLAG_DOWN),
           "touch retry starts a fresh pointer lifecycle");
+    mock::failNextInject = true;
+    injector.InjectTouchBatch({TouchPoint{42, 2, 0, .42f, .52f, 9, 11, .5f}});
+    injector.InjectTouchBatch({TouchPoint{42, 2, 0, .44f, .54f, 9, 11, .5f}});
+    check((mock::calls.back().points[0].touchInfo.pointerInfo.pointerFlags &
+           (POINTER_FLAG_NEW | POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT)) ==
+          (POINTER_FLAG_NEW | POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT),
+          "failed active touch MOVE resumes with DOWN on the next real MOVE");
     const auto recoveryTouchDevice = mock::calls.back().device;
     injector.RecreateDevices();
     injector.InjectTouchBatch(fingers);
     check(mock::calls.back().device != recoveryTouchDevice, "manual recovery replaces touch device");
     check((mock::calls.back().points[0].touchInfo.pointerInfo.pointerFlags & POINTER_FLAG_NEW) != 0,
           "same contact ID can start after manual recovery");
+    mock::failNextInject = true;
+    injector.InjectTouchBatch({TouchPoint{43, 1, 0, .45f, .55f, 9, 11, .5f}});
+    injector.InjectTouchBatch({TouchPoint{43, 2, 0, .46f, .56f, 9, 11, .5f}});
+    check((mock::calls.back().points[0].touchInfo.pointerInfo.pointerFlags &
+           (POINTER_FLAG_NEW | POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT)) ==
+          (POINTER_FLAG_NEW | POINTER_FLAG_DOWN | POINTER_FLAG_INCONTACT),
+          "failed touch DOWN resumes with DOWN on the next real MOVE");
 
     // Synthetic pointer coordinates use a zero-based virtual desktop. A VDD
     // at a negative desktop origin must be translated without changing the

@@ -23,6 +23,7 @@ public:
     void InjectPenEvent(const PenEventPayload& ev);
     void ValidateActiveInputTarget();
     void InjectTouchBatch(const std::vector<TouchPoint>& points);
+    void KeepTouchAlive();
 
     bool IsPenDeviceReady() const { return pen_device_ != nullptr; }
     bool IsTouchDeviceReady() const { return touch_device_ != nullptr; }
@@ -52,6 +53,7 @@ private:
     RECT target_rect_{0, 0, 2420, 1668};
     bool pen_in_contact_ = false;
     bool pen_in_range_ = false;
+    bool pen_recovery_contact_pending_ = false;
     bool zbrush_mask_stroke_ = false;
     bool zbrush_mask_mode_enabled_ = false;
     bool zbrush_cleanup_pending_ = false;
@@ -71,8 +73,10 @@ private:
     std::mutex state_mu_;
     POINTER_TYPE_INFO last_pen_info_{};
     std::unordered_map<uint32_t, POINTER_TYPE_INFO> active_touch_pointers_;
+    std::unordered_map<uint32_t, POINTER_TYPE_INFO> touch_recovery_pointers_;
     ULONGLONG last_pen_error_log_ms_ = 0;
     ULONGLONG last_touch_error_log_ms_ = 0;
+    ULONGLONG last_touch_injection_ms_ = 0;
 };
 
 } // namespace tetherxdr

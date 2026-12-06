@@ -463,6 +463,13 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     private static func error(_ message: String) -> NSError { NSError(domain: "TetherXDR.WebRTC", code: 2, userInfo: [NSLocalizedDescriptionKey: message]) }
     private func reportICE() {
         let state = peer?.iceConnectionState
+        // The authenticated, reliable control channel can remain open while
+        // ICE checks another candidate. Preserve in-progress touches in that window.
+        if helloAcknowledged, control?.readyState == .open,
+           state != .failed, state != .closed {
+            onStatus?(true, "Connected · \(icePathLabel)")
+            return
+        }
         let label: String
         switch state {
         case .connected, .completed: label = "Connected · \(icePathLabel)"
@@ -471,8 +478,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         case .disconnected: label = "ICE disconnected"
         default: label = "WebRTC signaling"
         }
-        onStatus?(helloAcknowledged && control?.readyState == .open &&
-            (state == .connected || state == .completed), label)
+        onStatus?(false, label)
     }
 
     func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) { }
@@ -536,7 +542,11 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
 
     func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
         DispatchQueue.main.async { [weak self] in
-            self?.startControlIfReady(dataChannel)
+            guard let self, self.control === dataChannel else { return }
+            self.startControlIfReady(dataChannel)
+            if dataChannel.readyState == .closed {
+                self.onStatus?(false, "Disconnected")
+            }
         }
     }
 

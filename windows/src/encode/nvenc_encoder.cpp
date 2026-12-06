@@ -134,7 +134,9 @@ public:
         if (!Check(api_->api.nvEncCreateBitstreamBuffer(encoder_, &create), error, "nvEncCreateBitstreamBuffer")) return false;
         bitstream_ = create.bitstreamBuffer;
         width_ = width; height_ = height;
-        gop_ = std::max<uint32_t>(fps * ((sdr_h264_ && bitrate < 1000000) ? 1u : 2u), 1u);
+        // WebRTC receivers request an IDR when decoder recovery is needed.
+        // A timer-driven, whole-frame quality reset makes smooth colors jump.
+        gop_ = sdr_h264_ ? 0 : std::max<uint32_t>(fps * 2u, 1u);
         return true;
     }
 
@@ -191,7 +193,8 @@ public:
         pic.outputBitstream = bitstream_;
         pic.frameIdx = static_cast<uint32_t>(frameIndex);
         pic.inputTimeStamp = frameIndex;
-        if (forceIdr || frameIndex % gop_ == 0) pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+        if (forceIdr || frameIndex == 0 || (gop_ != 0 && frameIndex % gop_ == 0))
+            pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         NVENCSTATUS status = api_->api.nvEncEncodePicture(encoder_, &pic);
         if (status != NV_ENC_SUCCESS) {
             error = "nvEncEncodePicture failed: " + StatusText(status);

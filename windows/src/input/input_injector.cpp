@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <sstream>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -50,6 +51,7 @@ void InputInjector::Shutdown() {
         touch_device_ = nullptr;
     }
     active_touch_pointers_.clear();
+    touch_recovery_pointers_.clear();
 }
 
 HWND InputInjector::ForegroundZBrushWindow() const {
@@ -184,6 +186,7 @@ void InputInjector::CancelZBrushPressureStroke() {
     }
     pen_in_contact_ = false;
     pen_in_range_ = false;
+    pen_recovery_contact_pending_ = false;
     TraceZBrushPressure("scoped stroke canceled after focus/target change peak_raw=" +
         std::to_string(zbrush_pressure_peak_raw_) + " peak_injected=" +
         std::to_string(zbrush_pressure_peak_scaled_));
@@ -254,6 +257,7 @@ void InputInjector::ResetActivePointers() {
         }
     }
     active_touch_pointers_.clear();
+    touch_recovery_pointers_.clear();
     CancelZBrushMaskStroke();
     CancelZBrushPressureStroke();
     if (zbrush_mask_mode_enabled_) TraceZBrushMask("mode cleared by input reset");
@@ -285,6 +289,7 @@ void InputInjector::RecoverPenDevice() {
     pen_device_ = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
     pen_in_contact_ = false;
     pen_in_range_ = false;
+    pen_recovery_contact_pending_ = false;
     last_pen_info_ = {};
 }
 
@@ -292,6 +297,7 @@ void InputInjector::RecoverTouchDevice() {
     if (touch_device_) DestroySyntheticPointerDevice(touch_device_);
     touch_device_ = CreateSyntheticPointerDevice(PT_TOUCH, 10, POINTER_FEEDBACK_DEFAULT);
     active_touch_pointers_.clear();
+    touch_recovery_pointers_.clear();
 }
 
 void InputInjector::SetTargetMonitorRect(const RECT& monitorRect) {
@@ -304,6 +310,7 @@ void InputInjector::SetTargetMonitorRect(const RECT& monitorRect) {
     CancelZBrushPressureStroke();
     if (pen_in_range_) RecoverPenDevice();
     if (!active_touch_pointers_.empty()) RecoverTouchDevice();
+    touch_recovery_pointers_.clear();
     target_rect_ = monitorRect;
 }
 
@@ -409,14 +416,15 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
     auto state = static_cast<PenEventState>(ev.state);
     // Keep the local lifecycle in sync with the OS: failed injections must not
     // make a later UPDATE/UP look like it belongs to a pointer Windows never saw.
-    const bool newPointer = !pen_in_range_ && (state == PenEventState::Hover || state == PenEventState::Down);
+    const bool resumePointer = pen_recovery_contact_pending_ && state == PenEventState::Move;
+    const bool newPointer = resumePointer || (!pen_in_range_ && (state == PenEventState::Hover || state == PenEventState::Down));
+    if (pen_recovery_contact_pending_ && !resumePointer) pen_recovery_contact_pending_ = false;
     if (!zbrush_mask_stroke_ &&
         ((pen_in_contact_ && (state == PenEventState::Hover || state == PenEventState::Leave ||
                              state == PenEventState::Down)) ||
-         (!pen_in_contact_ && (state == PenEventState::Move || state == PenEventState::Up ||
+         (!pen_in_contact_ && !resumePointer && (state == PenEventState::Move || state == PenEventState::Up ||
                               state == PenEventState::Cancel)) ||
          (state == PenEventState::Leave && !pen_in_range_))) return;
-
     const POINT screenPosition{position.x + virtualOrigin.x, position.y + virtualOrigin.y};
     const bool maskModeEnabled = (ev.reserved & kPenModifierZBrushMaskEnabled) != 0;
     const bool ipadCtrl = (ev.reserved & kPenModifierCtrl) != 0;
@@ -548,7 +556,9 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
         flags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
         break;
     case PenEventState::Move:
-        flags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+        flags = resumePointer
+            ? POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN
+            : POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
         break;
     case PenEventState::Up:
         flags = POINTER_FLAG_INRANGE | POINTER_FLAG_UP;
@@ -581,16 +591,25 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
 
     if (!InjectSyntheticPointerInput(pen_device_, &info, 1)) {
         const DWORD error = GetLastError();
+        const bool resumeContact = state == PenEventState::Down ||
+            ((pen_in_contact_ || resumePointer) && state == PenEventState::Move);
         const ULONGLONG now = GetTickCount64();
         if (now - last_pen_error_log_ms_ >= 5000) {
             last_pen_error_log_ms_ = now;
-            TXDR_LOG_WARN("InjectSyntheticPointerInput(PT_PEN) failed err=" + std::to_string(error));
+            std::ostringstream detail;
+            detail << "InjectSyntheticPointerInput(PT_PEN) failed err=" << error
+                   << " state=" << static_cast<unsigned>(state) << " flags=0x" << std::hex << flags << std::dec
+                   << " xy=" << position.x << "," << position.y << " pressure=" << pen.pressure
+                   << " contact=" << pen_in_contact_ << " range=" << pen_in_range_;
+            TXDR_LOG_WARN(detail.str());
         }
         RecoverPenDevice();
+        pen_recovery_contact_pending_ = resumeContact;
         return;
     }
 
     last_pen_info_ = info;
+    pen_recovery_contact_pending_ = false;
     if (zbrush_pressure_scope_active_) {
         zbrush_pressure_peak_raw_ = std::max(zbrush_pressure_peak_raw_, ev.pressure);
         zbrush_pressure_peak_scaled_ = std::max(zbrush_pressure_peak_scaled_, scaledPressure);
@@ -624,9 +643,12 @@ void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
     if (!touch_device_) touch_device_ = CreateSyntheticPointerDevice(PT_TOUCH, 10, POINTER_FEEDBACK_DEFAULT);
     if (!touch_device_) return;
 
+    const auto previouslyActive = active_touch_pointers_;
     const POINT virtualOrigin{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)};
     std::vector<POINTER_TYPE_INFO> ended;
     std::unordered_set<uint32_t> updatedIds;
+    std::unordered_set<uint32_t> endedIds;
+    std::unordered_map<uint32_t, POINTER_TYPE_INFO> downAttempts;
     ended.reserve(std::min<size_t>(points.size(), 10));
     updatedIds.reserve(std::min<size_t>(points.size(), 10));
 
@@ -647,14 +669,24 @@ void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
         t.pointerInfo.ptPixelLocation = position;
 
         const bool newPointer = !active_touch_pointers_.contains(pt.pointer_id);
-        if (newPointer && pt.state != 1) continue;
+        const auto recovering = touch_recovery_pointers_.find(pt.pointer_id);
+        const bool resumePointer = recovering != touch_recovery_pointers_.end() && (pt.state == 1 || pt.state == 2);
+        if (recovering != touch_recovery_pointers_.end() && (pt.state == 3 || pt.state == 4)) {
+            touch_recovery_pointers_.erase(recovering);
+            continue;
+        }
+        if (newPointer && pt.state != 1 && !resumePointer) continue;
         if (newPointer && active_touch_pointers_.size() >= 10) continue;
         switch (pt.state) {
         case 1:
             t.pointerInfo.pointerFlags = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-            if (newPointer) t.pointerInfo.pointerFlags |= POINTER_FLAG_NEW;
+            if (newPointer || resumePointer) t.pointerInfo.pointerFlags |= POINTER_FLAG_NEW;
             break;
-        case 2: t.pointerInfo.pointerFlags = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT; break;
+        case 2:
+            t.pointerInfo.pointerFlags = resumePointer
+                ? POINTER_FLAG_DOWN | POINTER_FLAG_NEW | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                : POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+            break;
         case 3: t.pointerInfo.pointerFlags = POINTER_FLAG_UP; break;
         default: t.pointerInfo.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED; break;
         }
@@ -670,11 +702,22 @@ void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
             std::min(target_rect_.right - virtualOrigin.x, position.x + rx),
             std::min(target_rect_.bottom - virtualOrigin.y, position.y + ry)
         };
+        // The documented touch injection contract requires UP at the last
+        // successful UPDATE coordinate. Keep this invariant for synthetic touch too.
+        if ((pt.state == 3 || pt.state == 4) && !newPointer) {
+            const auto previous = active_touch_pointers_.find(pt.pointer_id);
+            if (previous != active_touch_pointers_.end()) {
+                t.pointerInfo.ptPixelLocation = previous->second.touchInfo.pointerInfo.ptPixelLocation;
+                t.rcContact = previous->second.touchInfo.rcContact;
+            }
+        }
         t.pressure = static_cast<UINT32>(std::clamp(pt.pressure, 0.0f, 1.0f) * 1024.0f);
         updatedIds.insert(pt.pointer_id);
+        if (pt.state == 1) downAttempts[pt.pointer_id] = info;
         if (pt.state == 3 || pt.state == 4) {
             ended.push_back(info);
             active_touch_pointers_.erase(pt.pointer_id);
+            endedIds.insert(pt.pointer_id);
         } else {
             active_touch_pointers_[pt.pointer_id] = info;
         }
@@ -703,11 +746,66 @@ void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
             const ULONGLONG now = GetTickCount64();
             if (now - last_touch_error_log_ms_ >= 5000) {
                 last_touch_error_log_ms_ = now;
-                TXDR_LOG_WARN("InjectSyntheticPointerInput(PT_TOUCH) failed err=" + std::to_string(error));
+                std::ostringstream detail;
+                detail << "InjectSyntheticPointerInput(PT_TOUCH) failed err=" << error << " batch=";
+                for (size_t i = 0; i < batch.size(); ++i) {
+                    const auto& touch = batch[i].touchInfo;
+                    const auto flags = touch.pointerInfo.pointerFlags;
+                    const char* state = (flags & POINTER_FLAG_DOWN) ? "DOWN"
+                        : (flags & POINTER_FLAG_CANCELED) ? "CANCEL"
+                        : (flags & POINTER_FLAG_UP) ? "UP"
+                        : "UPDATE";
+                    if (i) detail << ";";
+                    detail << "id=" << touch.pointerInfo.pointerId << " state=" << state << " flags=0x" << std::hex
+                           << flags << std::dec << " xy="
+                           << touch.pointerInfo.ptPixelLocation.x << "," << touch.pointerInfo.ptPixelLocation.y;
+                }
+                TXDR_LOG_WARN(detail.str());
             }
             RecoverTouchDevice();
+            for (const auto& [id, previous] : previouslyActive) {
+                if (!endedIds.contains(id)) touch_recovery_pointers_[id] = previous;
+            }
+            for (const auto& [id, attemptedDown] : downAttempts) {
+                if (!endedIds.contains(id)) touch_recovery_pointers_[id] = attemptedDown;
+            }
+        } else {
+            last_touch_injection_ms_ = GetTickCount64();
+            for (uint32_t id : updatedIds) touch_recovery_pointers_.erase(id);
         }
     }
+}
+
+void InputInjector::KeepTouchAlive() {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    if (!touch_device_ || active_touch_pointers_.empty()) return;
+    const ULONGLONG now = GetTickCount64();
+    if (last_touch_injection_ms_ && now - last_touch_injection_ms_ < 50) return;
+
+    std::vector<POINTER_TYPE_INFO> batch;
+    batch.reserve(active_touch_pointers_.size());
+    for (const auto& [pointerId, active] : active_touch_pointers_) {
+        auto frame = active;
+        frame.touchInfo.pointerInfo.pointerFlags = POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+        batch.push_back(frame);
+    }
+    std::sort(batch.begin(), batch.end(), [](const auto& a, const auto& b) {
+        return a.touchInfo.pointerInfo.pointerId < b.touchInfo.pointerInfo.pointerId;
+    });
+    if (InjectSyntheticPointerInput(touch_device_, batch.data(), static_cast<UINT32>(batch.size()))) {
+        last_touch_injection_ms_ = now;
+        return;
+    }
+
+    const DWORD error = GetLastError();
+    if (now - last_touch_error_log_ms_ >= 5000) {
+        last_touch_error_log_ms_ = now;
+        TXDR_LOG_WARN("InjectSyntheticPointerInput(PT_TOUCH) keepalive failed err=" + std::to_string(error) +
+                      " active=" + std::to_string(batch.size()));
+    }
+    const auto previouslyActive = active_touch_pointers_;
+    RecoverTouchDevice();
+    touch_recovery_pointers_ = previouslyActive;
 }
 
 } // namespace tetherxdr

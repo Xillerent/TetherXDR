@@ -30,6 +30,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
     private var activeFingerMap: [ObjectIdentifier: UInt32] = [:]
     private var activeFingerPoints: [UInt32: TxdrTouchPoint] = [:]
+    private var palmRejectedFingerTouches = Set<ObjectIdentifier>()
     private var nextFingerId: UInt32 = 1
     private var lastPencilTime: CFTimeInterval = 0
     private var isEraserToggled: Bool = false
@@ -119,6 +120,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             }
             activeFingerMap.removeAll(keepingCapacity: true)
             activeFingerPoints.removeAll(keepingCapacity: true)
+            palmRejectedFingerTouches.removeAll(keepingCapacity: true)
             lastPencilTime = 0
             penInContact = false
             lastPenEvent = nil
@@ -376,23 +378,27 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                 // A missing hover leave must not block direct touches indefinitely.
                 let palmActive = palmRejectionEnabled && (penInContact || now - lastPencilTime < 0.25)
                 let key = ObjectIdentifier(touch)
+                let isTerminal = phaseState == 3 || phaseState == 4
+                if palmRejectedFingerTouches.contains(key) {
+                    if isTerminal { palmRejectedFingerTouches.remove(key) }
+                    activeFingerMap.removeValue(forKey: key)
+                    continue
+                }
                 let pid: UInt32
                 if let existing = activeFingerMap[key] {
                     pid = existing
                 } else {
+                    if palmActive && !isTerminal {
+                        // Reject this touch for its entire lifetime; don't turn a later
+                        // move into a synthetic down after the pencil grace window.
+                        palmRejectedFingerTouches.insert(key)
+                        continue
+                    }
                     pid = nextFingerId
                     nextFingerId = (nextFingerId % 64) + 1
                     activeFingerMap[key] = pid
                 }
                 let wasForwarded = activeFingerPoints[pid] != nil
-                if palmActive && phaseState != 3 && phaseState != 4 {
-                    if let previous = activeFingerPoints.removeValue(forKey: pid) {
-                        var cancel = previous
-                        cancel.state = 4
-                        fingerPoints.append(cancel)
-                    }
-                    continue
-                }
                 if (phaseState == 3 || phaseState == 4) && !wasForwarded {
                     activeFingerMap.removeValue(forKey: key)
                     continue

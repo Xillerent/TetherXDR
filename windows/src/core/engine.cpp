@@ -1053,6 +1053,7 @@ void TetherEngine::MainLoop() {
         applied_scale_ = 100;
     };
 
+    uint64_t nextTouchKeepAliveUs = 0;
     while (running_.load()) {
         const bool hostDisconnect = host_disconnect_requested_.exchange(false);
         const bool forcedReconnect = reconnect_requested_.exchange(false);
@@ -1084,6 +1085,11 @@ void TetherEngine::MainLoop() {
         }
         const uint64_t pollTimeUs = MonotonicClock::NowMicros();
         PumpVirtualKeyboard(pollTimeUs);
+        if (pollTimeUs >= nextTouchKeepAliveUs && transport_.IsWebRtc() && input_target_ready_.load() &&
+            transport_.IsConnected() && !suspended_or_locked_.load()) {
+            nextTouchKeepAliveUs = pollTimeUs + 60'000;
+            input_.KeepTouchAlive();
+        }
         if (displayHeld && (forcedReconnect || (displayReleaseUs != 0 && pollTimeUs >= displayReleaseUs))) {
             releaseDisplay();
         }
@@ -1670,6 +1676,11 @@ void TetherEngine::MainLoop() {
 
         const auto& cfg = streamConfig;
         uint32_t fid = frame_id_counter_++;
+        if (tracePerformance && cfg.codec == VideoCodec::H264 && enc.is_keyframe) {
+            TXDR_LOG_INFO("[perf] WebRTC keyframe id=" + std::to_string(fid) +
+                          " bytes=" + std::to_string(enc.base_bitstream.size()) +
+                          " requested=" + (forceIdr ? "true" : "false"));
+        }
         bool dual444 = (gpuFrame.chroma_p010 != nullptr && !enc.chroma_bitstream.empty());
 
         uint32_t instKbps = 0;

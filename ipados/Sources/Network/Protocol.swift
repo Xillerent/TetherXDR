@@ -144,8 +144,8 @@ struct TxdrHelloReq {
     var edrHeadroomX100: UInt32
     var deviceName: String
 
-    func encode() -> Data {
-        var d = Data(capacity: TxdrProtocol.helloReqSize)
+    func encode(webRTCQuality: TxdrWebRTCQuality? = nil) -> Data {
+        var d = Data(capacity: TxdrProtocol.helloReqSize + (webRTCQuality == nil ? 0 : 6))
         d.appendLE(nativeWidth)
         d.appendLE(nativeHeight)
         d.appendLE(maxRefreshHz)
@@ -156,8 +156,19 @@ struct TxdrHelloReq {
         let utf8 = Array(deviceName.utf8.prefix(63))
         for i in 0..<utf8.count { nameBytes[i] = utf8[i] }
         d.append(contentsOf: nameBytes)
+        if let quality = webRTCQuality {
+            d.appendLE(quality.width)
+            d.appendLE(quality.height)
+            d.appendLE(quality.fps)
+        }
         return d
     }
+}
+
+struct TxdrWebRTCQuality: Equatable {
+    var width: UInt16 = 0
+    var height: UInt16 = 0
+    var fps: UInt16 = 0
 }
 
 struct TxdrHelloAck {

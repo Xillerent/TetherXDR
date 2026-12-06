@@ -68,6 +68,9 @@ struct ConnectionPreferences {
     var turnPassword = ""
     var forceTurn = false
     var profile = WirelessStreamProfile()
+    var webRTCQualityWidth = 0
+    var webRTCQualityHeight = 0
+    var webRTCQualityFps = 0
 
     var isTailscaleAddress: Bool {
         guard !viaRelay, let host = destination?.host else { return false }
@@ -125,6 +128,10 @@ struct ConnectionPreferences {
         if SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess, let bytes = result as? Data {
             prefs.key = String(decoding: bytes, as: UTF8.self)
         }
+        prefs.webRTCQualityWidth = [0, 960, 1280, 1920].contains(d.integer(forKey: "TetherXDR.remote.webRTCQualityWidth")) ? d.integer(forKey: "TetherXDR.remote.webRTCQualityWidth") : 0
+        prefs.webRTCQualityHeight = [0, 540, 720, 1080].contains(d.integer(forKey: "TetherXDR.remote.webRTCQualityHeight")) ? d.integer(forKey: "TetherXDR.remote.webRTCQualityHeight") : 0
+        let webRTCFps = d.integer(forKey: "TetherXDR.remote.webRTCQualityFps")
+        prefs.webRTCQualityFps = [0, 30, 60].contains(webRTCFps) ? webRTCFps : 0
         prefs.profile.quality = min(3, max(0, d.object(forKey: "TetherXDR.remote.quality") as? Int ?? 1))
         let fps = d.integer(forKey: "TetherXDR.remote.fps")
         prefs.profile.fps = [30, 60, 90, 120].contains(fps) ? fps : 60
@@ -155,6 +162,9 @@ struct ConnectionPreferences {
         d.set(stunURL, forKey: "TetherXDR.remote.stunURL")
         d.set(turnURL, forKey: "TetherXDR.remote.turnURL")
         d.set(forceTurn, forKey: "TetherXDR.remote.forceTurn")
+        d.set(webRTCQualityWidth, forKey: "TetherXDR.remote.webRTCQualityWidth")
+        d.set(webRTCQualityHeight, forKey: "TetherXDR.remote.webRTCQualityHeight")
+        d.set(webRTCQualityFps, forKey: "TetherXDR.remote.webRTCQualityFps")
         d.set(profile.quality, forKey: "TetherXDR.remote.quality")
         d.set(profile.fps, forKey: "TetherXDR.remote.fps")
         d.set(profile.custom, forKey: "TetherXDR.remote.custom")

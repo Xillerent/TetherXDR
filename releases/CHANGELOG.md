@@ -2,6 +2,13 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.34 · Build 36 · 2026-12-06
+
+- WebRTC 视频帧参与 iPad 的 OLED 护屏计时，点按唤醒时重新计时。主机锁屏状态继续单独处理。
+- 性能浮窗按 WebRTC 交给视频渲染器的实际帧数计数，并显示主机实测发送帧率。
+- Windows WebRTC 可以选择系统默认路由、网卡 IPv4 或自定义 IPv4。
+- iPad WebRTC 独立选择自动、540p、720p、1080p，以及自动、30 或 60 FPS。应用画质后重新连接。
+
 ## v0.1.0-alpha.33 · Build 35 · 2026-12-06
 
 - Windows 支持用核显渲染虚拟扩展屏，用 NVIDIA 显卡编码。遇到虚拟屏激活后主屏掉帧的设备，可将 MttVDD 渲染适配器改为核显。

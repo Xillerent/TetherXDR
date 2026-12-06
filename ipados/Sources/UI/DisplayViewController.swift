@@ -4,6 +4,25 @@ import QuartzCore
 import CoreVideo
 import WebRTC
 
+/// Counts frames delivered to RTCMTLVideoView while preserving its native renderer.
+private final class CountingRTCVideoRenderer: NSObject, RTCVideoRenderer {
+    private let target: RTCVideoRenderer
+    private let onFrameRendered: () -> Void
+
+    init(target: RTCVideoRenderer, onFrameRendered: @escaping () -> Void) {
+        self.target = target
+        self.onFrameRendered = onFrameRendered
+    }
+
+    func setSize(_ size: CGSize) { target.setSize(size) }
+
+    func renderFrame(_ frame: RTCVideoFrame?) {
+        target.renderFrame(frame)
+        guard let frame else { return }
+        onFrameRendered()
+    }
+}
+
 final class TelemetryState {
     var connected: Bool = false
     var statusText: String = "Waiting for Wired Connection"
@@ -59,6 +78,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private let webRTC = WebRTCRemoteClient()
     private let webRTCVideoView = RTCMTLVideoView(frame: .zero)
     private var webRTCVideoTrack: RTCVideoTrack?
+    private var webRTCVideoRenderer: CountingRTCVideoRenderer?
     private let audioPlayer = LowLatencyAudioPlayer()
     private let decodeQueue = DispatchQueue(label: "com.tetherxdr.decode", qos: .userInteractive)
 
@@ -70,6 +90,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private let statsLock = NSLock()
     private var lastPixelFormat: OSType = 0
     private var presentedFramesInWindow: Int = 0
+    private var webRTCFramesInWindow: Int = 0
     private var decodedFramesInWindow: Int = 0
     private var submittedFramesInWindow: Int = 0
     private var queueWaitUsInWindow: UInt64 = 0
@@ -121,6 +142,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var disconnectMessage: String?
     private var oledIdleTimeoutSec: TimeInterval = 300 // 5 minutes idle -> pure black OLED protect
     private var isOledBlackActive: Bool = false
+    private var hostRequestedOledBlack: Bool = false
 
     // Overlay Views
     private let keyboardOverlay = VirtualKeyboardOverlay(frame: .zero)
@@ -916,7 +938,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                       previous.turnPassword != next.turnPassword || previous.forceTurn != next.forceTurn || previous.key != next.key {
                 self.endStream()
                 self.startSelectedConnection(rebindWired: true)
-            } else if next.wireless && previous.profile != next.profile {
+            } else if next.webRTC && self.webRTCQuality(previous) != self.webRTCQuality(next) {
+                self.endStream()
+                self.startSelectedConnection()
+            } else if next.wireless && !next.webRTC && previous.profile != next.profile {
                 self.server.updateWirelessProfile(next.profile)
             } else if !self.telemetry.connected {
                 self.startSelectedConnection(rebindWired: true)
@@ -931,6 +956,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         present(sheet, animated: true)
     }
 
+    private func webRTCQuality(_ preferences: ConnectionPreferences) -> TxdrWebRTCQuality {
+        TxdrWebRTCQuality(width: UInt16(clamping: preferences.webRTCQualityWidth),
+                          height: UInt16(clamping: preferences.webRTCQualityHeight),
+                          fps: UInt16(clamping: preferences.webRTCQualityFps))
+    }
+
     private func startSelectedConnection(rebindWired: Bool = false, recoveringExtendedDisplay: Bool = false) {
         if connectionPreferences.webRTC {
             server.stop()
@@ -940,7 +971,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 turnURL: connectionPreferences.turnURL,
                 turnUsername: connectionPreferences.turnUsername,
                 turnPassword: connectionPreferences.turnPassword,
-                forceTurn: connectionPreferences.forceTurn))
+                forceTurn: connectionPreferences.forceTurn,
+                quality: webRTCQuality(connectionPreferences)))
         } else if !connectionPreferences.wireless {
             webRTC.disconnect()
             server.startListening(rebind: rebindWired, recoveringExtendedDisplay: recoveringExtendedDisplay)
@@ -1073,6 +1105,20 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func endStream() {
         telemetry.connected = false
+        statsLock.lock()
+        presentedFramesInWindow = 0
+        webRTCFramesInWindow = 0
+        decodedFramesInWindow = 0
+        submittedFramesInWindow = 0
+        queueWaitUsInWindow = 0
+        vsyncCallbacksInWindow = 0
+        lastHudSampleTime = CACurrentMediaTime()
+        lastVideoFrameTime = lastHudSampleTime
+        telemetry.fps = 0
+        telemetry.decodedFps = 0
+        telemetry.submittedFps = 0
+        telemetry.vsyncHz = 0
+        statsLock.unlock()
         telemetry.tcpRoundTripMs = nil
         telemetry.tcpRetransmitPercent = nil
         hostSupportsVirtualKeyboard = false
@@ -1103,6 +1149,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         }
         audioPlayer.stop()
         isOledBlackActive = false
+        hostRequestedOledBlack = false
         renderer?.setOledBlack(false)
     }
 
@@ -1237,9 +1284,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
         server.onLinkDiagnostics = { [weak self] diagnostic in
             DispatchQueue.main.async {
-                guard let self, self.telemetry.connected, !self.manuallyDisconnected,
-                      !self.connectionPreferences.webRTC else { return }
-                self.telemetry.transportLabel = self.transportLabel(diagnostic.transportActive) + " / TXDR TCP"
+                guard let self, self.telemetry.connected, !self.manuallyDisconnected else { return }
+                self.telemetry.transportLabel = self.transportLabel(diagnostic.transportActive) +
+                    (self.connectionPreferences.webRTC ? "" : " / TXDR TCP")
                 self.telemetry.width = diagnostic.streamWidth
                 self.telemetry.height = diagnostic.streamHeight
                 self.telemetry.refreshHz = diagnostic.refreshHz
@@ -1272,11 +1319,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     self.statsLock.lock()
                     self.decodedFramesInWindow += 1
                     self.statsLock.unlock()
-                    self.lastVideoFrameTime = CACurrentMediaTime()
-                    if self.isOledBlackActive {
-                        self.isOledBlackActive = false
-                        self.renderer?.setOledBlack(false)
-                    }
+                    self.noteRemoteVideoFrame()
                     self.renderer?.submitFrame(
                         baseBuffer: baseBuf,
                         chromaBuffer: chromaBuf,
@@ -1320,11 +1363,13 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 }
                 if state == .pcLockedOrSleep || state == .idleOledBlack {
                     if self.oledProtectEnabled {
+                        self.hostRequestedOledBlack = true
                         self.isOledBlackActive = true
                         self.renderer?.setOledBlack(true)
                         self.updateWebRTCVideoVisibility()
                     }
                 } else if state == .active {
+                    self.hostRequestedOledBlack = false
                     self.wakeFromOledBlack()
                 }
             }
@@ -1341,23 +1386,49 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         webRTC.onDisplayTargets = { [weak self] targets in self?.server.onDisplayTargets?(targets) }
         webRTC.onDisplayTargetStatus = { [weak self] status in self?.server.onDisplayTargetStatus?(status) }
         webRTC.onDisplayState = { [weak self] state in self?.server.onDisplayState?(state) }
+        webRTC.onLinkDiagnostics = { [weak self] diagnostic in self?.server.onLinkDiagnostics?(diagnostic) }
         webRTC.onVideoTrack = { [weak self] track in
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.webRTCVideoTrack?.remove(self.webRTCVideoView)
+                if let renderer = self.webRTCVideoRenderer {
+                    self.webRTCVideoTrack?.remove(renderer)
+                }
                 self.webRTCVideoTrack = track
-                track?.add(self.webRTCVideoView)
+                guard let track else {
+                    self.webRTCVideoRenderer = nil
+                    self.updateWebRTCVideoVisibility()
+                    return
+                }
+                let renderer = CountingRTCVideoRenderer(target: self.webRTCVideoView) { [weak self] in
+                    guard let self else { return }
+                    self.statsLock.lock()
+                    self.webRTCFramesInWindow += 1
+                    self.statsLock.unlock()
+                    self.noteRemoteVideoFrame()
+                }
+                self.webRTCVideoRenderer = renderer
+                track.add(renderer)
                 self.updateWebRTCVideoVisibility()
             }
         }
     }
 
     private func wakeFromOledBlack() {
+        guard !hostRequestedOledBlack || !oledProtectEnabled else { return }
+        statsLock.lock()
+        lastVideoFrameTime = CACurrentMediaTime()
+        statsLock.unlock()
         if isOledBlackActive {
             isOledBlackActive = false
             renderer?.setOledBlack(false)
             updateWebRTCVideoVisibility()
         }
+    }
+
+    private func noteRemoteVideoFrame() {
+        statsLock.lock()
+        lastVideoFrameTime = CACurrentMediaTime()
+        statsLock.unlock()
     }
 
     private func updateWebRTCVideoVisibility() {
@@ -1385,6 +1456,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             let now = CACurrentMediaTime()
             self.statsLock.lock()
             let elapsed = now - self.lastHudSampleTime
+            let isWebRTC = self.connectionPreferences.webRTC
             let rates = MeasuredDisplayRates(
                 vsyncCallbacks: self.vsyncCallbacksInWindow,
                 decodedFrames: self.decodedFramesInWindow,
@@ -1392,8 +1464,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 presentedFrames: self.presentedFramesInWindow,
                 elapsed: elapsed
             )
-            let fps = rates.contentFps
+            let fps = isWebRTC ? Double(self.webRTCFramesInWindow) / max(elapsed, 0.001) : rates.contentFps
+            let receivedFrame = self.lastVideoFrameTime >= self.lastHudSampleTime
+            let idleDuration = now - self.lastVideoFrameTime
             self.presentedFramesInWindow = 0
+            self.webRTCFramesInWindow = 0
             self.decodedFramesInWindow = 0
             let meanQueueWaitUs = self.submittedFramesInWindow > 0
                 ? UInt32(clamping: self.queueWaitUsInWindow / UInt64(self.submittedFramesInWindow))
@@ -1447,12 +1522,13 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     self.webRTC.sampleNetworkStats { [weak self] in self?.updateHudLabel() }
                 }
 
-                // Client-side OLED burn-in safety if stream freezes/idles
-                if self.oledProtectEnabled && !self.isOledBlackActive {
-                    if CACurrentMediaTime() - self.lastVideoFrameTime > self.oledIdleTimeoutSec {
-                        self.isOledBlackActive = true
-                        self.renderer?.setOledBlack(true)
-                    }
+                // Client-side OLED protection uses frames from the active transport.
+                if self.isOledBlackActive && receivedFrame && !self.hostRequestedOledBlack {
+                    self.wakeFromOledBlack()
+                } else if self.oledProtectEnabled && !self.isOledBlackActive && idleDuration > self.oledIdleTimeoutSec {
+                    self.isOledBlackActive = true
+                    self.renderer?.setOledBlack(true)
+                    self.updateWebRTCVideoVisibility()
                 }
             }
             self.updateHudLabel()
@@ -1598,7 +1674,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let lines = [
             hudMetrics.line([
                 (.syncRate, text("同步 \(decimal(telemetry.vsyncHz)) Hz", "VSync \(decimal(telemetry.vsyncHz)) Hz")),
-                (.presentedFPS, text("呈现 \(decimal(telemetry.fps)) FPS", "Presented \(decimal(telemetry.fps)) FPS")),
+                (.presentedFPS, isWebRTC ? text("视频 \(decimal(telemetry.fps)) FPS", "Video \(decimal(telemetry.fps)) FPS")
+                    : text("呈现 \(decimal(telemetry.fps)) FPS", "Presented \(decimal(telemetry.fps)) FPS")),
                 (.hostFPS, text("主机 \(hostFPS)", "Host \(hostFPS)"))
             ]),
             hudMetrics.line([

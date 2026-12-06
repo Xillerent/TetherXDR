@@ -40,6 +40,30 @@ struct XDRConnectionView: View {
                 .pickerStyle(.segmented)
 
                 if preferences.webRTC {
+                    Section(text("WebRTC 画质", "WebRTC quality")) {
+                        Picker(text("分辨率", "Resolution"), selection: Binding(
+                            get: { preferences.webRTCQualityWidth },
+                            set: { width in
+                                preferences.webRTCQualityWidth = width
+                                switch width {
+                                case 960: preferences.webRTCQualityHeight = 540
+                                case 1280: preferences.webRTCQualityHeight = 720
+                                case 1920: preferences.webRTCQualityHeight = 1080
+                                default: preferences.webRTCQualityHeight = 0
+                                }
+                            })) {
+                            Text(text("自动", "Auto")).tag(0)
+                            Text("540p").tag(960)
+                            Text("720p").tag(1280)
+                            Text("1080p").tag(1920)
+                        }
+                        Picker(text("帧率", "Frame rate"), selection: $preferences.webRTCQualityFps) {
+                            Text(text("自动", "Auto")).tag(0)
+                            Text("30 FPS").tag(30)
+                            Text("60 FPS").tag(60)
+                        }
+                        .pickerStyle(.segmented)
+                    }
                     Section(text("WebRTC 连接", "WebRTC connection")) {
                         TextField("HTTPS signaling base URL", text: $preferences.signalingURL)
                             .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)

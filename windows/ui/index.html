@@ -234,7 +234,9 @@
       <div class="row"><label for="webrtcSignal" data-i18n="remote_signal">信令服务 URL</label><input id="webrtcSignal" type="text" placeholder="https://signal.example.com" maxlength="512" spellcheck="false"></div>
       <div class="row"><label for="webrtcStun" data-i18n="remote_stun">STUN URL（可选）</label><input id="webrtcStun" type="text" placeholder="stun:example.com:3478" maxlength="300" spellcheck="false"></div>
       <div class="row"><label for="webrtcTurn" data-i18n="remote_turn">TURN/UDP URL（可选）</label><input id="webrtcTurn" type="text" placeholder="turn:example.com:3478" maxlength="300" spellcheck="false"></div>
-      <div class="row"><label for="webrtcBind" data-i18n="remote_bind">媒体本机 IPv4（可选）</label><input id="webrtcBind" type="text" placeholder="192.168.1.10" maxlength="15" spellcheck="false"></div>
+      <div class="row"><label for="webrtcBindSelect" data-i18n="remote_bind">WebRTC 出口网卡</label><select id="webrtcBindSelect"><option value="" data-i18n="bind_default">默认（由 Windows 路由选择）</option><option value="custom" data-i18n="bind_custom">自定义 IPv4…</option></select></div>
+      <div class="row"><label for="webrtcBind" data-i18n="bind_manual">自定义/旧版 IPv4</label><input id="webrtcBind" type="text" placeholder="192.168.1.10" maxlength="15" spellcheck="false" oninput="document.getElementById('webrtcBindSelect').value='custom'"></div>
+      <small data-i18n="bind_scope">此选项将 WebRTC 媒体套接字绑定到所选本机 IPv4；实际出口仍由 Windows 路由（包括 TUN/VPN 路由）决定，不会修改系统路由。</small>
       <div class="row"><label for="webrtcUser" data-i18n="remote_user">TURN 用户名</label><input id="webrtcUser" type="text" maxlength="256" autocomplete="off" spellcheck="false"></div>
       <div class="row"><label for="webrtcPass" data-i18n="remote_pass">TURN 密码</label><input id="webrtcPass" type="password" maxlength="256" autocomplete="off"></div>
       <div class="row"><label for="webrtcForce" data-i18n="remote_force">仅用 TURN（测试中继）</label><input id="webrtcForce" type="checkbox"></div>
@@ -269,7 +271,7 @@ const dict = {
   zh: {
     subtitle: 'Windows 扩展屏 · 有线与无线串流',
     sec_wireless:'无线连接', l_wireless:'允许已配对的 iPad 连接', s_wireless:'iPad 选择无线模式；同一 Tailscale 网络可在 iPad 手动填写下方 Tailscale IPv4。',
-    remote_title:'WebRTC 公网连接（原型）', remote_signal:'信令服务 URL', remote_stun:'STUN URL（可选）', remote_turn:'TURN/UDP URL（可选）', remote_user:'TURN 用户名', remote_pass:'TURN 密码', remote_force:'仅用 TURN（测试中继）', remote_apply:'应用 WebRTC 设置',
+    remote_title:'WebRTC 公网连接（原型）', remote_signal:'信令服务 URL', remote_stun:'STUN URL（可选）', remote_turn:'TURN/UDP URL（可选）', remote_user:'TURN 用户名', remote_pass:'TURN 密码', remote_force:'仅用 TURN（测试中继）', remote_apply:'应用 WebRTC 设置', remote_bind:'WebRTC 出口网卡', bind_default:'默认（由 Windows 路由选择）', bind_custom:'自定义 IPv4…', bind_manual:'自定义/旧版 IPv4', bind_scope:'此选项将 WebRTC 媒体套接字绑定到所选本机 IPv4；实际出口仍由 Windows 路由（包括 TUN/VPN 路由）决定，不会修改系统路由。',
     l_relay:'中继地址（可选）', s_relay:'跨网时，两端填同一台中继的主机名或 IP，默认 TCP 27422。',
     b_show_key:'显示配对密钥', b_select_key:'选中密钥', b_rotate_key:'更新密钥',
     m_fps:'实时帧率', m_lat:'端到端延迟', m_bw:'实时码率', m_vdd:'虚拟显示器', m_mux:'Apple USB 服务', m_dev:'已连接设备',
@@ -293,7 +295,7 @@ const dict = {
   en: {
     subtitle: 'Windows extended display · wired and wireless streaming',
     sec_wireless:'Wireless connection', l_wireless:'Allow paired iPad connections', s_wireless:'Choose wireless on iPad. On the same Tailscale network, enter the Tailscale IPv4 below manually on iPad.',
-    remote_title:'WebRTC remote display (prototype)', remote_signal:'Signaling service URL', remote_stun:'STUN URL (optional)', remote_turn:'TURN/UDP URL (optional)', remote_user:'TURN username', remote_pass:'TURN password', remote_force:'TURN only (relay test)', remote_apply:'Apply WebRTC settings',
+    remote_title:'WebRTC remote display (prototype)', remote_signal:'Signaling service URL', remote_stun:'STUN URL (optional)', remote_turn:'TURN/UDP URL (optional)', remote_user:'TURN username', remote_pass:'TURN password', remote_force:'TURN only (relay test)', remote_apply:'Apply WebRTC settings', remote_bind:'WebRTC egress adapter', bind_default:'Default (Windows routing)', bind_custom:'Custom IPv4…', bind_manual:'Custom/legacy IPv4', bind_scope:'Binds WebRTC media sockets to the selected local IPv4. Windows routes, including TUN/VPN routes, still determine the actual egress. No system routes are changed.',
     l_relay:'Relay address (optional)', s_relay:'Enter the same relay hostname or IP on both devices. Default TCP port 27422.',
     b_show_key:'Show pairing key', b_select_key:'Select key', b_rotate_key:'Replace key',
     m_fps:'Live FPS', m_lat:'End-to-End', m_bw:'Bitrate', m_vdd:'Virtual Display', m_mux:'Apple USB Mux', m_dev:'Connected iPad',
@@ -433,17 +435,44 @@ function pushWireless() {
 
 function applyWebRtc() {
   const read = id => document.getElementById(id).value.trim();
+  const selected = document.getElementById('webrtcBindSelect').value;
+  const bindIpv4 = selected === 'custom' ? read('webrtcBind') : selected;
   window.chrome?.webview?.postMessage(JSON.stringify({
     cmd: 'update_webrtc', signaling: read('webrtcSignal'), stun: read('webrtcStun'),
     turn: read('webrtcTurn'), turn_user: encodeURIComponent(read('webrtcUser')),
     turn_password: encodeURIComponent(document.getElementById('webrtcPass').value),
-    bind_ipv4: read('webrtcBind'),
+    bind_ipv4: bindIpv4,
     relay_only: document.getElementById('webrtcForce').checked
   }));
 }
 
 window.setWebRtcSupported = function(supported) {
   document.getElementById('webrtcSettings').hidden = !supported;
+};
+
+window.setWebRtcInterfaces = function(interfaces, savedIpv4) {
+  const select = document.getElementById('webrtcBindSelect');
+  const zh = lang === 'zh';
+  const defaultOption = select.options[0];
+  const customOption = select.options[1];
+  select.replaceChildren(defaultOption);
+  for (const nic of interfaces) {
+    const option = document.createElement('option');
+    option.value = nic.ip;
+    option.textContent = `${nic.name} · ${nic.ip}${nic.up ? '' : (zh ? '（未连接）' : ' (disconnected)')}`;
+    select.appendChild(option);
+  }
+  if (savedIpv4 && !Array.from(select.options).some(option => option.value === savedIpv4)) {
+    const option = document.createElement('option');
+    option.value = savedIpv4;
+    option.textContent = `${zh ? '已保存的自定义/离线地址' : 'Saved custom/offline address'} · ${savedIpv4}`;
+    select.appendChild(option);
+  }
+  select.appendChild(customOption);
+  document.getElementById('webrtcBind').value = '';
+  if (savedIpv4 && Array.from(select.options).some(option => option.value === savedIpv4)) select.value = savedIpv4;
+  else if (savedIpv4) select.value = 'custom';
+  else select.value = '';
 };
 
 window.webRtcConfigured = function(error) {

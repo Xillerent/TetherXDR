@@ -49,6 +49,7 @@ private:
     std::mutex cfg_mu_;
     AppConfig config_;
     WirelessProfilePayload wireless_profile_;
+    WebRtcQualityPayload web_rtc_quality_{};
     uint16_t session_native_width_ = 0;
     uint16_t session_native_height_ = 0;
 

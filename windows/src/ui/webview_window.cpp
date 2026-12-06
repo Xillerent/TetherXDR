@@ -7,9 +7,12 @@
 #include <wrl/event.h>
 #include <wtsapi32.h>
 #include <wincred.h>
+#include <iphlpapi.h>
+#include <ws2tcpip.h>
 #include <sstream>
 #include <iomanip>
 #include <regex>
+#include <vector>
 
 #pragma comment(lib, "wtsapi32.lib")
 
@@ -73,6 +76,39 @@ static std::string WideToUtf8(const std::wstring& w) {
     std::string s(n, '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
     return s;
+}
+
+static std::string WebRtcIpv4InterfacesJson() {
+    ULONG bytes = 16 * 1024;
+    std::vector<unsigned char> buffer(bytes);
+    ULONG status = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                        nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &bytes);
+    if (status == ERROR_BUFFER_OVERFLOW) {
+        buffer.resize(bytes);
+        status = GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                      nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()), &bytes);
+    }
+    std::ostringstream out;
+    out << "[";
+    bool first = true;
+    if (status == NO_ERROR) {
+        for (auto* adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()); adapter; adapter = adapter->Next) {
+            if (adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+            std::string name = EscapeJson(WideToUtf8(adapter->FriendlyName ? adapter->FriendlyName : L"Network adapter"));
+            for (auto* address = adapter->FirstUnicastAddress; address; address = address->Next) {
+                if (!address->Address.lpSockaddr || address->Address.lpSockaddr->sa_family != AF_INET) continue;
+                auto* ipv4 = reinterpret_cast<sockaddr_in*>(address->Address.lpSockaddr);
+                char ip[INET_ADDRSTRLEN]{};
+                if (!InetNtopA(AF_INET, &ipv4->sin_addr, ip, sizeof(ip))) continue;
+                if (!first) out << ",";
+                first = false;
+                out << "{\"name\":\"" << name << "\",\"ip\":\"" << ip << "\",\"index\":" << adapter->IfIndex
+                    << ",\"up\":" << (adapter->OperStatus == IfOperStatusUp ? "true" : "false") << "}";
+            }
+        }
+    }
+    out << "]";
+    return out.str();
 }
 
 WebViewWindow::WebViewWindow(HINSTANCE hInst, TetherEngine& engine)
@@ -288,7 +324,9 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
     } else if (cmd == "get_webrtc_support") {
         if (webview_) {
 #ifdef TETHERXDR_ENABLE_WEBRTC
-            webview_->ExecuteScript(L"window.setWebRtcSupported(true);", nullptr);
+            auto saved = EscapeJson(engine_.GetConfig().webrtc.bind_ipv4);
+            auto script = "window.setWebRtcSupported(true);window.setWebRtcInterfaces(" + WebRtcIpv4InterfacesJson() + ",\"" + saved + "\");";
+            webview_->ExecuteScript(Utf8ToWide(script).c_str(), nullptr);
 #else
             webview_->ExecuteScript(L"window.setWebRtcSupported(false);", nullptr);
 #endif

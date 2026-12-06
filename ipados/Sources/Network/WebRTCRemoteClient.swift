@@ -15,6 +15,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         var turnUsername = ""
         var turnPassword = ""
         var forceTurn = false
+        var quality = TxdrWebRTCQuality()
     }
 
     var onStatus: ((Bool, String) -> Void)?
@@ -24,6 +25,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     var onDisplayTargets: (([TxdrDisplayTarget]) -> Void)?
     var onDisplayTargetStatus: ((TxdrDisplayTargetStatus) -> Void)?
     var onDisplayState: ((TxdrDisplayPowerState) -> Void)?
+    var onLinkDiagnostics: ((TxdrLinkDiagnostics) -> Void)?
     var onDisconnectAck: ((Bool) -> Void)?
 
     private var factory: RTCPeerConnectionFactory?
@@ -392,6 +394,8 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             if supportsDisplayTargets, let status = TxdrDisplayTargetStatus(data: payload) { onDisplayTargetStatus?(status) }
         case .displayState:
             if let first = payload.first, let state = TxdrDisplayPowerState(rawValue: first) { onDisplayState?(state) }
+        case .linkDiagnostics:
+            if let diagnostics = TxdrLinkDiagnostics(data: payload) { onLinkDiagnostics?(diagnostics) }
         case .inputTextResult:
             if payload.count == 9, payload.readLE(UInt64.self, at: 0) == inputTextSequence { finishText(payload[payload.startIndex + 8] == 0) }
         case .hostDisconnectAck:
@@ -533,7 +537,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
                                    capabilityFlags: 0x3F,
                                    edrHeadroomX100: UInt32((screen.potentialEDRHeadroom * 100).rounded()),
                                    deviceName: UIDevice.current.name)
-        send(type: .helloReq, payload: request.encode())
+        send(type: .helloReq, payload: request.encode(webRTCQuality: settings.quality))
     }
 
     func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {

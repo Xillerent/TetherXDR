@@ -25,6 +25,19 @@ constexpr uint32_t kWebRtcDirectKbps = 8000;
 constexpr uint32_t kWebRtcRelayKbps = 450;
 constexpr uint32_t kWebRtcBoundRelayKbps = 2500;
 
+tetherxdr::WebRtcQualityPayload ReadWebRtcQuality(const std::vector<uint8_t>& hello) {
+    tetherxdr::WebRtcQualityPayload quality{};
+    if (hello.size() < sizeof(tetherxdr::HelloReqPayload) + sizeof(quality)) return quality;
+    std::memcpy(&quality, hello.data() + sizeof(tetherxdr::HelloReqPayload), sizeof(quality));
+    if (!((quality.width == 960 && quality.height == 540) ||
+          (quality.width == 1280 && quality.height == 720) ||
+          (quality.width == 1920 && quality.height == 1080))) {
+        quality.width = quality.height = 0;
+    }
+    if (quality.fps != 30 && quality.fps != 60) quality.fps = 0;
+    return quality;
+}
+
 struct PhysicalDisplayRecord {
     tetherxdr::DisplayTargetEntry wire{};
     tetherxdr::MonitorTargetInfo monitor{};
@@ -552,7 +565,10 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             HelloReqPayload req{};
             std::memcpy(&req, payload.data(), sizeof(req));
             req.device_name[63] = '\0';
-            if (transport_.IsWireless()) {
+            if (transport_.IsWebRtc()) {
+                std::lock_guard<std::mutex> lk(cfg_mu_);
+                web_rtc_quality_ = ReadWebRtcQuality(payload);
+            } else if (transport_.IsWireless()) {
                 std::lock_guard<std::mutex> lk(cfg_mu_);
                 session_native_width_ = req.native_width;
                 session_native_height_ = req.native_height;
@@ -1090,6 +1106,7 @@ void TetherEngine::MainLoop() {
                 {
                     std::lock_guard<std::mutex> lk(cfg_mu_);
                     wireless_profile_ = {};
+                    web_rtc_quality_ = {};
                     session_native_width_ = 0;
                     session_native_height_ = 0;
                 }
@@ -1140,7 +1157,8 @@ void TetherEngine::MainLoop() {
             bwWindowStartUs = MonotonicClock::NowMicros();
             streamConfig = GetConfig();
             streamConfig.wireless_session = transport_.IsWireless();
-            if (streamConfig.wireless_session) {
+            const bool webRtc = transport_.IsWebRtc();
+            if (streamConfig.wireless_session && !webRtc) {
                 std::lock_guard<std::mutex> lk(cfg_mu_);
                 streamConfig.width = wireless_profile_.width;
                 streamConfig.height = wireless_profile_.height;
@@ -1152,14 +1170,32 @@ void TetherEngine::MainLoop() {
                 streamConfig.mirror_mode = false;
             }
             streamBitrateKbps = streamConfig.bitrate_mbps * 1000u;
-            if (transport_.IsWebRtc()) {
+            if (webRtc) {
                 const bool direct = transport_.ActiveType() == ActiveTransport::WebRtcDirect;
                 const bool boundRelay = !direct && !streamConfig.webrtc.bind_ipv4.empty();
                 streamConfig.width = direct ? 1920 : boundRelay ? 1280 : 960;
                 streamConfig.height = direct ? 1080 : boundRelay ? 720 : 540;
                 streamConfig.refresh_hz = direct ? 60 : 30;
+                WebRtcQualityPayload quality;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu_);
+                    quality = web_rtc_quality_;
+                }
+                if (quality.width != 0) {
+                    streamConfig.width = quality.width;
+                    streamConfig.height = quality.height;
+                }
+                if (quality.fps != 0) streamConfig.refresh_hz = quality.fps;
                 streamBitrateKbps = direct ? kWebRtcDirectKbps : boundRelay ? kWebRtcBoundRelayKbps : kWebRtcRelayKbps;
+                if (direct) {
+                    const uint32_t pixelsPerSecond = uint32_t(streamConfig.width) * streamConfig.height * streamConfig.refresh_hz;
+                    streamBitrateKbps = std::max(1000u, static_cast<uint32_t>(
+                        uint64_t(kWebRtcDirectKbps) * pixelsPerSecond / (1920u * 1080u * 60u)));
+                }
                 streamConfig.codec = VideoCodec::H264;
+                streamConfig.chroma_mode = ChromaMode::Yuv420;
+                streamConfig.color_space = ColorSpace::SrgbRec709;
+                streamConfig.mirror_mode = false;
                 streamConfig.audio_enabled = false;
             }
             const auto& cfg = streamConfig;
@@ -1255,7 +1291,7 @@ void TetherEngine::MainLoop() {
             ack.chroma_mode = static_cast<uint8_t>(cfg.chroma_mode);
             ack.color_space = static_cast<uint8_t>(cfg.color_space);
             ack.audio_enabled = cfg.audio_enabled ? 1 : 0;
-            ack.target_bitrate_kbps = cfg.bitrate_mbps * 1000u;
+            ack.target_bitrate_kbps = streamBitrateKbps;
             ack.host_time_us = MonotonicClock::NowMicros();
             {
                 std::lock_guard<std::mutex> lk(tel_mu_);

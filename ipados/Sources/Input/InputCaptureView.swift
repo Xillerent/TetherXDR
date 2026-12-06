@@ -363,7 +363,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                 var buttons: UInt8 = 0
                 if buttonMask.contains(.primary) { buttons |= 1 << 0 }
                 if buttonMask.contains(.secondary) { buttons |= 1 << 1 }
-                if buttonMask.contains(.button(2)) { buttons |= 1 << 2 }
+                if buttonMask.contains(.button(3)) { buttons |= 1 << 2 }
                 switch phaseState {
                 case 1:
                     activeMouseTouches.insert(id)
@@ -373,7 +373,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                     sendMouseEvent(at: point, buttons: buttons, fromCapturedTouch: true)
                 case 3:
                     guard activeMouseTouches.remove(id) != nil else { continue }
-                    sendMouseEvent(at: point, buttons: 0, fromCapturedTouch: true)
+                    sendMouseEvent(at: point, buttons: activeMouseTouches.isEmpty ? 0 : buttons, fromCapturedTouch: true)
                 case 4:
                     guard activeMouseTouches.remove(id) != nil else { continue }
                     sendMouseEvent(at: point, buttons: 0, fromCapturedTouch: true)

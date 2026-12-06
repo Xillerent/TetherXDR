@@ -949,8 +949,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                           enabled: !awaitingDisconnect, opensPage: true) { [weak self] in
             self?.showDisplayTargetPicker()
         }
-        let menu = XDRMenuController(items: [nativeKeyboard, screen, connection, settings, drawableExperiment, recoverInput,
-                                             appInfo, connectionAction()])
+        var items = [nativeKeyboard, screen, connection, settings]
+        if connectionPreferences.webRTC { items.append(drawableExperiment) }
+        items.append(contentsOf: [recoverInput, appInfo, connectionAction()])
+        let menu = XDRMenuController(items: items)
         menu.popoverPresentationController?.sourceView = pillButton
         menu.popoverPresentationController?.sourceRect = pillButton.bounds
         present(menu, animated: true)

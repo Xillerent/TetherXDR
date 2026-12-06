@@ -5,12 +5,14 @@ on:
     paths:
       - "ipados/**"
       - "protocol/**"
+      - "release-version.json"
       - ".github/workflows/build-ipados.yml"
   push:
     branches: [ "main" ]
     paths:
       - "ipados/**"
       - "protocol/**"
+      - "release-version.json"
       - ".github/workflows/build-ipados.yml"
   workflow_dispatch:
     inputs:
@@ -147,6 +149,19 @@ jobs:
             echo "ERROR: Built .app bundle not found!"
             exit 1
           fi
+          python3 - "$APP_PATH/Info.plist" <<'PY'
+          import json
+          import plistlib
+          import sys
+          from pathlib import Path
+
+          version = json.loads(Path("../release-version.json").read_text())
+          plist = plistlib.loads(Path(sys.argv[1]).read_bytes())
+          expected = (version["version"], str(version["buildNumber"]))
+          actual = (plist["TetherXDRReleaseVersion"], plist["CFBundleVersion"])
+          if actual != expected:
+              sys.exit(f"iPadOS release version/build {actual} does not match {expected}")
+          PY
           cp -R "$APP_PATH" Payload/
           zip -qry TetherXDR-iPad-unsigned.ipa Payload
           ls -lh TetherXDR-iPad-unsigned.ipa

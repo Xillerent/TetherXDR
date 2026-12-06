@@ -638,6 +638,16 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         if (config_.pen_input_enabled && payload.size() >= sizeof(PenEventPayload)) {
             PenEventPayload ev{};
             std::memcpy(&ev, payload.data(), sizeof(ev));
+            if (transport_.IsWebRtc()) {
+                if (ev.state == static_cast<uint16_t>(PenEventState::Move)) {
+                    const auto now = MonotonicClock::NowMicros();
+                    // Coalesced Pencil samples can arrive together on the control channel.
+                    if (now - last_webrtc_pen_move_us_ < 2000) break;
+                    last_webrtc_pen_move_us_ = now;
+                } else {
+                    last_webrtc_pen_move_us_ = 0;
+                }
+            }
             if (traceInput && std::isfinite(ev.pressure)) {
                 const auto state = static_cast<PenEventState>(ev.state);
                 if (state == PenEventState::Down) {

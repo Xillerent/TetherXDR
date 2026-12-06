@@ -111,6 +111,7 @@ private:
     float trace_pen_min_ = 0;
     float trace_pen_max_ = 0;
     uint32_t trace_pen_moves_ = 0;
+    uint64_t last_webrtc_pen_move_us_ = 0;
 };
 
 } // namespace tetherxdr

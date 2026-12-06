@@ -2,6 +2,11 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.38 · Build 40 · 2026-12-06
+
+- WebRTC 视频跟随协商后的显示回调绘制，浮窗继续按 GPU drawable 实际呈现计数。
+- Windows 合并 WebRTC 到达间隔低于 2 毫秒的 Pencil 移动样本，并保持起笔、抬笔和取消的顺序。
+
 ## v0.1.0-alpha.37 · Build 39 · 2026-12-06
 
 - WebRTC 浮窗在握手和重连期间保持跟踪当前视频轨。可用时显示 Metal 实际呈现帧率，收到画面但尚未检测到呈现回调时显示接收帧率。

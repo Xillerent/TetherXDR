@@ -72,9 +72,9 @@ private final class RTCMTLDrawablePresentationProxy: NSObject, MTKViewDelegate {
         lock.unlock()
         if shouldObserve, view.currentRenderPassDescriptor != nil, let drawable = view.currentDrawable {
             lock.lock()
-            let stillCurrent = generation == token && receivedFrameSequence == sequence && isVisible &&
+            let stillCurrent = generation == token && isVisible &&
                 view.window != nil && onPresented != nil
-            if stillCurrent { observedFrameSequence = sequence }
+            if stillCurrent { observedFrameSequence = receivedFrameSequence }
             lock.unlock()
             guard stillCurrent else {
                 forwarder?.draw(in: view)
@@ -1554,6 +1554,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let proxy = RTCMTLDrawablePresentationProxy()
         proxy.forwarder = forwarder
         metalView.delegate = proxy
+        // Use the same negotiated CADisplayLink as the wired renderer.
+        metalView.enableSetNeedsDisplay = false
+        metalView.isPaused = true
         webRTCDrawableProxy = proxy
     }
 
@@ -1573,6 +1576,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         statsLock.lock()
         vsyncCallbacksInWindow += 1
         statsLock.unlock()
+        if connectionPreferences.webRTC, let webRTCMetalView, webRTCDrawableProxy != nil,
+           !webRTCVideoView.isHidden {
+            webRTCMetalView.draw()
+            return
+        }
         renderer?.renderOnVSync(screen: view.window?.screen ?? UIScreen.main)
     }
 

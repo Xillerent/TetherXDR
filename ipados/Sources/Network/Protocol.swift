@@ -145,7 +145,8 @@ struct TxdrHelloReq {
     var deviceName: String
 
     func encode(webRTCQuality: TxdrWebRTCQuality? = nil) -> Data {
-        var d = Data(capacity: TxdrProtocol.helloReqSize + (webRTCQuality == nil ? 0 : 8))
+        let qualitySize = webRTCQuality.map { $0.targetBitrateMbps > 0 ? 10 : 8 } ?? 0
+        var d = Data(capacity: TxdrProtocol.helloReqSize + qualitySize)
         d.appendLE(nativeWidth)
         d.appendLE(nativeHeight)
         d.appendLE(maxRefreshHz)
@@ -161,6 +162,9 @@ struct TxdrHelloReq {
             d.appendLE(quality.height)
             d.appendLE(quality.fps)
             d.appendLE(quality.colorQuality)
+            if quality.targetBitrateMbps > 0 {
+                d.appendLE(quality.targetBitrateMbps)
+            }
         }
         return d
     }
@@ -171,6 +175,7 @@ struct TxdrWebRTCQuality: Equatable {
     var height: UInt16 = 0
     var fps: UInt16 = 0
     var colorQuality: UInt16 = 0
+    var targetBitrateMbps: UInt16 = 0
 }
 
 struct TxdrHelloAck {

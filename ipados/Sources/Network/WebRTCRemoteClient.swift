@@ -130,14 +130,30 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     func selectDisplayTarget(_ selection: TxdrDisplaySelection, requestID: UInt32) {
         send(type: .selectDisplayTarget, payload: selection.encode(requestID: requestID))
     }
-    func sendPenEvent(_ event: TxdrPenEvent) { send(type: .inputPen, payload: event.encode()) }
+    func sendPenEvent(_ event: TxdrPenEvent) {
+        // The control channel is reliable and ordered. Once its native send queue
+        // grows, enqueueing every Pencil sample only makes the visible cursor
+        // trail further behind. Down/up/cancel/hover transitions are tiny and
+        // must always pass; continuous movement resumes with the next UIKit sample
+        // as soon as the queue drains below the watermark.
+        if event.state == 2 && !hasInputQueueHeadroom { return }
+        send(type: .inputPen, payload: event.encode())
+    }
     func sendTouchBatch(_ points: [TxdrTouchPoint], palmRejected: Bool) {
+        // Preserve contact transitions even under backpressure, while dropping
+        // only stale movement-only batches from the ordered reliable queue.
+        if !points.isEmpty, points.allSatisfy({ $0.state == 2 }), !hasInputQueueHeadroom { return }
         var payload = Data(capacity: 4 + points.count * TxdrProtocol.touchPointSize)
         payload.append(UInt8(min(points.count, 10)))
         payload.append(palmRejected ? 1 : 0)
         payload.appendLE(UInt16(0))
         for point in points.prefix(10) { point.encode(into: &payload) }
         send(type: .inputTouch, payload: payload)
+    }
+
+    private var hasInputQueueHeadroom: Bool {
+        guard let control, control.readyState == .open else { return true }
+        return control.bufferedAmount <= 4096
     }
     func sendClientStats(_ stats: TxdrClientStats) { send(type: .clientStats, payload: stats.encode()) }
 

@@ -178,7 +178,7 @@ struct ConvertParamsCB {
     uint32_t dual444;      // 1 if writing full-res Cb/Cr into chromaYOut
     uint32_t rotation;     // DXGI_MODE_ROTATION
     uint32_t enableNv12Dither;
-    uint32_t pad;
+    uint32_t highQualityChroma;
 };
 
 // Embedded HLSL Compute Shaders: zero-copy GPU conversion RGB/scRGB -> 10-bit P010 (Single 4:2:0 or Dual-Stream HW 4:4:4)
@@ -191,7 +191,7 @@ cbuffer ConvertParams : register(b0) {
     uint dual444;
     uint outputRotation;
     uint enableNv12Dither;
-    uint pad;
+    uint highQualityChroma;
 };
 
 Texture2D<float4> srcTex : register(t0);
@@ -291,8 +291,23 @@ void CS_LumaAndDual444(uint3 tid : SV_DispatchThreadID) {
     // coordinate divided by the full dimensions (without the luma +0.5).
     // Folding this write into the luma dispatch avoids a second dispatch.
     if ((tid.x & 1) != 0 && (tid.y & 1) != 0) {
-        float2 chromaUv = float2(tid.xy) / float2(outW, outH);
-        float3 chromaYcc = RgbToYCbCr(CompositeCursor(SampleEncodedRgb(chromaUv), tid.xy));
+        float3 chromaYcc;
+        if (highQualityChroma != 0) {
+            uint2 firstPixel = tid.xy - 1;
+            float3 sum = 0.0;
+            [unroll] for (uint dy = 0; dy < 2; ++dy) {
+                [unroll] for (uint dx = 0; dx < 2; ++dx) {
+                    uint2 pixel = firstPixel + uint2(dx, dy);
+                    float2 sampleUv = (float2(pixel) + 0.5) / float2(outW, outH);
+                    sum += RgbToYCbCr(CompositeCursor(SampleEncodedRgb(sampleUv), pixel));
+                }
+            }
+            chromaYcc = sum * 0.25;
+        } else {
+            // Preserve legacy point-sampled chroma exactly for profiles 0 and 1.
+            float2 chromaUv = float2(tid.xy) / float2(outW, outH);
+            chromaYcc = RgbToYCbCr(CompositeCursor(SampleEncodedRgb(chromaUv), tid.xy));
+        }
         baseUVOut[uint2(tid.x / 2, tid.y / 2)] = chromaYcc.yz;
     }
     if (dual444 != 0) {
@@ -337,12 +352,14 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
                              uint16_t outHeight,
                              bool enableDual444,
                              ColorSpace colorSpace,
-                             bool sdrH264) {
+                             bool sdrH264,
+                             bool highQualityChroma) {
     Shutdown();
     out_width_ = outWidth;
     out_height_ = outHeight;
     dual_444_ = enableDual444;
     sdr_h264_ = sdrH264;
+    high_quality_chroma_ = highQualityChroma && sdrH264;
     color_space_ = sdrH264 ? ColorSpace::SrgbRec709 : colorSpace;
 
     if (sdr_h264_ && dual_444_) {
@@ -785,7 +802,7 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
     cb->dual444 = dual_444_ ? 1u : 0u;
     cb->rotation = static_cast<uint32_t>(output_rotation_);
     cb->enableNv12Dither = sdr_h264_ ? 1u : 0u;
-    cb->pad = 0;
+    cb->highQualityChroma = high_quality_chroma_ ? 1u : 0u;
     context_->Unmap(cb_params_.Get(), 0);
 
     if (!cursor_.UpdateConstantBuffer(context_.Get(), out_width_, out_height_, srcDesc.Width, srcDesc.Height, output_rotation_)) {

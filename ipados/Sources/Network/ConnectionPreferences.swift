@@ -52,6 +52,7 @@ struct WirelessPairingDetails {
 }
 
 struct ConnectionPreferences {
+    static let webRTCBitrateRange = 1...40
     private struct TurnCredentials: Codable {
         var username: String
         var password: String
@@ -72,6 +73,8 @@ struct ConnectionPreferences {
     var webRTCQualityHeight = 0
     var webRTCQualityFps = 0
     var webRTCColorQuality = 0
+    var webRTCCustomBitrate = false
+    var webRTCBitrateMbps = 8
 
     var isTailscaleAddress: Bool {
         guard !viaRelay, let host = destination?.host else { return false }
@@ -133,8 +136,13 @@ struct ConnectionPreferences {
         prefs.webRTCQualityHeight = [-1, 0, 540, 720, 1080].contains(d.integer(forKey: "TetherXDR.remote.webRTCQualityHeight")) ? d.integer(forKey: "TetherXDR.remote.webRTCQualityHeight") : 0
         let webRTCFps = d.integer(forKey: "TetherXDR.remote.webRTCQualityFps")
         prefs.webRTCQualityFps = [0, 30, 60, 90, 120].contains(webRTCFps) ? webRTCFps : 0
+        prefs.webRTCCustomBitrate = d.bool(forKey: "TetherXDR.remote.webRTCCustomBitrate")
+        if let mbps = d.object(forKey: "TetherXDR.remote.webRTCBitrateMbps") as? Int,
+           Self.webRTCBitrateRange.contains(mbps) {
+            prefs.webRTCBitrateMbps = mbps
+        }
         let webRTCColorQuality = d.integer(forKey: "TetherXDR.remote.webRTCColorQuality")
-        prefs.webRTCColorQuality = [0, 1].contains(webRTCColorQuality) ? webRTCColorQuality : 0
+        prefs.webRTCColorQuality = [0, 1, 2].contains(webRTCColorQuality) ? webRTCColorQuality : 0
         prefs.profile.quality = min(3, max(0, d.object(forKey: "TetherXDR.remote.quality") as? Int ?? 1))
         let fps = d.integer(forKey: "TetherXDR.remote.fps")
         prefs.profile.fps = [30, 60, 90, 120].contains(fps) ? fps : 60
@@ -168,6 +176,8 @@ struct ConnectionPreferences {
         d.set(webRTCQualityWidth, forKey: "TetherXDR.remote.webRTCQualityWidth")
         d.set(webRTCQualityHeight, forKey: "TetherXDR.remote.webRTCQualityHeight")
         d.set(webRTCQualityFps, forKey: "TetherXDR.remote.webRTCQualityFps")
+        d.set(webRTCCustomBitrate, forKey: "TetherXDR.remote.webRTCCustomBitrate")
+        d.set(webRTCBitrateMbps, forKey: "TetherXDR.remote.webRTCBitrateMbps")
         d.set(webRTCColorQuality, forKey: "TetherXDR.remote.webRTCColorQuality")
         d.set(profile.quality, forKey: "TetherXDR.remote.quality")
         d.set(profile.fps, forKey: "TetherXDR.remote.fps")

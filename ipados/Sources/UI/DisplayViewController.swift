@@ -1041,10 +1041,13 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         return TxdrWebRTCQuality(width: native ? .max : UInt16(clamping: preferences.webRTCQualityWidth),
                                  height: native ? .max : UInt16(clamping: preferences.webRTCQualityHeight),
                                  fps: UInt16(clamping: preferences.webRTCQualityFps),
-                                 colorQuality: UInt16(clamping: preferences.webRTCColorQuality))
+                                 colorQuality: UInt16(clamping: preferences.webRTCColorQuality),
+                                 targetBitrateMbps: preferences.webRTCCustomBitrate
+                                    ? UInt16(clamping: preferences.webRTCBitrateMbps) : 0)
     }
 
     private func startSelectedConnection(rebindWired: Bool = false, recoveringExtendedDisplay: Bool = false) {
+        metalTouchView.lowLatencyPencil = connectionPreferences.webRTC
         if connectionPreferences.webRTC {
             server.stop()
             webRTC.connect(pairingKey: connectionPreferences.key, settings: .init(

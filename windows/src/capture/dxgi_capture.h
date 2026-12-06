@@ -35,7 +35,8 @@ public:
                     uint16_t outHeight,
                     bool enableDual444,
                     ColorSpace colorSpace,
-                    bool sdrH264 = false);
+                    bool sdrH264 = false,
+                    bool highQualityChroma = false);
     void Shutdown();
 
     // Acquires the latest desktop frame and converts it to P010 or NV12 on the encoding GPU.
@@ -95,6 +96,7 @@ private:
     uint16_t out_height_ = 1668;
     bool dual_444_ = false;
     bool sdr_h264_ = false;
+    bool high_quality_chroma_ = false;
     ColorSpace color_space_ = ColorSpace::DisplayP3Sdr;
 };
 

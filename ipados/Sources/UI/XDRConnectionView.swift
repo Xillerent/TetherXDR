@@ -69,14 +69,38 @@ struct XDRConnectionView: View {
                         Picker(text("颜色画质", "Color quality"), selection: $preferences.webRTCColorQuality) {
                             Text(text("平衡", "Balanced")).tag(0)
                             Text(text("细节优先", "Detail first")).tag(1)
+                            Text(text("最高", "Max detail")).tag(2)
                         }
                         .pickerStyle(.segmented)
-                        Text(preferences.webRTCColorQuality == 1
-                             ? text("细节优先会根据连接可用带宽提高色彩细节；实际效果取决于网络与画面，不代表 10-bit/HDR。",
-                                    "Detail first increases color detail as connection bandwidth allows; results depend on the network and content. This does not imply 10-bit or HDR.")
-                             : text("平衡模式兼顾色彩细节与带宽使用。",
-                                    "Balanced mode balances color detail and bandwidth use."))
+                        Text(preferences.webRTCColorQuality == 2
+                             ? text("最高细节采用更平滑的色度缩减和更强的编码细节分配；需要更多带宽。视频仍为 Rec.709 8-bit 4:2:0，不是 P3 或 HDR。",
+                                    "Max detail uses smoother chroma downsampling and stronger encoder detail allocation; it needs more bandwidth. Video remains Rec.709 8-bit 4:2:0, not P3 or HDR.")
+                             : preferences.webRTCColorQuality == 1
+                                ? text("细节优先会根据连接可用带宽提高色彩细节；实际效果取决于网络与画面，不代表 10-bit/HDR。",
+                                       "Detail first increases color detail as connection bandwidth allows; results depend on the network and content. This does not imply 10-bit or HDR.")
+                                : text("平衡模式兼顾色彩细节与带宽使用。",
+                                       "Balanced mode balances color detail and bandwidth use."))
                             .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    Section(text("WebRTC 码率", "WebRTC bitrate")) {
+                        Picker(text("码率", "Bitrate"), selection: $preferences.webRTCCustomBitrate) {
+                            Text(text("自动", "Auto")).tag(false)
+                            Text(text("自定义", "Custom")).tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        if preferences.webRTCCustomBitrate {
+                            let range = ConnectionPreferences.webRTCBitrateRange
+                            LabeledContent(text("目标视频码率", "Target video bitrate"),
+                                           value: "\(preferences.webRTCBitrateMbps) Mbps")
+                            Slider(value: Binding(get: { Double(preferences.webRTCBitrateMbps) },
+                                                  set: { preferences.webRTCBitrateMbps = Int($0) }),
+                                   in: Double(range.lowerBound)...Double(range.upperBound), step: 1) {
+                                Text(text("目标视频码率", "Target video bitrate"))
+                            }
+                            Text(text("实测码率随画面变化。目标超过链路带宽时，可能出现丢包和画面卡顿。",
+                                      "Actual bitrate varies with the picture. A target above the link capacity can cause packet loss and stutter."))
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
                     Section(text("WebRTC 连接", "WebRTC connection")) {
                         TextField("HTTPS signaling base URL", text: $preferences.signalingURL)

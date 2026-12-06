@@ -8,6 +8,9 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
     var palmRejectionEnabled: Bool = true
     private var inputCaptureEnabled = false
+    /// When enabled, favor the latest Pencil position for the live WebRTC path.
+    /// Wired and wireless transports keep the complete coalesced history.
+    var lowLatencyPencil = false
     /// When enabled, forward the external keyboard's Control modifier with Pencil samples.
     /// Defaults off so existing input behavior is unchanged until the setting is wired on.
     var ctrlPencilMaskEnabled: Bool = false
@@ -313,13 +316,24 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                     cancelForwardedPencil()
                     continue
                 }
+                if lowLatencyPencil && (phaseState == 2 || phaseState == 3) {
+                    // Do not let an estimated Down or prior Move hold the current
+                    // position behind its pressure-correction timer. A later
+                    // estimate may improve pressure, but can no longer improve
+                    // the timeliness of this already-arrived position.
+                    forwardQueuedPressure(now: now, flush: true)
+                }
                 if phaseState == 1 {
                     forwardQueuedPressure(now: now, flush: true)
                     cancelForwardedPencil()
                     pressureBuffer.reset()
                 }
 
-                let coalesced = event?.coalescedTouches(for: touch) ?? []
+                // Reliable ordered WebRTC input must not replay an old Pencil
+                // path after a scheduling burst. The current UITouch is the newest
+                // sample and remains the exact Down/Up endpoint. Legacy transports
+                // retain UIKit's full high-resolution sample history.
+                let coalesced = lowLatencyPencil ? [] : (event?.coalescedTouches(for: touch) ?? [])
                 let samples = coalesced.isEmpty ? [touch] : coalesced
                 if phaseState == 3 {
                     activePencilTouch = nil
@@ -363,7 +377,8 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                     let updateID = (sampleState != 3 &&
                                     sample.estimatedPropertiesExpectingUpdates.contains(.force))
                         ? sample.estimationUpdateIndex?.intValue : nil
-                    if updateID == nil && pressureBuffer.isEmpty {
+                    if (lowLatencyPencil && sampleState == 2) ||
+                        (updateID == nil && pressureBuffer.isEmpty) {
                         sendPencilContact(ev)
                     } else {
                         pressureBuffer.append(ev, estimationID: updateID, now: now)

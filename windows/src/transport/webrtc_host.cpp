@@ -27,6 +27,21 @@ constexpr size_t kQueueLimit = 256 * 1024;
 constexpr size_t kSdpLimit = 256 * 1024;
 constexpr std::string_view kRoomLabel = "TetherXDR WebRTC room v1";
 constexpr uint8_t kH264PayloadType = 102;
+constexpr uint8_t kPlayoutDelayExtId = 3;
+constexpr auto kPlayoutDelayUri = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
+
+bool SupportsPlayoutDelay(const rtc::Description& answer) {
+    for (int index = 0; index < answer.mediaCount(); ++index) {
+        const auto entry = answer.media(index);
+        const auto media = std::get_if<const rtc::Description::Media*>(&entry);
+        if (!media || (*media)->type() != "video") continue;
+        const auto* extension = (*media)->extMap(kPlayoutDelayExtId);
+        return extension && extension->uri == kPlayoutDelayUri &&
+            extension->direction != rtc::Description::Direction::SendOnly &&
+            extension->direction != rtc::Description::Direction::Inactive;
+    }
+    return false;
+}
 
 bool SupportsH264Level52(const rtc::Description& answer) {
     for (int index = 0; index < answer.mediaCount(); ++index) {
@@ -215,10 +230,11 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
         constexpr uint32_t ssrc = 0x54584452; // per isolated PeerConnection
         rtc::Description::Video media("video", rtc::Description::Direction::SendOnly);
         media.addH264Codec(kH264PayloadType, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e034");
+        media.addExtMap({kPlayoutDelayExtId, kPlayoutDelayUri});
         media.addSSRC(ssrc, "TetherXDR", "tetherxdr", "display");
         video = peer->addTrack(media);
-        auto rtp = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "TetherXDR", kH264PayloadType,
-                                                                 rtc::H264RtpPacketizer::ClockRate);
+        rtp = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "TetherXDR", kH264PayloadType,
+                                                            rtc::H264RtpPacketizer::ClockRate);
         auto packetizer = std::make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, rtp, 1100);
         packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(rtp));
         packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>());
@@ -265,6 +281,7 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
 
     std::shared_ptr<rtc::PeerConnection> peer;
     std::shared_ptr<rtc::Track> video;
+    std::shared_ptr<rtc::RtpPacketizationConfig> rtp;
     std::shared_ptr<rtc::DataChannel> control;
     std::atomic<bool> closed{false};
     std::atomic<bool> closing{false};
@@ -466,6 +483,7 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
             if (!answer || stop.stop_requested()) continue;
             rtc::Description remote(*answer, rtc::Description::Type::Answer);
             impl->high_rate_video = SupportsH264Level52(remote);
+            const bool supportsPlayoutDelay = SupportsPlayoutDelay(remote);
             TXDR_LOG_INFO(impl->high_rate_video ? "WebRTC H.264 Level 5.2 negotiated."
                                                : "WebRTC peer uses the legacy H.264 profile.");
             impl->peer->setRemoteDescription(std::move(remote));
@@ -476,9 +494,17 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
                 TXDR_LOG_WARN("WebRTC did not establish a control channel.");
                 continue;
             }
-            if (config.relay_only && session->Type() != ActiveTransport::WebRtcRelay) {
+            const auto path = session->Type();
+            if (config.relay_only && path != ActiveTransport::WebRtcRelay) {
                 TXDR_LOG_WARN("WebRTC TURN-only test refused an ICE path without a relay candidate.");
                 continue;
+            }
+            if (supportsPlayoutDelay && path == ActiveTransport::WebRtcDirect) {
+                // The RTP extension uses 10 ms units. Retain some tolerance for jitter.
+                impl->rtp->playoutDelayMin = 0;
+                impl->rtp->playoutDelayMax = 3;
+                impl->rtp->playoutDelayId = kPlayoutDelayExtId;
+                TXDR_LOG_INFO("WebRTC direct video negotiated a 0-30 ms playout delay hint.");
             }
             {
                 std::lock_guard lock(pending_mu_);

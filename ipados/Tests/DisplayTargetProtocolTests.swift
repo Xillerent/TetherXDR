@@ -12,6 +12,10 @@ struct DisplayTargetProtocolTests {
                      webRTCHello.readLE(UInt16.self, at: 82) == 720 &&
                      webRTCHello.readLE(UInt16.self, at: 84) == 30 &&
                      webRTCHello.readLE(UInt16.self, at: 86) == 1)
+        let customWebRTC = hello.encode(webRTCQuality: .init(width: 1280, height: 720, fps: 30,
+                                                             colorQuality: 1, targetBitrateMbps: 20))
+        precondition(customWebRTC.count == 90 && customWebRTC.prefix(88) == webRTCHello &&
+                     customWebRTC.readLE(UInt16.self, at: 88) == 20)
 
         let id = #"\\.\DISPLAY1"#
         var target = Data()

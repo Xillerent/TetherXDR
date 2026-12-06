@@ -25,6 +25,8 @@ constexpr uint32_t kWebRtcDirectKbps = 8000;
 constexpr uint32_t kWebRtcHighRateDirectKbps = 6500;
 constexpr uint32_t kWebRtcDetailDirectKbps = 11000;
 constexpr uint32_t kWebRtcHighRateDetailDirectKbps = 8500;
+constexpr uint32_t kWebRtcMaxColorDirectKbps = 14000;
+constexpr uint32_t kWebRtcHighRateMaxColorDirectKbps = 11000;
 constexpr uint32_t kWebRtcRelayKbps = 450;
 constexpr uint32_t kWebRtcBoundRelayKbps = 2500;
 constexpr uint32_t kH264Level52MacroblocksPerSecond = 2073600;
@@ -34,10 +36,14 @@ tetherxdr::WebRtcQualityPayload ReadWebRtcQuality(const std::vector<uint8_t>& he
     tetherxdr::WebRtcQualityPayload quality{};
     constexpr auto helloSize = sizeof(tetherxdr::HelloReqPayload);
     constexpr auto legacyQualitySize = offsetof(tetherxdr::WebRtcQualityPayload, color_quality);
+    constexpr auto colorQualitySize = offsetof(tetherxdr::WebRtcQualityPayload, target_bitrate_mbps);
     if (hello.size() < helloSize + legacyQualitySize) return quality;
-    const auto qualitySize = hello.size() >= helloSize + sizeof(quality) ? sizeof(quality) : legacyQualitySize;
+    const auto tailSize = hello.size() - helloSize;
+    const auto qualitySize = tailSize >= sizeof(quality) ? sizeof(quality)
+        : tailSize >= colorQualitySize ? colorQualitySize : legacyQualitySize;
     std::memcpy(&quality, hello.data() + helloSize, qualitySize);
-    if (quality.color_quality != 1) quality.color_quality = 0;
+    if (quality.target_bitrate_mbps > 40) quality.target_bitrate_mbps = 0;
+    if (quality.color_quality > 2) quality.color_quality = 0;
     if (quality.width == UINT16_MAX && quality.height == UINT16_MAX) {
         quality.width = device.native_width & ~1u;
         quality.height = device.native_height & ~1u;
@@ -887,14 +893,15 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
     input_target_ready_.store(transport_.IsConnected());
 
     bool dual444 = (cfg.chroma_mode == ChromaMode::DualHw444BaseY);
-    if (!capture_.Initialize(capture_monitor_.device_name, outputWidth, outputHeight, dual444, cfg.color_space, sdrH264)) {
+    if (!capture_.Initialize(capture_monitor_.device_name, outputWidth, outputHeight, dual444, cfg.color_space,
+                             sdrH264, sdrH264 && cfg.web_rtc_color_quality >= 2)) {
         TXDR_LOG_ERR("DxgiCapture::Initialize failed.");
         return SetupResult::Capture;
     }
 
     const bool fastWirelessPreset = cfg.wireless_session && !sdrH264 && cfg.refresh_hz >= 90;
     if (!encoder_.Initialize(capture_.GetDevice(), outputWidth, outputHeight, cfg.refresh_hz,
-                             bitrateKbps, dual444, sdrH264, fastWirelessPreset, cfg.web_rtc_color_detail)) {
+                             bitrateKbps, dual444, sdrH264, fastWirelessPreset, cfg.web_rtc_color_quality)) {
         TXDR_LOG_ERR("NVENC initialization failed: " + encoder_.LastError());
         capture_.Shutdown();
         return SetupResult::Encoder;
@@ -1227,7 +1234,7 @@ void TetherEngine::MainLoop() {
                     streamConfig.height = quality.height;
                 }
                 if (quality.fps != 0) streamConfig.refresh_hz = quality.fps;
-                streamConfig.web_rtc_color_detail = quality.color_quality == 1;
+                streamConfig.web_rtc_color_quality = static_cast<uint8_t>(quality.color_quality);
                 const bool highRate = transport_.SupportsHighRateWebRtcVideo();
                 if (!highRate) {
                     if (streamConfig.width > 1920 || streamConfig.height > 1080) {
@@ -1245,23 +1252,30 @@ void TetherEngine::MainLoop() {
                 streamBitrateKbps = direct ? kWebRtcDirectKbps : boundRelay ? kWebRtcBoundRelayKbps : kWebRtcRelayKbps;
                 if (direct) {
                     const uint32_t pixelsPerSecond = uint32_t(streamConfig.width) * streamConfig.height * streamConfig.refresh_hz;
-                    const uint32_t nominalKbps = streamConfig.web_rtc_color_detail
-                        ? kWebRtcDetailDirectKbps : kWebRtcDirectKbps;
+                    const bool maxColor = streamConfig.web_rtc_color_quality == 2;
+                    const bool detail = streamConfig.web_rtc_color_quality != 0;
+                    const uint32_t nominalKbps = maxColor ? kWebRtcMaxColorDirectKbps
+                        : detail ? kWebRtcDetailDirectKbps : kWebRtcDirectKbps;
                     const auto scaledKbps = static_cast<uint32_t>(
                         uint64_t(nominalKbps) * pixelsPerSecond / (1920u * 1080u * 60u));
-                    const uint32_t highRefreshKbps = streamConfig.web_rtc_color_detail
-                        ? kWebRtcHighRateDetailDirectKbps : kWebRtcHighRateDirectKbps;
+                    const uint32_t highRefreshKbps = maxColor ? kWebRtcHighRateMaxColorDirectKbps
+                        : detail ? kWebRtcHighRateDetailDirectKbps : kWebRtcHighRateDirectKbps;
                     const auto budgetKbps = streamConfig.refresh_hz > 60 ? highRefreshKbps : nominalKbps;
                     streamBitrateKbps = std::clamp(scaledKbps, 1000u, budgetKbps);
+                }
+                if (quality.target_bitrate_mbps != 0) {
+                    streamBitrateKbps = quality.target_bitrate_mbps * 1000u;
                 }
                 streamConfig.codec = VideoCodec::H264;
                 streamConfig.chroma_mode = ChromaMode::Yuv420;
                 streamConfig.color_space = ColorSpace::SrgbRec709;
                 streamConfig.mirror_mode = false;
                 streamConfig.audio_enabled = false;
-                TXDR_LOG_INFO(std::string("WebRTC color profile: ") +
-                              (streamConfig.web_rtc_color_detail ? "Detail" : "Balanced") +
-                              ", target video bitrate " + std::to_string(streamBitrateKbps) + " kb/s.");
+                const char* colorProfileName = streamConfig.web_rtc_color_quality >= 2 ? "Max detail" :
+                    streamConfig.web_rtc_color_quality == 1 ? "Detail" : "Balanced";
+                TXDR_LOG_INFO(std::string("WebRTC color profile: ") + colorProfileName +
+                              ", target video bitrate " + std::to_string(streamBitrateKbps) + " kb/s" +
+                              (quality.target_bitrate_mbps != 0 ? " (custom)." : " (auto)."));
             }
             const auto& cfg = streamConfig;
             const uint16_t targetFps = std::max<uint16_t>(1, cfg.refresh_hz);

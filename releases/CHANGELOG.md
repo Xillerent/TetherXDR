@@ -2,6 +2,11 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.42 · Build 44 · 2026-12-06
+
+- WebRTC 的 Metal 视图按协商刷新率使用自己的绘制节拍，并用两个 drawable 轮换以缩短呈现队列。
+- 增加 Windows 实机追踪中的采集帧年龄与 WebRTC 输入处理耗时，以及 iPad 解码帧回调至 Metal 呈现的耗时。
+
 ## v0.1.0-alpha.41 · Build 43 · 2026-12-06
 
 - iPad 为零时间戳的视频帧生成可区分的 Metal 呈现时间戳。支持此修复的客户端在 WebRTC 直连时可以采用 0–30 ms 的播放缓冲提示。

@@ -45,23 +45,26 @@ private final class RTCMTLDrawablePresentationProxy: NSObject, MTKViewDelegate {
     private let lock = NSLock()
     private var generation: UInt64 = 0
     private var receivedFrameSequence: UInt64 = 0
+    private var receivedFrameTime: CFTimeInterval = 0
     private var observedFrameSequence: UInt64 = 0
     private var isVisible = false
-    private var onPresented: ((UInt64) -> Void)?
+    private var onPresented: ((UInt64, UInt32?) -> Void)?
 
-    func activate(generation: UInt64, onPresented: @escaping (UInt64) -> Void) {
+    func activate(generation: UInt64, onPresented: @escaping (UInt64, UInt32?) -> Void) {
         lock.lock()
         self.generation = generation
         receivedFrameSequence = 0
+        receivedFrameTime = 0
         observedFrameSequence = 0
         self.onPresented = onPresented
         lock.unlock()
     }
 
-    func didReceiveFrame(sequence: UInt64, generation: UInt64) {
+    func didReceiveFrame(sequence: UInt64, receivedAt: CFTimeInterval, generation: UInt64) {
         lock.lock()
         if self.generation == generation {
             receivedFrameSequence = sequence
+            receivedFrameTime = receivedAt
         }
         lock.unlock()
     }
@@ -89,18 +92,21 @@ private final class RTCMTLDrawablePresentationProxy: NSObject, MTKViewDelegate {
             lock.lock()
             let stillCurrent = generation == token && isVisible &&
                 view.window != nil && onPresented != nil
+            let receivedAt = receivedFrameTime
             if stillCurrent { observedFrameSequence = receivedFrameSequence }
             lock.unlock()
             guard stillCurrent else {
                 forwarder?.draw(in: view)
                 return
             }
-            drawable.addPresentedHandler { [weak self] _ in
+            drawable.addPresentedHandler { [weak self] presented in
                 guard let self else { return }
                 self.lock.lock()
                 let callback = self.generation == token ? self.onPresented : nil
                 self.lock.unlock()
-                callback?(token)
+                let elapsed = presented.presentedTime - receivedAt
+                let micros = elapsed >= 0 && elapsed < 2 ? UInt32(elapsed * 1_000_000) : nil
+                callback?(token, micros)
             }
         }
         forwarder?.draw(in: view)
@@ -185,6 +191,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var presentedFramesInWindow: Int = 0
     private var webRTCFramesInWindow: Int = 0
     private var webRTCObservedPresentation = false
+    private var webRTCPresentationUsInWindow: UInt64 = 0
+    private var webRTCPresentationSamplesInWindow: UInt64 = 0
     private var decodedFramesInWindow: Int = 0
     private var submittedFramesInWindow: Int = 0
     private var queueWaitUsInWindow: UInt64 = 0
@@ -1208,6 +1216,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         statsLock.lock()
         presentedFramesInWindow = 0
         webRTCFramesInWindow = 0
+        webRTCPresentationUsInWindow = 0
+        webRTCPresentationSamplesInWindow = 0
         decodedFramesInWindow = 0
         submittedFramesInWindow = 0
         queueWaitUsInWindow = 0
@@ -1512,6 +1522,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 }
                 let renderer = CountingRTCVideoRenderer(target: self.webRTCVideoView) { [weak self] in
                     guard let self else { return }
+                    let receivedAt = CACurrentMediaTime()
                     self.statsLock.lock()
                     guard self.webRTCPresentationGeneration == presentationGeneration else {
                         self.statsLock.unlock()
@@ -1520,17 +1531,22 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     self.webRTCFramesInWindow += 1
                     self.webRTCReceivedFrameSequence &+= 1
                     let receivedSequence = self.webRTCReceivedFrameSequence
-                    self.lastVideoFrameTime = CACurrentMediaTime()
+                    self.lastVideoFrameTime = receivedAt
                     self.statsLock.unlock()
-                    self.webRTCDrawableProxy?.didReceiveFrame(sequence: receivedSequence, generation: presentationGeneration)
+                    self.webRTCDrawableProxy?.didReceiveFrame(sequence: receivedSequence, receivedAt: receivedAt,
+                                                              generation: presentationGeneration)
                 }
                 self.webRTCVideoRenderer = renderer
-                self.webRTCDrawableProxy?.activate(generation: presentationGeneration) { [weak self] token in
+                self.webRTCDrawableProxy?.activate(generation: presentationGeneration) { [weak self] token, micros in
                     guard let self else { return }
                     self.statsLock.lock()
                     if self.webRTCPresentationGeneration == token {
                         self.presentedFramesInWindow += 1
                         self.webRTCObservedPresentation = true
+                        if let micros {
+                            self.webRTCPresentationUsInWindow += UInt64(micros)
+                            self.webRTCPresentationSamplesInWindow += 1
+                        }
                     }
                     self.statsLock.unlock()
                 }
@@ -1572,8 +1588,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let proxy = RTCMTLDrawablePresentationProxy()
         proxy.forwarder = forwarder
         metalView.delegate = proxy
-        // Use the same negotiated CADisplayLink as the wired renderer.
-        // RTCMTLVideoView uses the MTKView pause state to gate frame reception.
+        // RTCMTLVideoView receives frames and draws on the MTKView's own cadence.
+        // Keep one frame available to draw while the previous frame is on screen.
+        (metalView.layer as? CAMetalLayer)?.maximumDrawableCount = 2
         metalView.isPaused = false
         webRTCDrawableProxy = proxy
     }
@@ -1594,11 +1611,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         statsLock.lock()
         vsyncCallbacksInWindow += 1
         statsLock.unlock()
-        if connectionPreferences.webRTC, let webRTCMetalView, webRTCDrawableProxy != nil,
-           !webRTCVideoView.isHidden {
-            webRTCMetalView.draw()
-            return
-        }
+        guard !connectionPreferences.webRTC else { return }
         renderer?.renderOnVSync(screen: view.window?.screen ?? UIScreen.main)
     }
 
@@ -1631,7 +1644,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             self.submittedFramesInWindow = 0
             self.vsyncCallbacksInWindow = 0
             self.lastHudSampleTime = now
-            let renderUs = self.lastRenderUs
+            let renderUs = isWebRTC
+                ? UInt32(clamping: self.webRTCPresentationUsInWindow / max(1, self.webRTCPresentationSamplesInWindow))
+                : self.lastRenderUs
+            self.webRTCPresentationUsInWindow = 0
+            self.webRTCPresentationSamplesInWindow = 0
             let pixelFormat = self.lastPixelFormat
             let decodeUs = self.lastDecodeUs
             let transferUs = self.lastTransferUs

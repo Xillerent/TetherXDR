@@ -70,8 +70,11 @@ public:
         }
     }
 
-    int Acquire(uint32_t timeoutMs, ID3D11Texture2D** texture) {
+    int Acquire(uint32_t timeoutMs, ID3D11Texture2D** texture, uint32_t* sourceFrameAgeUs,
+                bool* sourceFrameAgeValid) {
         try {
+            if (sourceFrameAgeUs) *sourceFrameAgeUs = 0;
+            if (sourceFrameAgeValid) *sourceFrameAgeValid = false;
             frame_ = nullptr;
             auto next = pool_.TryGetNextFrame();
             if (!next && WaitForSingleObject(signal_->event.get(), timeoutMs) == WAIT_OBJECT_0)
@@ -83,6 +86,19 @@ public:
                 next = pool_.TryGetNextFrame();
                 if (!next) break;
                 frame_ = next;
+            }
+            if (sourceFrameAgeUs) {
+                // SystemRelativeTime is the compositor's QPC timestamp, represented
+                // as a WinRT TimeSpan in 100 ns ticks. MonotonicClock uses QPC too.
+                const auto timestamp = frame_.SystemRelativeTime().count();
+                if (timestamp > 0) {
+                    const uint64_t frameQpcUs = static_cast<uint64_t>(timestamp) / 10;
+                    const uint64_t nowUs = MonotonicClock::NowMicros();
+                    if (frameQpcUs <= nowUs && nowUs - frameQpcUs <= UINT32_MAX) {
+                        *sourceFrameAgeUs = static_cast<uint32_t>(nowUs - frameQpcUs);
+                        if (sourceFrameAgeValid) *sourceFrameAgeValid = true;
+                    }
+                }
             }
             const auto content = frame_.ContentSize();
             if (content.Width != size_.Width || content.Height != size_.Height) return -1;
@@ -705,8 +721,11 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
     ComPtr<ID3D11Texture2D> srcTex;
     HRESULT hr = S_OK;
     bool pointerChanged = false;
+    uint32_t sourceFrameAgeUs = 0;
+    bool sourceFrameAgeValid = false;
     if (graphics_capture_) {
-        const int status = graphics_capture_->Acquire(timeoutMs, &srcTex);
+        const int status = graphics_capture_->Acquire(timeoutMs, &srcTex, &sourceFrameAgeUs,
+                                                      &sourceFrameAgeValid);
         if (status <= 0) return status;
     } else {
         if (!duplication_) return -1;
@@ -845,6 +864,10 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
     outFrame.capture_us = static_cast<uint32_t>(t1 - t0);
     outFrame.convert_us = static_cast<uint32_t>(t2 - t1);
     outFrame.capture_qpc_us = t0;
+    if (graphics_capture_ && sourceFrameAgeValid) {
+        outFrame.source_frame_age_us = sourceFrameAgeUs;
+        outFrame.source_frame_age_valid = true;
+    }
     return 1;
 }
 

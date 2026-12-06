@@ -30,6 +30,14 @@ constexpr uint8_t kH264PayloadType = 102;
 constexpr uint8_t kPlayoutDelayExtId = 3;
 constexpr auto kPlayoutDelayUri = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay";
 
+bool InputTraceEnabled() {
+    static const bool enabled = [] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"TETHERXDR_INPUT_TRACE", value, _countof(value)) != 0;
+    }();
+    return enabled;
+}
+
 bool SupportsPlayoutDelay(const rtc::Description& answer) {
     for (int index = 0; index < answer.mediaCount(); ++index) {
         const auto entry = answer.media(index);
@@ -260,6 +268,8 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
     }
 
     void Enqueue(rtc::binary bytes) {
+        const auto enqueuedAt = InputTraceEnabled() ? std::chrono::steady_clock::now()
+                                                    : std::chrono::steady_clock::time_point{};
         std::unique_lock lock(mu);
         if (closed.load()) return;
         if (bytes.size() < sizeof(PacketHeader) || bytes.size() > kMessageLimit ||
@@ -269,7 +279,7 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
             return;
         }
         queued += bytes.size();
-        packets.push_back(std::move(bytes));
+        packets.push_back(QueuedPacket{std::move(bytes), enqueuedAt});
         cv.notify_one();
     }
 
@@ -290,7 +300,11 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
     bool high_rate_video = false; // Written before the session is published.
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<rtc::binary> packets;
+    struct QueuedPacket {
+        rtc::binary bytes;
+        std::chrono::steady_clock::time_point enqueued_at;
+    };
+    std::deque<QueuedPacket> packets;
     size_t queued = 0;
     uint64_t first_capture = 0; // protected by WiredTransport's send lock
 };
@@ -303,15 +317,20 @@ void WebRtcSession::Close() {
     if (!impl_->closing.exchange(true)) impl_->peer->close();
 }
 
-bool WebRtcSession::Receive(PacketHeader& header, std::vector<uint8_t>& payload) {
+bool WebRtcSession::Receive(PacketHeader& header, std::vector<uint8_t>& payload, uint64_t* queue_wait_us) {
     auto& s = *impl_;
     std::unique_lock lock(s.mu);
     s.cv.wait(lock, [&] { return s.closed.load() || !s.packets.empty(); });
     if (s.closed.load()) return false;
-    auto bytes = std::move(s.packets.front());
+    auto packet = std::move(s.packets.front());
     s.packets.pop_front();
-    s.queued -= bytes.size();
+    s.queued -= packet.bytes.size();
     lock.unlock();
+    if (queue_wait_us) {
+        const auto elapsed = std::chrono::steady_clock::now() - packet.enqueued_at;
+        *queue_wait_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+    }
+    auto& bytes = packet.bytes;
     std::memcpy(&header, bytes.data(), sizeof(header));
     if (header.magic != kProtocolMagic || header.version != kProtocolVersion ||
         header.payload_size != bytes.size() - sizeof(header)) return false;

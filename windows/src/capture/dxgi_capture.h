@@ -23,6 +23,8 @@ struct CapturedGpuFrame {
     uint32_t capture_us = 0;
     uint32_t convert_us = 0;
     uint64_t capture_qpc_us = 0;
+    uint32_t source_frame_age_us = 0;
+    bool source_frame_age_valid = false;
 };
 
 class DxgiCapture {

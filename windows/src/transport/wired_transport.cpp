@@ -8,6 +8,7 @@
 #include <iphlpapi.h>
 #include <mstcpip.h>
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cstring>
 
@@ -477,10 +478,47 @@ bool WiredTransport::ConsumeWebRtcKeyframeRequest() {
 
 #ifdef TETHERXDR_ENABLE_WEBRTC
 void WiredTransport::ReceiveWebRtc(const std::shared_ptr<WebRtcSession>& session) {
+    static const bool traceInput = [] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"TETHERXDR_INPUT_TRACE", value, _countof(value)) != 0;
+    }();
     PacketHeader header{};
     std::vector<uint8_t> payload;
-    while (connected_.load() && session->Receive(header, payload)) {
-        if (on_packet_) on_packet_(header, payload);
+    auto reportStart = std::chrono::steady_clock::now();
+    uint64_t inputPackets = 0;
+    uint64_t queueWaitTotalUs = 0;
+    uint64_t queueWaitMaxUs = 0;
+    uint64_t dispatchTotalUs = 0;
+    uint64_t dispatchMaxUs = 0;
+    while (connected_.load()) {
+        uint64_t queueWaitUs = 0;
+        if (!session->Receive(header, payload, traceInput ? &queueWaitUs : nullptr)) break;
+        if (on_packet_) {
+            const bool inputPacket = header.type == static_cast<uint16_t>(PacketType::InputPen) ||
+                                     header.type == static_cast<uint16_t>(PacketType::InputTouch);
+            const auto dispatchStart = traceInput && inputPacket ? std::chrono::steady_clock::now()
+                                                                  : std::chrono::steady_clock::time_point{};
+            on_packet_(header, payload);
+            if (traceInput && inputPacket) {
+                const auto dispatchUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - dispatchStart).count());
+                ++inputPackets;
+                queueWaitTotalUs += queueWaitUs;
+                queueWaitMaxUs = std::max(queueWaitMaxUs, queueWaitUs);
+                dispatchTotalUs += dispatchUs;
+                dispatchMaxUs = std::max(dispatchMaxUs, dispatchUs);
+                const auto now = std::chrono::steady_clock::now();
+                if (now - reportStart >= std::chrono::seconds(1)) {
+                    TXDR_LOG_INFO("[input-latency] WebRTC pen/touch count=" + std::to_string(inputPackets) +
+                                  " queue_avg_ms=" + std::to_string(static_cast<double>(queueWaitTotalUs) / inputPackets / 1000.0) +
+                                  " queue_max_ms=" + std::to_string(static_cast<double>(queueWaitMaxUs) / 1000.0) +
+                                  " dispatch_avg_ms=" + std::to_string(static_cast<double>(dispatchTotalUs) / inputPackets / 1000.0) +
+                                  " dispatch_max_ms=" + std::to_string(static_cast<double>(dispatchMaxUs) / 1000.0));
+                    reportStart = now;
+                    inputPackets = queueWaitTotalUs = queueWaitMaxUs = dispatchTotalUs = dispatchMaxUs = 0;
+                }
+            }
+        }
     }
     const bool trigger = connected_.exchange(false);
     session->Close();

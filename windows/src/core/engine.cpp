@@ -1024,6 +1024,7 @@ void TetherEngine::MainLoop() {
     uint64_t framesWindow = 0, encodeUsWindow = 0, sendUsWindow = 0;
     uint64_t captureCallsWindow = 0, captureFreshWindow = 0, captureTimeoutWindow = 0;
     uint64_t captureAcquireUsWindow = 0, captureAcquireUsMax = 0;
+    uint64_t sourceFrameAgeUsWindow = 0, sourceFrameAgeUsMax = 0, sourceFrameAgeSamplesWindow = 0;
     uint64_t lateWakeUsWindow = 0, lateWakeUsMax = 0, skippedSlotsWindow = 0;
     uint64_t monitorRefreshUsWindow = 0, monitorRefreshUsMax = 0;
     uint64_t monitorRefreshCallsWindow = 0, monitorFallbacksWindow = 0;
@@ -1604,6 +1605,10 @@ void TetherEngine::MainLoop() {
                         " capture_calls=" + std::to_string(captureCallsWindow) +
                         " capture_fresh=" + std::to_string(captureFreshWindow) +
                         " capture_timeout=" + std::to_string(captureTimeoutWindow) +
+                        " source_frame_age_samples=" + std::to_string(sourceFrameAgeSamplesWindow) +
+                        " source_frame_age_avg_ms=" + std::to_string(sourceFrameAgeSamplesWindow
+                            ? static_cast<double>(sourceFrameAgeUsWindow) / sourceFrameAgeSamplesWindow / 1000.0 : 0.0) +
+                        " source_frame_age_max_ms=" + std::to_string(static_cast<double>(sourceFrameAgeUsMax) / 1000.0) +
                         " acquire_avg_ms=" + std::to_string(captureCallsWindow
                             ? static_cast<double>(captureAcquireUsWindow) / captureCallsWindow / 1000.0 : 0.0) +
                         " acquire_max_ms=" + std::to_string(static_cast<double>(captureAcquireUsMax) / 1000.0) +
@@ -1628,6 +1633,7 @@ void TetherEngine::MainLoop() {
             bytesWindow = framesWindow = encodeUsWindow = sendUsWindow = 0;
             captureCallsWindow = captureFreshWindow = captureTimeoutWindow = 0;
             captureAcquireUsWindow = captureAcquireUsMax = 0;
+            sourceFrameAgeUsWindow = sourceFrameAgeUsMax = sourceFrameAgeSamplesWindow = 0;
             lateWakeUsWindow = lateWakeUsMax = skippedSlotsWindow = 0;
             monitorRefreshUsWindow = monitorRefreshUsMax = monitorRefreshCallsWindow = monitorFallbacksWindow = 0;
             bwWindowStartUs = nowUs;
@@ -1669,8 +1675,16 @@ void TetherEngine::MainLoop() {
         const uint64_t acquireDurationUs = MonotonicClock::NowMicros() - acquireStartUs;
         captureAcquireUsWindow += acquireDurationUs;
         captureAcquireUsMax = std::max(captureAcquireUsMax, acquireDurationUs);
-        if (capStatus > 0) ++captureFreshWindow;
-        else if (capStatus == 0) ++captureTimeoutWindow;
+        if (capStatus > 0) {
+            ++captureFreshWindow;
+            if (gpuFrame.source_frame_age_valid) {
+                sourceFrameAgeUsWindow += gpuFrame.source_frame_age_us;
+                sourceFrameAgeUsMax = std::max<uint64_t>(sourceFrameAgeUsMax, gpuFrame.source_frame_age_us);
+                ++sourceFrameAgeSamplesWindow;
+            }
+        } else if (capStatus == 0) {
+            ++captureTimeoutWindow;
+        }
         if (capStatus < 0) {
             TXDR_LOG_WARN("DXGI Desktop Duplication lost (resolution/UAC/desktop switch) -> reinitializing capture.");
             Sleep(150);

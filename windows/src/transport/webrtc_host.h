@@ -13,7 +13,7 @@ namespace tetherxdr {
 class WebRtcSession {
 public:
     ~WebRtcSession();
-    bool Receive(PacketHeader& header, std::vector<uint8_t>& payload);
+    bool Receive(PacketHeader& header, std::vector<uint8_t>& payload, uint64_t* queue_wait_us = nullptr);
     bool Send(const PacketHeader& header, const void* payload);
     bool SendVideo(const VideoFrameMeta& meta, const uint8_t* data, size_t size);
     bool ConsumeKeyframeRequest();

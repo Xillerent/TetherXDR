@@ -18,6 +18,8 @@ final class PencilCursorView: UIView {
         super.init(frame: frame)
         isUserInteractionEnabled = false
         isAccessibilityElement = false
+        isOpaque = false
+        backgroundColor = .clear
         clipsToBounds = true
         ring.bounds = CGRect(x: 0, y: 0, width: 16, height: 16)
         ring.isHidden = true
@@ -40,8 +42,8 @@ final class PencilCursorView: UIView {
         updatePosition()
     }
 
-    func update(point: CGPoint, inContact: Bool) {
-        sample = (point, inContact)
+    func update(point: CGPoint, inContact: Bool, from sourceView: UIView) {
+        sample = (sourceView.convert(point, to: self), inContact)
         updatePosition()
     }
 

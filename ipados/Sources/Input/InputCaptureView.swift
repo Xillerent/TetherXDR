@@ -25,11 +25,13 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     var shouldForwardMouseAt: ((CGPoint) -> Bool)?
     private(set) var mouseInputEnabled = false
     var pencilCursorSettings: PencilCursorSettings {
-        get { pencilCursor.settings }
-        set { pencilCursor.settings = newValue }
+        get { pencilCursorOverlay.settings }
+        set { pencilCursorOverlay.settings = newValue }
     }
 
-    private let pencilCursor = PencilCursorView(frame: .zero)
+    // The display controller hosts this above the sibling WebRTC video view.
+    // Keeping it inside this view would put it behind WebRTC's noninteractive overlay.
+    let pencilCursorOverlay = PencilCursorView(frame: .zero)
     private lazy var pencilHover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
     private lazy var mouseHover = UIHoverGestureRecognizer(target: self, action: #selector(handleMouseHover(_:)))
     private var activeMouseTouches = Set<ObjectIdentifier>()
@@ -77,10 +79,6 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         mouseHover.delaysTouchesBegan = false
         mouseHover.delaysTouchesEnded = false
         addGestureRecognizer(mouseHover)
-        pencilCursor.frame = bounds
-        pencilCursor.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        addSubview(pencilCursor)
-
         // Apple Pencil Pro Squeeze & Double-Tap interaction
         let pencilInteraction = UIPencilInteraction()
         pencilInteraction.delegate = self
@@ -113,7 +111,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             }
         } else {
             releaseMouseButtons()
-            pencilCursor.reset()
+            pencilCursorOverlay.reset()
             activePencilTouch = nil
             pendingHover = nil
             discardQueuedPressure()
@@ -197,13 +195,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         // The touch stream owns the stroke until its actual end/cancel.
         guard inputCaptureEnabled, activePencilTouch == nil else { return }
         let loc = recognizer.location(in: self)
-        let hovering = (recognizer.state == .began || recognizer.state == .changed) && bounds.contains(loc)
-        if hovering {
-            pencilCursor.update(point: loc, inContact: false)
-            lastPencilTime = CACurrentMediaTime()
-        } else {
-            pencilCursor.reset()
-        }
+        let hovering = updatePencilHoverCursor(state: recognizer.state, point: loc)
         let norm = normalize(point: loc)
         let alt = Float(recognizer.altitudeAngle)
         let azVec = recognizer.azimuthUnitVector(in: self)
@@ -226,6 +218,19 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         )
         pendingHover = ev
         forwardPendingHover()
+    }
+
+    @discardableResult
+    func updatePencilHoverCursor(state: UIGestureRecognizer.State, point: CGPoint) -> Bool {
+        guard inputCaptureEnabled, activePencilTouch == nil else { return false }
+        let hovering = (state == .began || state == .changed) && bounds.contains(point)
+        if hovering {
+            pencilCursorOverlay.update(point: point, inContact: false, from: self)
+            lastPencilTime = CACurrentMediaTime()
+        } else {
+            pencilCursorOverlay.reset()
+        }
+        return hovering
     }
 
     private func forwardPendingHover() {
@@ -395,7 +400,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
                 if phaseState == 4 {
                     activePencilTouch = nil
-                    pencilCursor.reset()
+                    pencilCursorOverlay.reset()
                     discardQueuedPressure()
                     penInContact = false
                     cancelForwardedPencil()
@@ -422,9 +427,9 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                 let samples = coalesced.isEmpty ? [touch] : coalesced
                 if phaseState == 3 {
                     activePencilTouch = nil
-                    pencilCursor.reset()
+                    pencilCursorOverlay.reset()
                 } else if let latest = samples.last {
-                    pencilCursor.update(point: latest.preciseLocation(in: self), inContact: true)
+                    pencilCursorOverlay.update(point: latest.preciseLocation(in: self), inContact: true, from: self)
                 }
                 let modifiers = pencilModifierBits(for: event, includePressurePercent: true)
                 for (idx, sample) in samples.enumerated() {

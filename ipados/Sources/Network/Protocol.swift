@@ -46,6 +46,7 @@ enum TxdrPacketType: UInt16 {
     case inputText = 0x0038
     case inputTextResult = 0x0039
     case inputMouse = 0x003A
+    case hostCursor = 0x003B
     case clientStats  = 0x0040
     case setupStatus = 0x0052
     case clientBackground = 0x0053
@@ -138,6 +139,7 @@ struct TxdrPacketHeader {
 
 struct TxdrHelloReq {
     static let webRTCImmediatePlayoutCapability: UInt32 = 1 << 6
+    static let webRTCCursorOverlayCapability: UInt32 = 1 << 7
 
     var nativeWidth: UInt16
     var nativeHeight: UInt16
@@ -392,6 +394,23 @@ struct TxdrMouseEvent: Equatable {
         data.appendLE(y.bitPattern)
         data.append(buttons)
         return data
+    }
+}
+
+struct TxdrHostCursor: Equatable {
+    static let size = 13
+    var sequence: UInt32
+    var x: Float
+    var y: Float
+    var shape: UInt8
+
+    init?(data: Data) {
+        guard data.count == Self.size else { return nil }
+        sequence = data.readLE(UInt32.self, at: 0)
+        x = Float(bitPattern: data.readLE(UInt32.self, at: 4))
+        y = Float(bitPattern: data.readLE(UInt32.self, at: 8))
+        shape = data[data.startIndex + 12]
+        guard x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y), shape <= 10 else { return nil }
     }
 }
 

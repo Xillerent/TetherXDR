@@ -9,8 +9,8 @@ options:
 settings:
   base:
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "48"
-    TETHERXDR_RELEASE_VERSION: "0.1.0-alpha.46"
+    CURRENT_PROJECT_VERSION: "49"
+    TETHERXDR_RELEASE_VERSION: "0.1.0-alpha.47"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "2"
     SUPPORTS_MACCATALYST: NO
@@ -47,8 +47,37 @@ targets:
       - sdk: AudioToolbox.framework
       - sdk: UIKit.framework
       - sdk: SwiftUI.framework
+  TetherXDRUIKitRenderingTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Tests/UIKitRendering
+    dependencies:
+      - target: TetherXDR
+      - package: WebRTC
+        product: WebRTC
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tetherxdr.ipad.uikit-rendering-tests
+        PRODUCT_NAME: "$(TARGET_NAME)"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/TetherXDR.app/TetherXDR"
+        BUNDLE_LOADER: "$(TEST_HOST)"
 
 packages:
   WebRTC:
     url: https://github.com/stasel/WebRTC.git
     exactVersion: 158.0.0
+
+schemes:
+  TetherXDRUIKitRenderingTests:
+    build:
+      targets:
+        TetherXDR: [test]
+        TetherXDRUIKitRenderingTests: [test]
+    test:
+      config: Debug
+      targets:
+        - name: TetherXDRUIKitRenderingTests

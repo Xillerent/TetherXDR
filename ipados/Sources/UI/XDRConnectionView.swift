@@ -51,8 +51,12 @@ struct XDRConnectionView: View {
                             .textInputAutocapitalization(.never).autocorrectionDisabled()
                         SecureField("TURN ephemeral password", text: $preferences.turnPassword)
                         Toggle(text("强制 TURN 中继", "Force TURN relay"), isOn: $preferences.forceTurn)
-                        SecureField(text("Windows 配对密钥", "Windows pairing key"), text: $preferences.key)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        readUSBPairing(includeAddress: false)
+                        pairingKeyField
+                        if !WirelessCrypto.isPairingKey(preferences.key) {
+                            Text(text("应用前请输入完整的 64 位 Windows 配对密钥。", "Enter the full 64-character Windows pairing key to apply."))
+                                .foregroundStyle(.secondary)
+                        }
                         Text(text("Windows 必须提供同一配对密钥。优先尝试直连 ICE；强制 TURN 可固定走中继。公开 signaling 地址必须使用 HTTPS。",
                                   "Use the same pairing key as Windows. ICE tries a direct path first; Force TURN pins the route to a relay. Public signaling URLs require HTTPS."))
                             .font(.footnote).foregroundStyle(.secondary)
@@ -61,19 +65,7 @@ struct XDRConnectionView: View {
 
                 if preferences.wireless && !preferences.webRTC {
                     Section(text("连接 Windows", "Connect to Windows")) {
-                        if let requestPairing {
-                            Button(readingPairing ? text("正在读取…", "Reading…") : text("从 USB 读取配对信息", "Read pairing details from USB")) {
-                                readingPairing = true
-                                requestPairing { details in
-                                    readingPairing = false
-                                    guard let details else { pairingFailed = true; return }
-                                    preferences.key = details.key
-                                    preferences.viaRelay = !details.relayAddress.isEmpty
-                                    preferences.address = preferences.viaRelay ? details.relayAddress : details.directAddress
-                                }
-                            }
-                            .disabled(readingPairing)
-                        }
+                        readUSBPairing(includeAddress: true)
                         Picker(text("网络路径", "Network route"), selection: $preferences.viaRelay) {
                             Text(text("直连", "Direct")).tag(false)
                             Text(text("跨网中继", "Internet relay")).tag(true)
@@ -82,13 +74,7 @@ struct XDRConnectionView: View {
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
-                        SecureField(text("Windows 配对密钥", "Windows pairing key"), text: $preferences.key)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .onChange(of: preferences.key) { _, value in
-                                let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                                if value != clean { preferences.key = clean }
-                            }
+                        pairingKeyField
                         Text(preferences.viaRelay
                              ? text("在 Windows 和 iPad 填写同一个可访问的中继地址。", "Enter the same reachable relay address in Windows and on iPad.")
                              : text("同一 Tailscale 网络下，请填 Windows 的 Tailscale IPv4（100.x），不要填局域网 IP。配对密钥仍需从 Windows 获取。", "On the same Tailscale network, enter the Windows Tailscale IPv4 (100.x), not its LAN address. Get the pairing key from Windows."))
@@ -150,6 +136,34 @@ struct XDRConnectionView: View {
             .onAppear {
                 if preferences.profile.fps > fpsLimit { preferences.profile.fps = min(fpsLimit, 60) }
             }
+        }
+    }
+
+    private var pairingKeyField: some View {
+        SecureField(text("Windows 配对密钥", "Windows pairing key"), text: $preferences.key)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .onChange(of: preferences.key) { _, value in
+                let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if value != clean { preferences.key = clean }
+            }
+    }
+
+    @ViewBuilder private func readUSBPairing(includeAddress: Bool) -> some View {
+        if let requestPairing {
+            Button(readingPairing ? text("正在读取…", "Reading…") : text("从 USB 读取配对信息", "Read pairing details from USB")) {
+                readingPairing = true
+                requestPairing { details in
+                    readingPairing = false
+                    guard let details else { pairingFailed = true; return }
+                    preferences.key = details.key
+                    if includeAddress {
+                        preferences.viaRelay = !details.relayAddress.isEmpty
+                        preferences.address = preferences.viaRelay ? details.relayAddress : details.directAddress
+                    }
+                }
+            }
+            .disabled(readingPairing)
         }
     }
 }

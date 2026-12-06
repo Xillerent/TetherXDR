@@ -111,6 +111,21 @@ private:
 };
 
 namespace {
+HMONITOR FindCaptureMonitor(const wchar_t* deviceName) {
+    struct Match { const wchar_t* device; HMONITOR monitor = nullptr; } match{deviceName};
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM context) -> BOOL {
+        auto& match = *reinterpret_cast<Match*>(context);
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        if (GetMonitorInfoW(monitor, &info) && _wcsicmp(info.szDevice, match.device) == 0) {
+            match.monitor = monitor;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&match));
+    return match.monitor;
+}
+
 HRESULT CreateCaptureDevice(IDXGIAdapter* adapter, ID3D11Device** device, ID3D11DeviceContext** context) {
     constexpr D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     constexpr UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
@@ -409,11 +424,16 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
         const auto format = color_space_ == ColorSpace::Bt2020PqHdr10 || highBitDepth
             ? directx::DirectXPixelFormat::R16G16B16A16Float
             : directx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            if (attempt != 0) Sleep(80); // A newly attached indirect monitor can still be enumerating.
-            DXGI_OUTPUT_DESC output{};
-            auto source = std::make_unique<GraphicsCapture>();
-            if (SUCCEEDED(matchedOutput->GetDesc(&output)) && source->Initialize(output.Monitor, device_.Get(), format)) {
+        DXGI_OUTPUT_DESC output{};
+        if (SUCCEEDED(matchedOutput->GetDesc(&output))) {
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                // Indirect outputs are exposed by DXGI before the desktop capture
+                // broker accepts their monitor handles after a topology change.
+                if (attempt != 0) Sleep(160);
+                const auto monitor = FindCaptureMonitor(output.DeviceName);
+                if (!monitor) continue;
+                auto source = std::make_unique<GraphicsCapture>();
+                if (!source->Initialize(monitor, device_.Get(), format)) continue;
                 graphics_capture_ = std::move(source);
                 output_rotation_ = DXGI_MODE_ROTATION_IDENTITY;
                 TXDR_LOG_INFO("Windows Graphics Capture delivers cross-adapter frames directly to the encoding GPU.");

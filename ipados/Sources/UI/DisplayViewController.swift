@@ -918,8 +918,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.startSelectedConnection(rebindWired: true)
             } else if next.wireless && previous.profile != next.profile {
                 self.server.updateWirelessProfile(next.profile)
-            } else if !next.wireless && !self.telemetry.connected {
-                self.server.startListening(rebind: true)
+            } else if !self.telemetry.connected {
+                self.startSelectedConnection(rebindWired: true)
             }
             self.refreshLocalizedTexts()
             self.dismiss(animated: true)

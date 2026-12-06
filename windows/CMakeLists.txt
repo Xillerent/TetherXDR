@@ -180,6 +180,7 @@ add_custom_target(tetherxdr_assets
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../docs" "$<TARGET_FILE_DIR:TetherXDR>/docs"
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:TetherXDR>/relay"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/../relay/relay.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../relay/webrtc_signaling.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/../relay/README.md" "$<TARGET_FILE_DIR:TetherXDR>/relay"
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:TetherXDR>/vdd"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/vdd/install_vdd.ps1"

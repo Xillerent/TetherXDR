@@ -7,6 +7,7 @@
 - Windows 支持用核显渲染虚拟扩展屏，用 NVIDIA 显卡编码。遇到虚拟屏激活后主屏掉帧的设备，可将 MttVDD 渲染适配器改为核显。
 - 跨显卡连接优先由 Windows Graphics Capture 直接向编码显卡交付画面。该方式不可用时，Windows 通过桌面复制回退到跨显卡复制，并尽量只复制变化区域。
 - 在 RTX 4080 Laptop GPU 和 Intel UHD Graphics 的测试机上，USB 扩展屏以 2420×1668 双流 4:4:4 工作。全屏动效压测期间，iPad 实际呈现多数约 114–120 FPS，主屏恢复到连接前的帧率。
+- iPad 的 WebRTC 设置可直接经 USB 读取配对密钥。若连接尚未建立，再次应用设置会重试当前连接模式。
 
 ## v0.1.0-alpha.32 · Build 34 · 2026-12-05
 

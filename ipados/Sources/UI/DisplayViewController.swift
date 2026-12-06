@@ -48,6 +48,7 @@ private final class RTCMTLDrawablePresentationProxy: NSObject, MTKViewDelegate {
     private var receivedFrameTime: CFTimeInterval = 0
     private var observedFrameSequence: UInt64 = 0
     private var isVisible = false
+    private var drawingFromDisplayLink = false
     private var onPresented: ((UInt64, UInt32?) -> Void)?
 
     func activate(generation: UInt64, onPresented: @escaping (UInt64, UInt32?) -> Void) {
@@ -82,8 +83,24 @@ private final class RTCMTLDrawablePresentationProxy: NSObject, MTKViewDelegate {
         lock.unlock()
     }
 
+    func drawLatestFrame(in view: MTKView) {
+        lock.lock()
+        let hasNewFrame = isVisible && receivedFrameSequence > observedFrameSequence
+        drawingFromDisplayLink = hasNewFrame
+        lock.unlock()
+        guard hasNewFrame else { return }
+        view.draw()
+        lock.lock()
+        drawingFromDisplayLink = false
+        lock.unlock()
+    }
+
     func draw(in view: MTKView) {
         lock.lock()
+        guard drawingFromDisplayLink else {
+            lock.unlock()
+            return
+        }
         let token = generation
         let sequence = receivedFrameSequence
         let shouldObserve = isVisible && view.window != nil && onPresented != nil && sequence > observedFrameSequence
@@ -1588,8 +1605,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let proxy = RTCMTLDrawablePresentationProxy()
         proxy.forwarder = forwarder
         metalView.delegate = proxy
-        // RTCMTLVideoView receives frames and draws on the MTKView's own cadence.
-        // Keep one frame available to draw while the previous frame is on screen.
+        // Keep frame reception enabled in RTCMTLVideoView. The proxy draws only
+        // when our display link requests it, including on high-refresh iPads.
         (metalView.layer as? CAMetalLayer)?.maximumDrawableCount = 2
         metalView.isPaused = false
         webRTCDrawableProxy = proxy
@@ -1611,7 +1628,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         statsLock.lock()
         vsyncCallbacksInWindow += 1
         statsLock.unlock()
-        guard !connectionPreferences.webRTC else { return }
+        if connectionPreferences.webRTC {
+            if let webRTCMetalView {
+                webRTCDrawableProxy?.drawLatestFrame(in: webRTCMetalView)
+            }
+            return
+        }
         renderer?.renderOnVSync(screen: view.window?.screen ?? UIScreen.main)
     }
 

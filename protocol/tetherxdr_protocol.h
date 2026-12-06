@@ -35,6 +35,7 @@ enum class PacketType : uint16_t {
     DisplayTargetStatus = 0x0037,
     InputText = 0x0038,
     InputTextResult = 0x0039,
+    InputMouse = 0x003A, // Client -> Host normalized absolute position and held mouse buttons
 
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
     SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
@@ -97,6 +98,7 @@ static constexpr uint8_t kHelloAckFlagHostDisconnect = 1u << 0; // HelloAckPaylo
 static constexpr uint8_t kHelloAckFlagVirtualKeyboard = 1u << 1;
 static constexpr uint8_t kHelloAckFlagDisplayTargets = 1u << 2;
 static constexpr uint8_t kHelloAckFlagInputText = 1u << 3;
+static constexpr uint8_t kHelloAckFlagMouse = 1u << 4;
 static constexpr size_t kMaxDisplayTargets = 32;
 static constexpr size_t kMaxInputTextBytes = 4096;
 static constexpr size_t kVirtualKeyboardKeyCount = 87;
@@ -368,6 +370,13 @@ struct PenEventPayload {
     uint32_t reserved;           // PenModifierFlags plus bits 8..16 pressure strength percent (0/100=default)
 };
 static_assert(sizeof(PenEventPayload) == 40, "PenEventPayload must be 40 bytes");
+
+struct MouseEventPayload {
+    float x;
+    float y;
+    uint8_t buttons; // held snapshot: bit 0 left, 1 right, 2 middle
+};
+static_assert(sizeof(MouseEventPayload) == 9);
 
 struct TouchPoint {
     uint32_t pointer_id;

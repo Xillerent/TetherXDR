@@ -75,7 +75,7 @@ HWND InputInjector::ForegroundZBrushWindow() const {
                                 L"ZBrush.exe", -1, TRUE) == CSTR_EQUAL ? window : nullptr;
 }
 
-bool InputInjector::SendZBrushMouseEvent(POINT screenPosition, DWORD mouseFlags) {
+bool InputInjector::SendAbsoluteMouseEvent(POINT screenPosition, DWORD mouseFlags) {
     const int originX = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int originY = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -91,6 +91,32 @@ bool InputInjector::SendZBrushMouseEvent(POINT screenPosition, DWORD mouseFlags)
     events[1].type = INPUT_MOUSE;
     events[1].mi.dwFlags = mouseFlags;
     return SendInput(2, events, sizeof(INPUT)) == 2;
+}
+
+static DWORD MouseButtonTransitions(uint8_t held, uint8_t next) {
+    const uint8_t changed = held ^ next;
+    DWORD flags = 0;
+    if (changed & 1) flags |= (next & 1) ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+    if (changed & 2) flags |= (next & 2) ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+    if (changed & 4) flags |= (next & 4) ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+    return flags;
+}
+
+void InputInjector::InjectMouseEvent(const MouseEventPayload& event) {
+    if (!std::isfinite(event.x) || !std::isfinite(event.y) ||
+        event.x < 0 || event.x > 1 || event.y < 0 || event.y > 1 || event.buttons > 7) return;
+    std::lock_guard<std::mutex> lock(state_mu_);
+    const POINT screen = SyntheticPointerPosition(event.x, event.y, POINT{0, 0});
+    if (SendAbsoluteMouseEvent(screen, MouseButtonTransitions(mouse_buttons_, event.buttons)))
+        mouse_buttons_ = event.buttons;
+}
+
+void InputInjector::ReleaseMouseButtons() {
+    if (!mouse_buttons_) return;
+    INPUT release{};
+    release.type = INPUT_MOUSE;
+    release.mi.dwFlags = MouseButtonTransitions(mouse_buttons_, 0);
+    if (SendInput(1, &release, sizeof(release)) == 1) mouse_buttons_ = 0;
 }
 
 bool InputInjector::SendSyntheticControl(bool down) {
@@ -224,6 +250,7 @@ void InputInjector::ValidateActiveInputTarget() {
 
 void InputInjector::ResetActivePointers() {
     std::lock_guard<std::mutex> lk(state_mu_);
+    ReleaseMouseButtons();
     if (pen_device_ && (pen_in_contact_ || pen_in_range_)) {
         POINTER_TYPE_INFO info = last_pen_info_;
         info.type = PT_PEN;
@@ -266,6 +293,7 @@ void InputInjector::ResetActivePointers() {
 
 void InputInjector::RecreateDevices() {
     std::lock_guard<std::mutex> lk(state_mu_);
+    ReleaseMouseButtons();
     CancelZBrushMaskStroke();
     CancelZBrushPressureStroke();
     if (zbrush_cleanup_pending_) {
@@ -306,6 +334,7 @@ void InputInjector::SetTargetMonitorRect(const RECT& monitorRect) {
         EqualRect(&target_rect_, &monitorRect)) return;
     // An in-flight pointer was created on the old rectangle. End that lifecycle
     // before any Windows events can use coordinates from the new rectangle.
+    ReleaseMouseButtons();
     CancelZBrushMaskStroke();
     CancelZBrushPressureStroke();
     if (pen_in_range_) RecoverPenDevice();
@@ -452,7 +481,7 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
                 CancelZBrushMaskStroke();
                 return;
             }
-            if (!SendZBrushMouseEvent(screenPosition, 0)) {
+            if (!SendAbsoluteMouseEvent(screenPosition, 0)) {
                 CancelZBrushMaskStroke();
                 return;
             }
@@ -462,7 +491,7 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
         if (state == PenEventState::Up) {
             if ((ipadCtrl || zbrush_local_ctrl_) && !windowsCtrl && !synthetic_ctrl_down_)
                 SendSyntheticControl(true);
-            if (!SendZBrushMouseEvent(screenPosition, MOUSEEVENTF_LEFTUP)) {
+            if (!SendAbsoluteMouseEvent(screenPosition, MOUSEEVENTF_LEFTUP)) {
                 CancelZBrushMaskStroke();
                 return;
             }
@@ -501,7 +530,7 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
                 return;
             }
             if (GetForegroundWindow() != zbrushWindow ||
-                !SendZBrushMouseEvent(screenPosition, MOUSEEVENTF_LEFTDOWN)) {
+                !SendAbsoluteMouseEvent(screenPosition, MOUSEEVENTF_LEFTDOWN)) {
                 ReleaseSyntheticControl();
                 zbrush_cleanup_pending_ = synthetic_ctrl_down_;
                 zbrush_focus_watch_.store(zbrush_cleanup_pending_, std::memory_order_release);
@@ -749,7 +778,12 @@ void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
             if (now - last_touch_error_log_ms_ >= 5000) {
                 last_touch_error_log_ms_ = now;
                 std::ostringstream detail;
-                detail << "InjectSyntheticPointerInput(PT_TOUCH) failed err=" << error << " batch=";
+                const POINT virtualOrigin{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)};
+                detail << "InjectSyntheticPointerInput(PT_TOUCH) failed err=" << error
+                       << " count=" << batch.size()
+                       << " monitor=" << target_rect_.left << "," << target_rect_.top << ","
+                       << target_rect_.right << "," << target_rect_.bottom
+                       << " virtual_origin=" << virtualOrigin.x << "," << virtualOrigin.y << " batch=";
                 for (size_t i = 0; i < batch.size(); ++i) {
                     const auto& touch = batch[i].touchInfo;
                     const auto flags = touch.pointerInfo.pointerFlags;
@@ -758,9 +792,16 @@ void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
                         : (flags & POINTER_FLAG_UP) ? "UP"
                         : "UPDATE";
                     if (i) detail << ";";
-                    detail << "id=" << touch.pointerInfo.pointerId << " state=" << state << " flags=0x" << std::hex
-                           << flags << std::dec << " xy="
-                           << touch.pointerInfo.ptPixelLocation.x << "," << touch.pointerInfo.ptPixelLocation.y;
+                    detail << "id=" << touch.pointerInfo.pointerId << " state=" << state << " type="
+                           << touch.pointerInfo.pointerType << " flags=0x" << std::hex << flags << std::dec
+                           << " xy=" << touch.pointerInfo.ptPixelLocation.x << ","
+                           << touch.pointerInfo.ptPixelLocation.y << " contact="
+                           << touch.rcContact.left << "," << touch.rcContact.top << ","
+                           << touch.rcContact.right << "," << touch.rcContact.bottom
+                           << " mask=0x" << std::hex << touch.touchMask << std::dec
+                           << " pressure=" << touch.pressure
+                           << " time=" << touch.pointerInfo.dwTime
+                           << " perf=" << touch.pointerInfo.PerformanceCount;
                 }
                 TXDR_LOG_WARN(detail.str());
             }

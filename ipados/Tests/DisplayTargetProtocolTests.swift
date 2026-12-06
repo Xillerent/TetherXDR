@@ -6,6 +6,13 @@ struct DisplayTargetProtocolTests {
         let hello = TxdrHelloReq(nativeWidth: 2420, nativeHeight: 1668, maxRefreshHz: 120,
                                  scaleX100: 200, capabilityFlags: 0, edrHeadroomX100: 100, deviceName: "iPad")
         let legacyHello = hello.encode()
+        var mouseAck = Data(repeating: 0, count: TxdrProtocol.helloAckSize)
+        precondition(TxdrHelloAck(data: mouseAck)?.supportsMouseInput == false)
+        mouseAck[11] = 0x10
+        precondition(TxdrHelloAck(data: mouseAck)?.supportsMouseInput == true)
+        let mouse = TxdrMouseEvent(x: 0.5, y: 1, buttons: 3).encode()
+        precondition(Array(mouse) == [0, 0, 0, 0x3f, 0, 0, 0x80, 0x3f, 3])
+        precondition(TxdrPacketType.inputMouse.rawValue == 0x003A)
         let webRTCHello = hello.encode(webRTCQuality: TxdrWebRTCQuality(width: 1280, height: 720, fps: 30, colorQuality: 1))
         precondition(legacyHello.count == 80 && webRTCHello.prefix(80) == legacyHello && webRTCHello.count == 88)
         precondition(webRTCHello.readLE(UInt16.self, at: 80) == 1280 &&

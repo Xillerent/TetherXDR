@@ -45,6 +45,7 @@ enum TxdrPacketType: UInt16 {
     case displayTargetStatus = 0x0037
     case inputText = 0x0038
     case inputTextResult = 0x0039
+    case inputMouse = 0x003A
     case clientStats  = 0x0040
     case setupStatus = 0x0052
     case clientBackground = 0x0053
@@ -193,6 +194,7 @@ struct TxdrHelloAck {
     var supportsVirtualKeyboard: Bool
     var supportsDisplayTargets: Bool
     var supportsInputText: Bool
+    var supportsMouseInput: Bool
     var targetBitrateKbps: UInt32
     var hostTimeUs: UInt64
 
@@ -211,6 +213,7 @@ struct TxdrHelloAck {
         self.supportsVirtualKeyboard = features & 2 != 0
         self.supportsDisplayTargets = features & 4 != 0
         self.supportsInputText = features & 8 != 0
+        self.supportsMouseInput = features & 16 != 0
         self.targetBitrateKbps = data.readLE(UInt32.self, at: 12)
         self.hostTimeUs = data.readLE(UInt64.self, at: 16)
     }
@@ -375,6 +378,20 @@ enum TxdrPenModifierFlags {
         let bounded = min(max(percent, globalPressureRange.lowerBound), globalPressureRange.upperBound)
         let pressureBits = UInt32(bounded) << globalPressureShift
         return (flags & ~globalPressureMask) | (pressureBits & globalPressureMask)
+    }
+}
+
+struct TxdrMouseEvent: Equatable {
+    var x: Float
+    var y: Float
+    var buttons: UInt8
+
+    func encode() -> Data {
+        var data = Data(capacity: 9)
+        data.appendLE(x.bitPattern)
+        data.appendLE(y.bitPattern)
+        data.append(buttons)
+        return data
     }
 }
 

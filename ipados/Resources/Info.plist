@@ -24,6 +24,8 @@
     <string>$(TETHERXDR_RELEASE_VERSION)</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>UIApplicationSupportsIndirectInputEvents</key>
+    <true/>
     <key>CADisableMinimumFrameDurationOnPhone</key>
     <true/>
     <key>UILaunchScreen</key>

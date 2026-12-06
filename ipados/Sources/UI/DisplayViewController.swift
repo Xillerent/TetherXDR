@@ -21,9 +21,13 @@ private final class CountingRTCVideoRenderer: NSObject, RTCVideoRenderer {
 
     func renderFrame(_ frame: RTCVideoFrame?) {
         guard let frame else { return }
-        onFrameReceived()
         guard frame.timeStampNs <= 0 else {
             target.renderFrame(frame)
+            // Publish the frame to RTCMTLVideoView before announcing its arrival.
+            // The display-link draw can run as soon as this callback returns; doing
+            // this in the opposite order could draw the previous frame and charge
+            // its present time to the new frame.
+            onFrameReceived()
             return
         }
         // Immediate playout can give every decoded frame a zero render timestamp.
@@ -36,6 +40,7 @@ private final class CountingRTCVideoRenderer: NSObject, RTCVideoRenderer {
         let immediateFrame = RTCVideoFrame(buffer: frame.buffer, rotation: frame.rotation, timeStampNs: timestampNs)
         immediateFrame.timeStamp = frame.timeStamp
         target.renderFrame(immediateFrame)
+        onFrameReceived()
     }
 }
 
@@ -86,14 +91,17 @@ private final class RTCMTLDrawablePresentationProxy: NSObject, MTKViewDelegate {
         lock.lock()
         let token = generation
         let sequence = receivedFrameSequence
+        let receivedAt = receivedFrameTime
         let shouldObserve = isVisible && view.window != nil && onPresented != nil && sequence > observedFrameSequence
         lock.unlock()
         if shouldObserve, view.currentRenderPassDescriptor != nil, let drawable = view.currentDrawable {
             lock.lock()
-            let stillCurrent = generation == token && isVisible &&
-                view.window != nil && onPresented != nil
-            let receivedAt = receivedFrameTime
-            if stillCurrent { observedFrameSequence = receivedFrameSequence }
+            // Claim only the frame whose timestamp we snapshotted above. If a
+            // newer frame arrived while acquiring the drawable, leave it pending
+            // for the next draw instead of attributing this present to it.
+            let stillCurrent = generation == token && isVisible && view.window != nil &&
+                onPresented != nil && receivedFrameSequence == sequence && sequence > observedFrameSequence
+            if stillCurrent { observedFrameSequence = sequence }
             lock.unlock()
             guard stillCurrent else {
                 forwarder?.draw(in: view)
@@ -176,6 +184,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var webRTCVideoRenderer: CountingRTCVideoRenderer?
     private var webRTCMetalView: MTKView?
     private var webRTCDrawableProxy: RTCMTLDrawablePresentationProxy?
+    // Build46's verified presentation mode remains the default. This switch is
+    // intentionally session-only so the two-drawable candidate can be A/B tested.
+    private var webRTCUsesTwoDrawables = false
     private var webRTCPresentationGeneration: UInt64 = 0
     private var webRTCReceivedFrameSequence: UInt64 = 0
     private let audioPlayer = LowLatencyAudioPlayer()
@@ -700,6 +711,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func updateInputForwarding() {
+        metalTouchView.setMouseInputEnabled(inputCaptureEnabled && telemetry.connected &&
+                                            connectionPreferences.webRTC && webRTC.supportsMouseInput &&
+                                            !keyboardHostLocked && !manuallyDisconnected && !editingHudPosition &&
+                                            !editingKeyboardPosition && pendingDisplayRequest == nil &&
+                                            !waitingForDisplaySnapshot)
         metalTouchView.setInputCaptureEnabled(inputCaptureEnabled && telemetry.connected &&
                                              !keyboardHostLocked && !manuallyDisconnected && !editingHudPosition && !editingKeyboardPosition &&
                                              pendingDisplayRequest == nil && !waitingForDisplaySnapshot)
@@ -913,6 +929,17 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let recoverInput = Item(title: isChinese ? "恢复笔和触控" : "Recover Pen and Touch", icon: "pencil") { [weak self] in
             self?.resetInputForwarding()
         }
+        let drawableExperiment = Item(
+            title: isChinese
+                ? "WebRTC 缓冲对照：\(webRTCUsesTwoDrawables ? "2 层（实验）" : "3 层（基准）")"
+                : "WebRTC Buffer A/B: \(webRTCUsesTwoDrawables ? "2 (trial)" : "3 (baseline)")",
+            icon: "square.stack.3d.up"
+        ) { [weak self] in
+            guard let self else { return }
+            self.webRTCUsesTwoDrawables.toggle()
+            self.applyWebRTCDrawableLimit()
+            self.updateHudLabel()
+        }
         let nativeKeyboard = Item(title: isChinese ? "唤起设备键盘" : "Show Device Keyboard", icon: "keyboard",
                                   enabled: canUseDeviceKeyboard) { [weak self] in
             self?.showDeviceKeyboard()
@@ -922,7 +949,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                           enabled: !awaitingDisconnect, opensPage: true) { [weak self] in
             self?.showDisplayTargetPicker()
         }
-        let menu = XDRMenuController(items: [nativeKeyboard, screen, connection, settings, recoverInput,
+        let menu = XDRMenuController(items: [nativeKeyboard, screen, connection, settings, drawableExperiment, recoverInput,
                                              appInfo, connectionAction()])
         menu.popoverPresentationController?.sourceView = pillButton
         menu.popoverPresentationController?.sourceRect = pillButton.bounds
@@ -1264,6 +1291,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func setupBindings() {
+        metalTouchView.shouldForwardMouseAt = { [weak self] point in
+            guard let self else { return false }
+            let rootPoint = self.metalTouchView.convert(point, to: self.view)
+            guard let hit = self.view.hitTest(rootPoint, with: nil) else { return false }
+            return hit === self.metalTouchView || hit.isDescendant(of: self.metalTouchView)
+        }
         metalTouchView.onPenEvent = { [weak self] ev in
             self?.wakeFromOledBlack()
             self?.sendPenEvent(ev)
@@ -1272,6 +1305,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         metalTouchView.onTouchBatch = { [weak self] pts, palm in
             self?.wakeFromOledBlack()
             self?.sendTouchBatch(pts, palmRejected: palm)
+        }
+
+        metalTouchView.onMouseEvent = { [weak self] event in
+            guard let self, self.connectionPreferences.webRTC, self.webRTC.supportsMouseInput else { return }
+            self.wakeFromOledBlack()
+            self.webRTC.sendMouseEvent(event)
         }
 
         renderer?.onFramePresented = { [weak self] renderUs, outputFlags, outputWidth, outputHeight in
@@ -1583,6 +1622,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private func installWebRTCMetalViewObserver() {
         guard let metalView = webRTCVideoView.subviews.first(where: { $0 is MTKView }) as? MTKView else { return }
         webRTCMetalView = metalView
+        applyWebRTCDrawableLimit()
         configureWebRTCFrameRate(telemetry.refreshHz)
         guard let forwarder = metalView.delegate else { return }
         let proxy = RTCMTLDrawablePresentationProxy()
@@ -1592,6 +1632,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         // additionally requests draws at the negotiated refresh rate.
         metalView.isPaused = false
         webRTCDrawableProxy = proxy
+    }
+
+    private func applyWebRTCDrawableLimit() {
+        (webRTCMetalView?.layer as? CAMetalLayer)?.maximumDrawableCount = webRTCUsesTwoDrawables ? 2 : 3
     }
 
     private func configureWebRTCFrameRate(_ fps: UInt16) {
@@ -1692,7 +1736,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 )
                 self.sendClientStats(stats)
                 if self.connectionPreferences.webRTC && !self.hudContainer.isHidden &&
-                    (self.hudMetrics[.sessionTraffic] || self.hudMetrics[.connectionLatency] || self.hudMetrics[.packetLoss]) {
+                    (self.hudMetrics[.sessionTraffic] || self.hudMetrics[.connectionLatency] || self.hudMetrics[.packetLoss] ||
+                     self.hudMetrics[.queue] || self.hudMetrics[.decode]) {
                     self.webRTC.sampleNetworkStats { [weak self] in self?.updateHudLabel() }
                 }
 
@@ -1864,8 +1909,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             hudMetrics.line([
                 (.decoder, text("解码器 \(decTag)", "Decoder \(decTag)")),
                 (.pipelineFPS, isWebRTC
-                    ? text("WebRTC 收到/呈现/主机 \(decimal(telemetry.decodedFps))/\(presentationFPS)/\(decimal(telemetry.hostOutputFps)) FPS",
-                           "WebRTC recv/present/host \(decimal(telemetry.decodedFps))/\(presentationFPS)/\(decimal(telemetry.hostOutputFps)) FPS")
+                    ? text("WebRTC 收到/呈现/主机 \(decimal(telemetry.decodedFps))/\(presentationFPS)/\(decimal(telemetry.hostOutputFps)) FPS · drawable \(webRTCUsesTwoDrawables ? 2 : 3) 层",
+                           "WebRTC recv/present/host \(decimal(telemetry.decodedFps))/\(presentationFPS)/\(decimal(telemetry.hostOutputFps)) FPS · drawable \(webRTCUsesTwoDrawables ? 2 : 3)")
                     : text("解码/提交 \(decimal(telemetry.decodedFps))/\(decimal(telemetry.submittedFps)) FPS",
                            "Decoded/submitted \(decimal(telemetry.decodedFps))/\(decimal(telemetry.submittedFps)) FPS")),
                 (.presentedSize, text("已呈现 \(presentedSize)", "Presented size \(presentedSize)"))
@@ -1891,10 +1936,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 (.transfer, ms(text("传输", "Net"), telemetry.transferMs))
             ]),
             hudMetrics.line([
-                (.decode, ms(text("解码", "Dec"), telemetry.decodeMs)),
-                (.queue, ms(text("排队", "Queue"), telemetry.queueWaitMs)),
+                (.decode, isWebRTC ? webRTC.videoDecodeMs.map { ms(text("解码", "Dec"), $0) } : ms(text("解码", "Dec"), telemetry.decodeMs)),
+                (.queue, isWebRTC ? webRTC.receiveBufferMs.map { ms(text("接收缓冲", "Jitter buffer"), $0) } : ms(text("排队", "Queue"), telemetry.queueWaitMs)),
                 (.render, ms(text("渲染", "Ren"), telemetry.renderMs)),
-                (.total, ms(text("合计", "Total"), telemetry.totalMs))
+                (.total, isWebRTC ? nil : ms(text("合计", "Total"), telemetry.totalMs))
             ]),
             deviceLine
         ].compactMap { $0 }

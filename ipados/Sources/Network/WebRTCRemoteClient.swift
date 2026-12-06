@@ -59,11 +59,27 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     private var supportsKeyboard = false
     private var supportsDisplayTargets = false
     private var supportsInputText = false
+    private(set) var supportsMouseInput = false
+    private var sentMouseButtons: UInt8 = 0
+    private var pendingMouseMove: TxdrMouseEvent?
+    private var mouseRetry: DispatchWorkItem?
     private var selectedICEPath = "ICE path"
     private var helloSent = false
     private var helloAcknowledged = false
     private var priorVideoPackets: [String: (received: Int64, lost: Int64)] = [:]
     private var samplingNetwork = false
+    // The negotiated session has a single inbound video track. Difference the
+    // counters only across reports for that same inbound RTP stream.
+    private struct FrameTimings {
+        var streamID: String
+        var emitted: Double?
+        var bufferSeconds: Double?
+        var decoded: Double?
+        var decodeSeconds: Double?
+    }
+    private var priorFrameTimings: FrameTimings?
+    private(set) var receiveBufferMs: Double?
+    private(set) var videoDecodeMs: Double?
     private(set) var sessionTrafficBytes: UInt64?
     private(set) var roundTripMs: Double?
     private(set) var videoPacketLossPercent: Double?
@@ -100,6 +116,9 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         peer?.close()
         peer = nil
         priorVideoPackets.removeAll()
+        priorFrameTimings = nil
+        receiveBufferMs = nil
+        videoDecodeMs = nil
         samplingNetwork = false
         sessionTrafficBytes = nil
         roundTripMs = nil
@@ -110,6 +129,11 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         supportsKeyboard = false
         supportsDisplayTargets = false
         supportsInputText = false
+        supportsMouseInput = false
+        mouseRetry?.cancel()
+        mouseRetry = nil
+        pendingMouseMove = nil
+        sentMouseButtons = 0
         onVideoTrack?(nil)
         pendingText?(false)
         pendingText = nil
@@ -125,7 +149,32 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     }
 
     func sendKeyframeRequest() { send(type: .keyframeReq, payload: Data()) }
-    func sendInputReset() { send(type: .inputReset, payload: Data()) }
+    func sendInputReset() {
+        pendingMouseMove = nil
+        sentMouseButtons = 0
+        send(type: .inputReset, payload: Data())
+    }
+
+    func sendMouseEvent(_ event: TxdrMouseEvent) {
+        guard supportsMouseInput, let control, control.readyState == .open else { return }
+        // Keep the final position when SCTP backs up, even if the pointer stops.
+        // Each button transition carries its own position and supersedes older motion.
+        if event.buttons == sentMouseButtons, control.bufferedAmount > 512 {
+            pendingMouseMove = event
+            if mouseRetry == nil {
+                let retry = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.mouseRetry = nil
+                    if let latest = self.pendingMouseMove { self.sendMouseEvent(latest) }
+                }
+                mouseRetry = retry
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(8), execute: retry)
+            }
+            return
+        }
+        pendingMouseMove = nil
+        if send(type: .inputMouse, payload: event.encode()) { sentMouseButtons = event.buttons }
+    }
     func requestDisplayTargets() { send(type: .displayTargetsRequest, payload: Data()) }
     func selectDisplayTarget(_ selection: TxdrDisplaySelection, requestID: UInt32) {
         send(type: .selectDisplayTarget, payload: selection.encode(requestID: requestID))
@@ -176,6 +225,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         var videoPackets: [String: (received: Int64, lost: Int64)] = [:]
         var receivedInWindow: Int64 = 0
         var lostInWindow: Int64 = 0
+        var frameTimings: FrameTimings?
         for (id, stats) in report.statistics {
             let values = stats.values
             if stats.type == "transport" {
@@ -194,6 +244,12 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
                     lostInWindow += max(0, lost - previous.lost)
                 }
                 videoPackets[id] = (received, lost)
+                if let decoded = (values["framesDecoded"] as? NSNumber)?.doubleValue, decoded > 0 {
+                    frameTimings = FrameTimings(streamID: id,
+                        emitted: (values["jitterBufferEmittedCount"] as? NSNumber)?.doubleValue,
+                        bufferSeconds: (values["jitterBufferDelay"] as? NSNumber)?.doubleValue,
+                        decoded: decoded, decodeSeconds: (values["totalDecodeTime"] as? NSNumber)?.doubleValue)
+                }
             }
         }
         sessionTrafficBytes = traffic.map { max(sessionTrafficBytes ?? 0, $0) } ?? sessionTrafficBytes
@@ -201,6 +257,15 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         priorVideoPackets = videoPackets
         let expectedInWindow = receivedInWindow + lostInWindow
         videoPacketLossPercent = expectedInWindow > 0 ? Double(lostInWindow) / Double(expectedInWindow) * 100 : nil
+        func meanMs(_ seconds: KeyPath<FrameTimings, Double?>, per frames: KeyPath<FrameTimings, Double?>) -> Double? {
+            guard let now = frameTimings, let prior = priorFrameTimings, now.streamID == prior.streamID,
+                  let s1 = now[keyPath: seconds], let s0 = prior[keyPath: seconds], s1 >= s0,
+                  let f1 = now[keyPath: frames], let f0 = prior[keyPath: frames], f1 > f0 else { return nil }
+            return (s1 - s0) * 1000 / (f1 - f0)
+        }
+        receiveBufferMs = meanMs(\.bufferSeconds, per: \.emitted)
+        videoDecodeMs = meanMs(\.decodeSeconds, per: \.decoded)
+        priorFrameTimings = frameTimings
     }
     func disconnectDisplay(completion: @escaping (Bool) -> Void) {
         onDisconnectAck = completion
@@ -394,13 +459,13 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         guard self.peer === peer else { throw CancellationError() }
     }
 
-    private func send(type: TxdrPacketType, payload: Data) {
-        guard !backgrounded, let control, control.readyState == .open else { return }
+    @discardableResult private func send(type: TxdrPacketType, payload: Data) -> Bool {
+        guard !backgrounded, let control, control.readyState == .open else { return false }
         var packet = TxdrPacketHeader(type: type, payloadSize: UInt32(payload.count), seqId: sequence,
                                       timestampUs: MonotonicClock.nowMicros()).encode()
         sequence &+= 1
         packet.append(payload)
-        _ = control.sendData(RTCDataBuffer(data: packet, isBinary: true))
+        return control.sendData(RTCDataBuffer(data: packet, isBinary: true))
     }
 
     private func receive(_ data: Data) {
@@ -417,6 +482,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             supportsKeyboard = ack.supportsVirtualKeyboard
             supportsDisplayTargets = ack.supportsDisplayTargets
             supportsInputText = ack.supportsInputText
+            supportsMouseInput = ack.supportsMouseInput
             onHelloAck?(ack)
             onStatus?(true, "Connected · \(icePathLabel)")
         case .displayTargets:

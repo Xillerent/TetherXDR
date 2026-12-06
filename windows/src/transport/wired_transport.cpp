@@ -495,7 +495,8 @@ void WiredTransport::ReceiveWebRtc(const std::shared_ptr<WebRtcSession>& session
         if (!session->Receive(header, payload, traceInput ? &queueWaitUs : nullptr)) break;
         if (on_packet_) {
             const bool inputPacket = header.type == static_cast<uint16_t>(PacketType::InputPen) ||
-                                     header.type == static_cast<uint16_t>(PacketType::InputTouch);
+                                     header.type == static_cast<uint16_t>(PacketType::InputTouch) ||
+                                     header.type == static_cast<uint16_t>(PacketType::InputMouse);
             const auto dispatchStart = traceInput && inputPacket ? std::chrono::steady_clock::now()
                                                                   : std::chrono::steady_clock::time_point{};
             on_packet_(header, payload);
@@ -509,7 +510,7 @@ void WiredTransport::ReceiveWebRtc(const std::shared_ptr<WebRtcSession>& session
                 dispatchMaxUs = std::max(dispatchMaxUs, dispatchUs);
                 const auto now = std::chrono::steady_clock::now();
                 if (now - reportStart >= std::chrono::seconds(1)) {
-                    TXDR_LOG_INFO("[input-latency] WebRTC pen/touch count=" + std::to_string(inputPackets) +
+                    TXDR_LOG_INFO("[input-latency] WebRTC pointer count=" + std::to_string(inputPackets) +
                                   " queue_avg_ms=" + std::to_string(static_cast<double>(queueWaitTotalUs) / inputPackets / 1000.0) +
                                   " queue_max_ms=" + std::to_string(static_cast<double>(queueWaitMaxUs) / 1000.0) +
                                   " dispatch_avg_ms=" + std::to_string(static_cast<double>(dispatchTotalUs) / inputPackets / 1000.0) +

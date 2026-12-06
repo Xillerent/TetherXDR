@@ -406,7 +406,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         return;
     }
     const bool isInput = type == PacketType::InputPen || type == PacketType::InputTouch ||
-                         type == PacketType::InputReset;
+                         type == PacketType::InputReset || type == PacketType::InputMouse;
     if (isInput) {
         if (!input_target_ready_.load() || !transport_.IsConnected() || suspended_or_locked_.load()) return;
     } else if (type != PacketType::HelloReq && type != PacketType::HostDisconnectReq &&
@@ -639,6 +639,16 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             TXDR_LOG_INFO("Reset Windows pen and touch devices at iPad request.");
         }
         break;
+
+    case PacketType::InputMouse: {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        if (config_.touch_input_enabled && transport_.IsWebRtc() && payload.size() == sizeof(MouseEventPayload)) {
+            MouseEventPayload event{};
+            std::memcpy(&event, payload.data(), sizeof(event));
+            input_.InjectMouseEvent(event);
+        }
+        break;
+    }
 
     case PacketType::InputPen: {
         std::lock_guard<std::mutex> lk(cfg_mu_);
@@ -1383,6 +1393,7 @@ void TetherEngine::MainLoop() {
             }
             ack.reserved0 = kHelloAckFlagHostDisconnect | kHelloAckFlagVirtualKeyboard |
                             kHelloAckFlagDisplayTargets | kHelloAckFlagInputText;
+            if (transport_.IsWebRtc()) ack.reserved0 |= kHelloAckFlagMouse;
             const auto currentDisplay = SnapshotDisplayStatus(displayRequestId);
             if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack))) {
                 transport_.Disconnect();

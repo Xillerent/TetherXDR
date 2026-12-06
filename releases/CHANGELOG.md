@@ -2,6 +2,13 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.45 · Build 47 · 2026-12-07
+
+- WebRTC 增加外接鼠标的绝对位置和独立按键输入，支持悬停与拖动。鼠标坐标映射到 Windows 当前串流的显示器。
+- iPad 性能浮窗的「排队」和「解码」选项显示 WebRTC 实测的接收缓冲与解码耗时。缺少有效采样时隐藏对应数值。
+- iPad 的 XDR 菜单可在同一 WebRTC 会话内切换 3 层或 2 层显示缓冲，默认 3 层沿用上一版。两档都使用原生 Metal 渲染器。
+- Windows 的触摸注入错误日志增加接触范围、压力与时间信息，便于定位部分拖动出现的错误 87。
+
 ## v0.1.0-alpha.44 · Build 46 · 2026-12-06
 
 - 恢复 Build 43 实机验证过的 WebRTC 高刷新呈现方式，保留 Windows 输入、采集帧年龄和 iPad 呈现耗时诊断。

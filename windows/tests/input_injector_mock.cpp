@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,7 @@ inline bool windowsCtrlDown = false;
 inline bool physicalMouseLeftDown = false;
 inline bool injectedMouseLeftDown = false;
 inline bool failNextMouseUp = false;
+inline std::vector<std::vector<INPUT>> inputCalls;
 inline int clientWidth = 2420;
 inline int injectedControlDowns = 0;
 inline int injectedControlUps = 0;
@@ -62,6 +64,7 @@ inline UINT WINAPI Send(UINT count, LPINPUT inputs, int) {
             }
         }
     }
+    inputCalls.emplace_back(inputs, inputs + count);
     for (UINT i = 0; i < count; ++i) {
         const auto& input = inputs[i];
         if (input.type == INPUT_KEYBOARD && (input.ki.wVk == VK_LCONTROL || input.ki.wVk == VK_CONTROL)) {
@@ -142,6 +145,50 @@ int main() {
     check(injector.Initialize(), "mock pointer devices initialize");
     check(mock::created == 2 && injector.IsPenDeviceReady() && injector.IsTouchDeviceReady(), "PT_PEN and PT_TOUCH devices");
     injector.SetTargetMonitorRect(RECT{100, 200, 1100, 1000});
+
+    // Exercise the WebRTC mouse payload against a SendInput mock. This verifies
+    // coordinate mapping, button transitions, invalid-input rejection, and
+    // lifecycle release without moving the real system cursor.
+    MouseEventPayload mouse{.25f, .75f, 1};
+    auto mouseCalls = mock::inputCalls.size();
+    injector.InjectMouseEvent(mouse);
+    check(mock::inputCalls.size() == mouseCalls + 1 && mock::inputCalls.back().size() == 2,
+          "mouse down sends absolute move and button transition together");
+    const auto& firstMouseDown = mock::inputCalls.back();
+    check(firstMouseDown[0].type == INPUT_MOUSE &&
+          (firstMouseDown[0].mi.dwFlags & (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)) ==
+              (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK) &&
+          firstMouseDown[0].mi.dx == MulDiv(350, 65535, 4839) &&
+          firstMouseDown[0].mi.dy == MulDiv(799, 65535, 1667) &&
+          firstMouseDown[1].mi.dwFlags == MOUSEEVENTF_LEFTDOWN,
+          "mouse event maps target monitor coordinates and presses left button");
+    mouse.x = .5f; mouse.y = .5f;
+    mouseCalls = mock::inputCalls.size();
+    injector.InjectMouseEvent(mouse);
+    check(mock::inputCalls.size() == mouseCalls + 1 && mock::inputCalls.back().size() == 1 &&
+          (mock::inputCalls.back()[0].mi.dwFlags & MOUSEEVENTF_MOVE) != 0,
+          "held mouse movement sends no duplicate button transition");
+    mouse.buttons = 3;
+    injector.InjectMouseEvent(mouse);
+    check(mock::inputCalls.back().size() == 2 &&
+          mock::inputCalls.back()[1].mi.dwFlags == MOUSEEVENTF_RIGHTDOWN,
+          "mouse button snapshot emits only the newly pressed right button");
+    mouse.x = std::numeric_limits<float>::quiet_NaN();
+    mouseCalls = mock::inputCalls.size();
+    injector.InjectMouseEvent(mouse);
+    check(mock::inputCalls.size() == mouseCalls, "invalid mouse coordinates are ignored");
+    mouse.x = .5f; mouse.buttons = 8;
+    injector.InjectMouseEvent(mouse);
+    check(mock::inputCalls.size() == mouseCalls, "invalid mouse button mask is ignored");
+    mouse.buttons = 1;
+    injector.InjectMouseEvent(mouse);
+    check(mock::inputCalls.back().size() == 2 &&
+          mock::inputCalls.back()[1].mi.dwFlags == MOUSEEVENTF_RIGHTUP,
+          "button snapshot emits right release while preserving left hold");
+    injector.ResetActivePointers();
+    check(!mock::injectedMouseLeftDown && mock::inputCalls.back().size() == 1 &&
+          mock::inputCalls.back()[0].mi.dwFlags == MOUSEEVENTF_LEFTUP,
+          "input reset releases the final held mouse button");
 
     PenEventPayload pen{};
     pen.norm_x = .25f; pen.norm_y = .75f; pen.pressure = .625f;
@@ -544,6 +591,6 @@ int main() {
     injector.InjectPenEvent(pen);
     injector.Shutdown();
     check(!injector.IsPenDeviceReady() && !injector.IsTouchDeviceReady(), "shutdown releases devices");
-    std::cout << "PASS: production InputInjector mock trace: PT_PEN pressure/tilt/rotation and lifecycle, touch retention, gated ZBrush Ctrl+mouse mask down/moves/up, local Ctrl preservation, and foreground-loss cleanup. No real pointer or keyboard API, cursor, or app was touched.\n";
+    std::cout << "PASS: production InputInjector mock trace: PT_PEN pressure/tilt/rotation and lifecycle, touch retention, WebRTC absolute-mouse mapping/button transitions/reset release, gated ZBrush Ctrl+mouse mask, local Ctrl preservation, and foreground-loss cleanup. No real pointer or keyboard API, cursor, or app was touched.\n";
     return 0;
 }

@@ -21,6 +21,9 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     var doubleTapAction: UInt32 = 1   // 1=ToggleEraser (customizable)
     var onPenEvent: ((TxdrPenEvent) -> Void)?
     var onTouchBatch: (([TxdrTouchPoint], Bool) -> Void)?
+    var onMouseEvent: ((TxdrMouseEvent) -> Void)?
+    var shouldForwardMouseAt: ((CGPoint) -> Bool)?
+    private(set) var mouseInputEnabled = false
     var pencilCursorSettings: PencilCursorSettings {
         get { pencilCursor.settings }
         set { pencilCursor.settings = newValue }
@@ -28,6 +31,9 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
     private let pencilCursor = PencilCursorView(frame: .zero)
     private lazy var pencilHover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
+    private lazy var mouseHover = UIHoverGestureRecognizer(target: self, action: #selector(handleMouseHover(_:)))
+    private var activeMouseTouches = Set<ObjectIdentifier>()
+    private var lastMouseEvent: TxdrMouseEvent?
     private var activePencilTouch: ObjectIdentifier?
     private var pendingHover: TxdrPenEvent?
 
@@ -66,6 +72,11 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         // Apple Pencil Pro Hover (altitude, azimuth, rollAngle, zOffset)
         pencilHover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
         addGestureRecognizer(pencilHover)
+        mouseHover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        mouseHover.cancelsTouchesInView = false
+        mouseHover.delaysTouchesBegan = false
+        mouseHover.delaysTouchesEnded = false
+        addGestureRecognizer(mouseHover)
         pencilCursor.frame = bounds
         pencilCursor.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(pencilCursor)
@@ -101,6 +112,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                 handleHover(pencilHover)
             }
         } else {
+            releaseMouseButtons()
             pencilCursor.reset()
             activePencilTouch = nil
             pendingHover = nil
@@ -128,6 +140,53 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             penInContact = false
             lastPenEvent = nil
         }
+    }
+
+    func setMouseInputEnabled(_ enabled: Bool) {
+        guard mouseInputEnabled != enabled else { return }
+        if !enabled { releaseMouseButtons() }
+        mouseInputEnabled = enabled
+    }
+
+    @objc private func handleMouseHover(_ recognizer: UIHoverGestureRecognizer) {
+        guard inputCaptureEnabled, mouseInputEnabled, activeMouseTouches.isEmpty else { return }
+        switch recognizer.state {
+        case .began, .changed:
+            let point = recognizer.location(in: self)
+            guard shouldForwardMouseAt?(point) ?? true else { return }
+            sendMouseEvent(at: point, buttons: 0)
+        case .ended, .cancelled, .failed:
+            // The protocol has absolute position and button state but no range bit.
+            // Keep the last position; the next hover sample resumes normally.
+            break
+        default:
+            break
+        }
+    }
+
+    private func sendMouseEvent(at point: CGPoint, buttons: UInt8, fromCapturedTouch: Bool = false) {
+        guard mouseInputEnabled, bounds.width > 0, bounds.height > 0,
+              (fromCapturedTouch || (shouldForwardMouseAt?(point) ?? true)) else { return }
+        let scale = max(contentScaleFactor, 1)
+        let pixelPoint = CGPoint(x: (point.x * scale).rounded() / scale,
+                                 y: (point.y * scale).rounded() / scale)
+        let x = Float(min(max(pixelPoint.x / bounds.width, 0), 1))
+        let y = Float(min(max(pixelPoint.y / bounds.height, 0), 1))
+        let event = TxdrMouseEvent(x: x, y: y, buttons: buttons & 0x07)
+        guard event != lastMouseEvent else { return }
+        lastMouseEvent = event
+        onMouseEvent?(event)
+    }
+
+    private func releaseMouseButtons() {
+        guard let lastMouseEvent, lastMouseEvent.buttons != 0 else {
+            activeMouseTouches.removeAll(keepingCapacity: true)
+            return
+        }
+        sendMouseEvent(at: CGPoint(x: CGFloat(lastMouseEvent.x) * bounds.width,
+                                   y: CGFloat(lastMouseEvent.y) * bounds.height), buttons: 0,
+                        fromCapturedTouch: true)
+        activeMouseTouches.removeAll(keepingCapacity: true)
     }
 
     // MARK: - Apple Pencil Pro Hover
@@ -297,7 +356,31 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         let now = CACurrentMediaTime()
 
         for touch in touches {
-            if touch.type == .pencil {
+            if touch.type == .indirectPointer && mouseInputEnabled {
+                let id = ObjectIdentifier(touch)
+                let point = touch.preciseLocation(in: self)
+                let buttonMask = event?.buttonMask ?? []
+                var buttons: UInt8 = 0
+                if buttonMask.contains(.primary) { buttons |= 1 << 0 }
+                if buttonMask.contains(.secondary) { buttons |= 1 << 1 }
+                if buttonMask.contains(.button(2)) { buttons |= 1 << 2 }
+                switch phaseState {
+                case 1:
+                    activeMouseTouches.insert(id)
+                    sendMouseEvent(at: point, buttons: buttons, fromCapturedTouch: true)
+                case 2:
+                    guard activeMouseTouches.contains(id) else { continue }
+                    sendMouseEvent(at: point, buttons: buttons, fromCapturedTouch: true)
+                case 3:
+                    guard activeMouseTouches.remove(id) != nil else { continue }
+                    sendMouseEvent(at: point, buttons: 0, fromCapturedTouch: true)
+                case 4:
+                    guard activeMouseTouches.remove(id) != nil else { continue }
+                    sendMouseEvent(at: point, buttons: 0, fromCapturedTouch: true)
+                default:
+                    break
+                }
+            } else if touch.type == .pencil {
                 let touchID = ObjectIdentifier(touch)
                 if phaseState == 1 {
                     pendingHover = nil
@@ -388,10 +471,11 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                 if phaseState == 3 && (pencilHover.state == .began || pencilHover.state == .changed) {
                     handleHover(pencilHover)
                 }
-            } else if touch.type == .direct {
+            } else if touch.type == .direct || touch.type == .indirectPointer {
                 // Palm rejection while pencil is active or within 250ms grace window
                 // A missing hover leave must not block direct touches indefinitely.
-                let palmActive = palmRejectionEnabled && (penInContact || now - lastPencilTime < 0.25)
+                let palmActive = touch.type == .direct && palmRejectionEnabled &&
+                    (penInContact || now - lastPencilTime < 0.25)
                 let key = ObjectIdentifier(touch)
                 let isTerminal = phaseState == 3 || phaseState == 4
                 if palmRejectedFingerTouches.contains(key) {

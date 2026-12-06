@@ -21,6 +21,7 @@ public:
 
     void SetTargetMonitorRect(const RECT& monitorRect);
     void InjectPenEvent(const PenEventPayload& ev);
+    void InjectMouseEvent(const MouseEventPayload& event);
     void ValidateActiveInputTarget();
     void InjectTouchBatch(const std::vector<TouchPoint>& points);
     void KeepTouchAlive();
@@ -32,7 +33,8 @@ public:
 
 private:
     HWND ForegroundZBrushWindow() const;
-    bool SendZBrushMouseEvent(POINT screenPosition, DWORD mouseFlags);
+    bool SendAbsoluteMouseEvent(POINT screenPosition, DWORD mouseFlags);
+    void ReleaseMouseButtons(); // caller holds state_mu_
     void CancelZBrushMaskStroke();
     void CancelZBrushPressureStroke();
     void ClearZBrushPressureScope();
@@ -51,6 +53,7 @@ private:
     HSYNTHETICPOINTERDEVICE pen_device_ = nullptr;
     HSYNTHETICPOINTERDEVICE touch_device_ = nullptr;
     RECT target_rect_{0, 0, 2420, 1668};
+    uint8_t mouse_buttons_ = 0;
     bool pen_in_contact_ = false;
     bool pen_in_range_ = false;
     bool pen_recovery_contact_pending_ = false;

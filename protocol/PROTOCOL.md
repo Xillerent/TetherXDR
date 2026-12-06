@@ -19,7 +19,7 @@ WebRTC 客户端可在原 80 字节握手后追加 6 字节，依次为小端 `u
 
 尾部可再追加小端 `uint16` 色彩档位。0 或缺省为平衡，1 为细节优先，2 为最高细节。颜色字段后可追加小端 `uint16` 目标视频码率，单位 Mbps。1 至 40 为自定义目标，0、超范围值或缺省沿用当前路径的自动码率。自定义目标用于实际选中的直连或中继链路。主机根据客户端刷新率、H.264 协商和虚拟显示支持限制输出，并在 `HelloAck` 返回实际配置及目标码率。USB 和普通无线沿用各自的画质设置。
 
-WebRTC 直连会在应答端接受 [RTP Playout Delay 扩展](https://webrtc.googlesource.com/src/+/main/docs/native-code/rtp-hdrext/playout-delay/README.md) 时，请求 0–30 ms 视频播放缓冲。
+WebRTC 直连会在应答端接受 [RTP Playout Delay 扩展](https://webrtc.googlesource.com/src/+/main/docs/native-code/rtp-hdrext/playout-delay/README.md) 时，请求 10–30 ms 视频播放缓冲。最短 10 ms 的请求使 iPad Metal 渲染器继续收到可区分的视频帧时间戳。
 
 ## 4. 可选链路与输出诊断扩展 (`LinkDiagnostics`, 0x0051)
 Windows 主机每秒发送一次至少 32 字节诊断载荷。前 32 字节维持既有布局；新主机追加 4 字节 canonical verdict（状态 1=限制、2=完全、0=证据不足，后接保留字节和 16 位原因位图）。旧 iPad 仍可解析 32 字节前缀；新 iPad 在收到 36 字节时直接显示主机 verdict，不再本地重算。接收端必须允许未知包类型被忽略；旧端可以继续工作，只是不显示此诊断。前缀字段依次为：传输通道、协商速率状态（0 未知、1 精确档位、2 仅下限）、线材物理能力是否已识别、编码器、流宽高、配置刷新 cadence、色彩空间、色度模式、目标编码码率、该秒应用层压缩码流实测 goodput、协商速率（Mbps）、线材能力速率（Mbps）和主机实际发送帧率。原因位按位 0..7 对应分辨率、刷新率、主机 FPS、iPad 已呈现 FPS、10-bit 解码、P3/宽色域元数据、双流 4:4:4 呈现和协商链路速率低于目标编码码率。

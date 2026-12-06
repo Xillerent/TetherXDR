@@ -500,11 +500,12 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
                 continue;
             }
             if (supportsPlayoutDelay && path == ActiveTransport::WebRtcDirect) {
-                // The RTP extension uses 10 ms units. Retain some tolerance for jitter.
-                impl->rtp->playoutDelayMin = 0;
+                // A zero minimum can produce zero render timestamps on iPad,
+                // which RTCMTLVideoView treats as already drawn. Units are 10 ms.
+                impl->rtp->playoutDelayMin = 1;
                 impl->rtp->playoutDelayMax = 3;
                 impl->rtp->playoutDelayId = kPlayoutDelayExtId;
-                TXDR_LOG_INFO("WebRTC direct video negotiated a 0-30 ms playout delay hint.");
+                TXDR_LOG_INFO("WebRTC direct video negotiated a 10-30 ms playout delay hint.");
             }
             {
                 std::lock_guard lock(pending_mu_);

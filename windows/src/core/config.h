@@ -24,6 +24,7 @@ struct AppConfig {
     uint16_t height = 1668;
     uint16_t refresh_hz = 120;
     VideoCodec codec = VideoCodec::Hevc10Bit;
+    bool web_rtc_color_detail = false; // Session preference from the iPad.
     ChromaMode chroma_mode = ChromaMode::DualHw444BaseY; // Default: Dual-Stream HW 4:4:4 10-bit
     ColorSpace color_space = ColorSpace::DisplayP3Sdr;   // Default: 10-bit Display P3 SDR (switchable to HDR10)
     TransportMode transport_mode = TransportMode::Auto;  // Default: Auto (Wired NIC first -> usbmuxd fallback)

@@ -71,6 +71,7 @@ struct ConnectionPreferences {
     var webRTCQualityWidth = 0
     var webRTCQualityHeight = 0
     var webRTCQualityFps = 0
+    var webRTCColorQuality = 0
 
     var isTailscaleAddress: Bool {
         guard !viaRelay, let host = destination?.host else { return false }
@@ -132,6 +133,8 @@ struct ConnectionPreferences {
         prefs.webRTCQualityHeight = [-1, 0, 540, 720, 1080].contains(d.integer(forKey: "TetherXDR.remote.webRTCQualityHeight")) ? d.integer(forKey: "TetherXDR.remote.webRTCQualityHeight") : 0
         let webRTCFps = d.integer(forKey: "TetherXDR.remote.webRTCQualityFps")
         prefs.webRTCQualityFps = [0, 30, 60, 90, 120].contains(webRTCFps) ? webRTCFps : 0
+        let webRTCColorQuality = d.integer(forKey: "TetherXDR.remote.webRTCColorQuality")
+        prefs.webRTCColorQuality = [0, 1].contains(webRTCColorQuality) ? webRTCColorQuality : 0
         prefs.profile.quality = min(3, max(0, d.object(forKey: "TetherXDR.remote.quality") as? Int ?? 1))
         let fps = d.integer(forKey: "TetherXDR.remote.fps")
         prefs.profile.fps = [30, 60, 90, 120].contains(fps) ? fps : 60
@@ -165,6 +168,7 @@ struct ConnectionPreferences {
         d.set(webRTCQualityWidth, forKey: "TetherXDR.remote.webRTCQualityWidth")
         d.set(webRTCQualityHeight, forKey: "TetherXDR.remote.webRTCQualityHeight")
         d.set(webRTCQualityFps, forKey: "TetherXDR.remote.webRTCQualityFps")
+        d.set(webRTCColorQuality, forKey: "TetherXDR.remote.webRTCColorQuality")
         d.set(profile.quality, forKey: "TetherXDR.remote.quality")
         d.set(profile.fps, forKey: "TetherXDR.remote.fps")
         d.set(profile.custom, forKey: "TetherXDR.remote.custom")

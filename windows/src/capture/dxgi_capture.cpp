@@ -177,7 +177,8 @@ struct ConvertParamsCB {
     uint32_t isScRgbFp16;  // 1 if source is DXGI_FORMAT_R16G16B16A16_FLOAT
     uint32_t dual444;      // 1 if writing full-res Cb/Cr into chromaYOut
     uint32_t rotation;     // DXGI_MODE_ROTATION
-    uint32_t pad[2];
+    uint32_t enableNv12Dither;
+    uint32_t pad;
 };
 
 // Embedded HLSL Compute Shaders: zero-copy GPU conversion RGB/scRGB -> 10-bit P010 (Single 4:2:0 or Dual-Stream HW 4:4:4)
@@ -189,7 +190,8 @@ cbuffer ConvertParams : register(b0) {
     uint isScRgbFp16;
     uint dual444;
     uint outputRotation;
-    uint2 pad;
+    uint enableNv12Dither;
+    uint pad;
 };
 
 Texture2D<float4> srcTex : register(t0);
@@ -261,11 +263,28 @@ float3 RgbToYCbCr(float3 rgb) {
     return saturate(float3(yOut, cbOut, crOut));
 }
 
+// Stable 4x4 Bayer noise decorrelates SDR luma quantization from smooth gradients.
+// Keep the excursion below half an 8-bit code value and leave legal black/white exact.
+float DitherNv12Luma(uint2 pixel) {
+    static const float bayer[16] = {
+        0.0,  8.0,  2.0, 10.0,
+        12.0, 4.0, 14.0,  6.0,
+        3.0, 11.0,  1.0,  9.0,
+        15.0, 7.0, 13.0,  5.0
+    };
+    const uint index = (pixel.y & 3) * 4 + (pixel.x & 3);
+    return ((bayer[index] + 0.5) / 16.0 - 0.5) / 255.0;
+}
+
 [numthreads(16, 16, 1)]
 void CS_LumaAndDual444(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= outW || tid.y >= outH) return;
     float2 uv = (float2(tid.xy) + 0.5) / float2(outW, outH);
     float3 ycc = RgbToYCbCr(CompositeCursor(SampleEncodedRgb(uv), tid.xy));
+
+    if (enableNv12Dither != 0 && ycc.x > (16.0 / 255.0) && ycc.x < (235.0 / 255.0)) {
+        ycc.x = clamp(ycc.x + DitherNv12Luma(tid.xy), 16.0 / 255.0, 235.0 / 255.0);
+    }
 
     baseYOut[tid.xy] = ycc.x;
     // Match CS_ChromaUV's sample point exactly: its UV is the odd pixel
@@ -765,6 +784,8 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
     cb->isScRgbFp16 = (acquired_format_ == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1u : 0u;
     cb->dual444 = dual_444_ ? 1u : 0u;
     cb->rotation = static_cast<uint32_t>(output_rotation_);
+    cb->enableNv12Dither = sdr_h264_ ? 1u : 0u;
+    cb->pad = 0;
     context_->Unmap(cb_params_.Get(), 0);
 
     if (!cursor_.UpdateConstantBuffer(context_.Get(), out_width_, out_height_, srcDesc.Width, srcDesc.Height, output_rotation_)) {

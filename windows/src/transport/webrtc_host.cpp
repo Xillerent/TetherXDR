@@ -269,6 +269,7 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
     std::atomic<bool> closed{false};
     std::atomic<bool> closing{false};
     std::atomic<bool> keyframe{false};
+    std::chrono::steady_clock::time_point last_keyframe_request{}; // Engine thread.
     bool high_rate_video = false; // Written before the session is published.
     std::mutex mu;
     std::condition_variable cv;
@@ -337,7 +338,12 @@ bool WebRtcSession::SendVideo(const VideoFrameMeta& meta, const uint8_t* data, s
     }
 }
 
-bool WebRtcSession::ConsumeKeyframeRequest() { return impl_->keyframe.exchange(false); }
+bool WebRtcSession::ConsumeKeyframeRequest() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - impl_->last_keyframe_request < 750ms || !impl_->keyframe.exchange(false)) return false;
+    impl_->last_keyframe_request = now;
+    return true;
+}
 
 bool WebRtcSession::SupportsHighRateVideo() const { return impl_->high_rate_video; }
 

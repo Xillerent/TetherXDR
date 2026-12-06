@@ -204,8 +204,9 @@ struct WebRtcQualityPayload {
     uint16_t width;
     uint16_t height;
     uint16_t fps;
+    uint16_t color_quality; // Optional. 0 = balanced, 1 = favor color detail.
 };
-static_assert(sizeof(WebRtcQualityPayload) == 6, "WebRtcQualityPayload must be 6 bytes");
+static_assert(sizeof(WebRtcQualityPayload) == 8, "WebRtcQualityPayload must be 8 bytes");
 
 struct HelloAckPayload {
     uint16_t stream_width;

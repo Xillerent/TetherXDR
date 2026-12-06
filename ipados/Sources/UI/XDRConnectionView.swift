@@ -66,6 +66,17 @@ struct XDRConnectionView: View {
                             }
                         }
                         .pickerStyle(.segmented)
+                        Picker(text("颜色画质", "Color quality"), selection: $preferences.webRTCColorQuality) {
+                            Text(text("平衡", "Balanced")).tag(0)
+                            Text(text("细节优先", "Detail first")).tag(1)
+                        }
+                        .pickerStyle(.segmented)
+                        Text(preferences.webRTCColorQuality == 1
+                             ? text("细节优先会根据连接可用带宽提高色彩细节；实际效果取决于网络与画面，不代表 10-bit/HDR。",
+                                    "Detail first increases color detail as connection bandwidth allows; results depend on the network and content. This does not imply 10-bit or HDR.")
+                             : text("平衡模式兼顾色彩细节与带宽使用。",
+                                    "Balanced mode balances color detail and bandwidth use."))
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
                     Section(text("WebRTC 连接", "WebRTC connection")) {
                         TextField("HTTPS signaling base URL", text: $preferences.signalingURL)

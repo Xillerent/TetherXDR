@@ -56,7 +56,7 @@ public:
     ~NvencSession() { Close(); }
 
     bool Open(ApiHolder* sharedApi, ID3D11Device* device, uint32_t width, uint32_t height,
-              uint32_t fps, uint32_t bitrate, GUID presetGuid, bool sdrH264,
+              uint32_t fps, uint32_t bitrate, GUID presetGuid, bool sdrH264, bool preferColorDetail,
               std::string& error) {
         api_ = sharedApi;
         sdr_h264_ = sdrH264;
@@ -82,12 +82,16 @@ public:
         config.rcParams.averageBitRate = std::max<uint32_t>(bitrate, sdr_h264_ ? 100000u : 1000000u);
         config.rcParams.maxBitRate = config.rcParams.averageBitRate;
         config.rcParams.enableLookahead = 0;
-        config.rcParams.enableAQ = 0;
+        config.rcParams.enableAQ = sdr_h264_;
         if (sdr_h264_) {
-            if (bitrate < 1000000) {
-                // Bound the instantaneous frame budget on low-capacity TURN links.
-                config.rcParams.vbvBufferSize = config.rcParams.averageBitRate / fps;
+            // Give smooth regions more bits so small color steps survive compression.
+            config.rcParams.aqStrength = preferColorDetail ? 10 : 6;
+            if (bitrate < 1000000 || fps > 60 || width > 1920 || height > 1080) {
+                // Keep high-refresh and low-bandwidth streams from overspending the packet budget.
+                const uint32_t frameBudget = config.rcParams.averageBitRate / fps;
+                config.rcParams.vbvBufferSize = frameBudget;
                 config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
+                config.rcParams.strictGOPTarget = 1;
             }
             auto& h264 = config.encodeCodecConfig.h264Config;
             const uint32_t macroblocks = ((width + 15u) / 16u) * ((height + 15u) / 16u);
@@ -260,7 +264,7 @@ DualNvEncEngine::~DualNvEncEngine() { Shutdown(); }
 
 bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t height,
                                  uint16_t refreshHz, uint32_t bitrateKbps, bool dual444,
-                                 bool sdrH264, bool preferFastPreset) {
+                                 bool sdrH264, bool preferFastPreset, bool preferColorDetail) {
     Shutdown(); last_error_.clear();
     if (!device || !width || !height || !refreshHz || !bitrateKbps) {
         last_error_ = "NVENC initialization requires a D3D11 device, nonzero dimensions, refresh rate, and bitrate.";
@@ -293,12 +297,13 @@ bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t 
         if (chars > 0 && chars < ARRAYSIZE(presetOverride) && _wcsicmp(presetOverride, L"P4") == 0)
             presetGuid = NV_ENC_PRESET_P4_GUID;
     }
-    if (!base_->Open(&api, device, width, height, refreshHz, baseRate, presetGuid, sdrH264, last_error_)) { Shutdown(); return false; }
+    if (!base_->Open(&api, device, width, height, refreshHz, baseRate, presetGuid,
+                     sdrH264, preferColorDetail, last_error_)) { Shutdown(); return false; }
     if (dual444) {
         chroma_ = std::make_unique<NvencSession>();
         const uint32_t chromaRate = static_cast<uint32_t>(std::min<uint64_t>(total * 2ULL / 3ULL, UINT32_MAX));
         if (!chroma_->Open(&api, device, width, static_cast<uint32_t>(height) * 2u,
-                           refreshHz, chromaRate, presetGuid, false, last_error_)) { Shutdown(); return false; }
+                           refreshHz, chromaRate, presetGuid, false, false, last_error_)) { Shutdown(); return false; }
     }
     width_ = width; height_ = height; refresh_hz_ = refreshHz; dual_ = dual444;
     return true;

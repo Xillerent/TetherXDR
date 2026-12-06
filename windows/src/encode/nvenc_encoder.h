@@ -26,7 +26,7 @@ public:
 
     bool Initialize(ID3D11Device* device, uint16_t width, uint16_t height,
                     uint16_t refreshHz, uint32_t bitrateKbps, bool dual444,
-                    bool sdrH264 = false, bool preferFastPreset = false);
+                    bool sdrH264 = false, bool preferFastPreset = false, bool preferColorDetail = false);
     void Shutdown();
     bool EncodeFrame(ID3D11Texture2D* baseTexture, ID3D11Texture2D* chromaP010,
                      bool forceIdr, DualEncodedResult& result);

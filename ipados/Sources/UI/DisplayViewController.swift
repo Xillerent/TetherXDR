@@ -2,24 +2,95 @@ import UIKit
 import SwiftUI
 import QuartzCore
 import CoreVideo
+import MetalKit
 import WebRTC
 
 /// Counts frames delivered to RTCMTLVideoView while preserving its native renderer.
 private final class CountingRTCVideoRenderer: NSObject, RTCVideoRenderer {
     private let target: RTCVideoRenderer
-    private let onFrameRendered: () -> Void
+    private let onFrameReceived: () -> Void
 
-    init(target: RTCVideoRenderer, onFrameRendered: @escaping () -> Void) {
+    init(target: RTCVideoRenderer, onFrameReceived: @escaping () -> Void) {
         self.target = target
-        self.onFrameRendered = onFrameRendered
+        self.onFrameReceived = onFrameReceived
     }
 
     func setSize(_ size: CGSize) { target.setSize(size) }
 
     func renderFrame(_ frame: RTCVideoFrame?) {
-        target.renderFrame(frame)
         guard let frame else { return }
-        onFrameRendered()
+        onFrameReceived()
+        target.renderFrame(frame)
+    }
+}
+
+/// Keeps RTCMTLVideoView's delegate in place and counts its drawable presents.
+private final class RTCMTLDrawablePresentationProxy: NSObject, MTKViewDelegate {
+    weak var forwarder: MTKViewDelegate?
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var receivedFrameSequence: UInt64 = 0
+    private var observedFrameSequence: UInt64 = 0
+    private var isVisible = false
+    private var onPresented: ((UInt64) -> Void)?
+
+    func activate(generation: UInt64, onPresented: @escaping (UInt64) -> Void) {
+        lock.lock()
+        self.generation = generation
+        receivedFrameSequence = 0
+        observedFrameSequence = 0
+        self.onPresented = onPresented
+        lock.unlock()
+    }
+
+    func didReceiveFrame(sequence: UInt64) {
+        lock.lock()
+        receivedFrameSequence = sequence
+        lock.unlock()
+    }
+
+    func setVisible(_ visible: Bool) {
+        lock.lock()
+        isVisible = visible
+        lock.unlock()
+    }
+
+    func deactivate(generation: UInt64) {
+        lock.lock()
+        self.generation = generation
+        onPresented = nil
+        lock.unlock()
+    }
+
+    func draw(in view: MTKView) {
+        lock.lock()
+        let token = generation
+        let sequence = receivedFrameSequence
+        let shouldObserve = isVisible && view.window != nil && onPresented != nil && sequence > observedFrameSequence
+        lock.unlock()
+        if shouldObserve, let drawable = view.currentDrawable {
+            lock.lock()
+            let stillCurrent = generation == token && receivedFrameSequence == sequence && isVisible &&
+                view.window != nil && onPresented != nil
+            if stillCurrent { observedFrameSequence = sequence }
+            lock.unlock()
+            guard stillCurrent else {
+                forwarder?.draw(in: view)
+                return
+            }
+            drawable.addPresentedHandler { [weak self] _ in
+                guard let self else { return }
+                self.lock.lock()
+                let callback = self.generation == token ? self.onPresented : nil
+                self.lock.unlock()
+                callback?(token)
+            }
+        }
+        forwarder?.draw(in: view)
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        forwarder?.mtkView(view, drawableSizeWillChange: size)
     }
 }
 
@@ -79,6 +150,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private let webRTCVideoView = RTCMTLVideoView(frame: .zero)
     private var webRTCVideoTrack: RTCVideoTrack?
     private var webRTCVideoRenderer: CountingRTCVideoRenderer?
+    private var webRTCMetalView: MTKView?
+    private var webRTCDrawableProxy: RTCMTLDrawablePresentationProxy?
+    private var webRTCPresentationGeneration: UInt64 = 0
+    private var webRTCReceivedFrameSequence: UInt64 = 0
     private let audioPlayer = LowLatencyAudioPlayer()
     private let decodeQueue = DispatchQueue(label: "com.tetherxdr.decode", qos: .userInteractive)
 
@@ -264,6 +339,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         webRTCVideoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webRTCVideoView.videoContentMode = .scaleAspectFit
         webRTCVideoView.isHidden = true
+        installWebRTCMetalViewObserver()
         metalTouchView.frame = view.bounds
         metalTouchView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(metalTouchView)
@@ -960,7 +1036,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let native = preferences.webRTCQualityWidth == -1 && preferences.webRTCQualityHeight == -1
         return TxdrWebRTCQuality(width: native ? .max : UInt16(clamping: preferences.webRTCQualityWidth),
                                  height: native ? .max : UInt16(clamping: preferences.webRTCQualityHeight),
-                                 fps: UInt16(clamping: preferences.webRTCQualityFps))
+                                 fps: UInt16(clamping: preferences.webRTCQualityFps),
+                                 colorQuality: UInt16(clamping: preferences.webRTCColorQuality))
     }
 
     private func startSelectedConnection(rebindWired: Bool = false, recoveringExtendedDisplay: Bool = false) {
@@ -1107,8 +1184,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private func endStream() {
         telemetry.connected = false
         statsLock.lock()
+        webRTCPresentationGeneration &+= 1
+        let presentationGeneration = webRTCPresentationGeneration
         presentedFramesInWindow = 0
         webRTCFramesInWindow = 0
+        webRTCReceivedFrameSequence = 0
         decodedFramesInWindow = 0
         submittedFramesInWindow = 0
         queueWaitUsInWindow = 0
@@ -1120,6 +1200,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         telemetry.submittedFps = 0
         telemetry.vsyncHz = 0
         statsLock.unlock()
+        webRTCDrawableProxy?.deactivate(generation: presentationGeneration)
         telemetry.tcpRoundTripMs = nil
         telemetry.tcpRetransmitPercent = nil
         hostSupportsVirtualKeyboard = false
@@ -1168,11 +1249,13 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         renderer?.onFramePresented = { [weak self] renderUs, outputFlags, outputWidth, outputHeight in
             guard let self else { return }
             self.statsLock.lock()
-            self.presentedFramesInWindow += 1
-            self.lastRenderUs = renderUs
-            self.telemetry.presentedOutputFlags = outputFlags
-            self.telemetry.presentedWidth = outputWidth
-            self.telemetry.presentedHeight = outputHeight
+            if !self.connectionPreferences.webRTC {
+                self.presentedFramesInWindow += 1
+                self.lastRenderUs = renderUs
+                self.telemetry.presentedOutputFlags = outputFlags
+                self.telemetry.presentedWidth = outputWidth
+                self.telemetry.presentedHeight = outputHeight
+            }
             self.statsLock.unlock()
         }
 
@@ -1224,6 +1307,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.telemetry.width = ack.streamWidth
                 self.telemetry.height = ack.streamHeight
                 self.telemetry.refreshHz = ack.refreshHz
+                self.configureWebRTCFrameRate(ack.refreshHz)
                 self.telemetry.fps = 0
                 self.telemetry.hostOutputFps = 0
                 self.telemetry.hasLinkDiagnostics = false
@@ -1394,6 +1478,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 if let renderer = self.webRTCVideoRenderer {
                     self.webRTCVideoTrack?.remove(renderer)
                 }
+                self.statsLock.lock()
+                self.webRTCPresentationGeneration &+= 1
+                let presentationGeneration = self.webRTCPresentationGeneration
+                self.webRTCReceivedFrameSequence = 0
+                self.statsLock.unlock()
+                self.webRTCDrawableProxy?.deactivate(generation: presentationGeneration)
                 self.webRTCVideoTrack = track
                 guard let track else {
                     self.webRTCVideoRenderer = nil
@@ -1403,11 +1493,26 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 let renderer = CountingRTCVideoRenderer(target: self.webRTCVideoView) { [weak self] in
                     guard let self else { return }
                     self.statsLock.lock()
+                    guard self.webRTCPresentationGeneration == presentationGeneration else {
+                        self.statsLock.unlock()
+                        return
+                    }
                     self.webRTCFramesInWindow += 1
+                    self.webRTCReceivedFrameSequence &+= 1
+                    let receivedSequence = self.webRTCReceivedFrameSequence
                     self.statsLock.unlock()
+                    self.webRTCDrawableProxy?.didReceiveFrame(sequence: receivedSequence)
                     self.noteRemoteVideoFrame()
                 }
                 self.webRTCVideoRenderer = renderer
+                self.webRTCDrawableProxy?.activate(generation: presentationGeneration) { [weak self] token in
+                    guard let self else { return }
+                    self.statsLock.lock()
+                    if self.webRTCPresentationGeneration == token {
+                        self.presentedFramesInWindow += 1
+                    }
+                    self.statsLock.unlock()
+                }
                 track.add(renderer)
                 self.updateWebRTCVideoVisibility()
             }
@@ -1433,7 +1538,24 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func updateWebRTCVideoVisibility() {
-        webRTCVideoView.isHidden = !connectionPreferences.webRTC || webRTCVideoTrack == nil || isOledBlackActive
+        let visible = connectionPreferences.webRTC && webRTCVideoTrack != nil && !isOledBlackActive
+        webRTCVideoView.isHidden = !visible
+        webRTCDrawableProxy?.setVisible(visible)
+    }
+
+    private func installWebRTCMetalViewObserver() {
+        guard let metalView = webRTCVideoView.subviews.first(where: { $0 is MTKView }) as? MTKView else { return }
+        webRTCMetalView = metalView
+        configureWebRTCFrameRate(telemetry.refreshHz)
+        guard let forwarder = metalView.delegate else { return }
+        let proxy = RTCMTLDrawablePresentationProxy()
+        proxy.forwarder = forwarder
+        metalView.delegate = proxy
+        webRTCDrawableProxy = proxy
+    }
+
+    private func configureWebRTCFrameRate(_ fps: UInt16) {
+        webRTCMetalView?.preferredFramesPerSecond = min(max(Int(fps), 1), 240)
     }
 
     private func startDisplayLink() {
@@ -1458,6 +1580,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             self.statsLock.lock()
             let elapsed = now - self.lastHudSampleTime
             let isWebRTC = self.connectionPreferences.webRTC
+            let webRTCReceiveFps = Double(self.webRTCFramesInWindow) / max(elapsed, 0.001)
             let rates = MeasuredDisplayRates(
                 vsyncCallbacks: self.vsyncCallbacksInWindow,
                 decodedFrames: self.decodedFramesInWindow,
@@ -1465,7 +1588,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 presentedFrames: self.presentedFramesInWindow,
                 elapsed: elapsed
             )
-            let fps = isWebRTC ? Double(self.webRTCFramesInWindow) / max(elapsed, 0.001) : rates.contentFps
+            let fps = rates.contentFps
             let receivedFrame = self.lastVideoFrameTime >= self.lastHudSampleTime
             let idleDuration = now - self.lastVideoFrameTime
             self.presentedFramesInWindow = 0
@@ -1484,7 +1607,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             let transferUs = self.lastTransferUs
             self.telemetry.fps = fps
             self.telemetry.vsyncHz = rates.vsyncHz
-            self.telemetry.decodedFps = rates.decodedFps
+            self.telemetry.decodedFps = isWebRTC ? webRTCReceiveFps : rates.decodedFps
             self.telemetry.submittedFps = rates.submittedFps
             self.telemetry.queueWaitMs = Double(meanQueueWaitUs) / 1000.0
             self.telemetry.renderMs = Double(renderUs) / 1000.0
@@ -1512,7 +1635,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     outputWidth: outputWidth,
                     outputHeight: outputHeight,
                     vsyncHz: Float(rates.vsyncHz),
-                    decodedFps: Float(rates.decodedFps),
+                    decodedFps: Float(isWebRTC ? webRTCReceiveFps : rates.decodedFps),
                     submittedFps: Float(rates.submittedFps),
                     lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
                     queueWaitUs: meanQueueWaitUs
@@ -1675,8 +1798,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let lines = [
             hudMetrics.line([
                 (.syncRate, text("同步 \(decimal(telemetry.vsyncHz)) Hz", "VSync \(decimal(telemetry.vsyncHz)) Hz")),
-                (.presentedFPS, isWebRTC ? text("视频 \(decimal(telemetry.fps)) FPS", "Video \(decimal(telemetry.fps)) FPS")
-                    : text("呈现 \(decimal(telemetry.fps)) FPS", "Presented \(decimal(telemetry.fps)) FPS")),
+                (.presentedFPS, text("呈现 \(decimal(telemetry.fps)) FPS", "Presented \(decimal(telemetry.fps)) FPS")),
                 (.hostFPS, text("主机 \(hostFPS)", "Host \(hostFPS)"))
             ]),
             hudMetrics.line([
@@ -1687,8 +1809,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             ]),
             hudMetrics.line([
                 (.decoder, text("解码器 \(decTag)", "Decoder \(decTag)")),
-                (.pipelineFPS, text("解码/提交 \(decimal(telemetry.decodedFps))/\(decimal(telemetry.submittedFps)) FPS",
-                                    "Decoded/submitted \(decimal(telemetry.decodedFps))/\(decimal(telemetry.submittedFps)) FPS")),
+                (.pipelineFPS, isWebRTC
+                    ? text("WebRTC 收到/呈现/主机 \(decimal(telemetry.decodedFps))/\(decimal(telemetry.fps))/\(decimal(telemetry.hostOutputFps)) FPS",
+                           "WebRTC recv/present/host \(decimal(telemetry.decodedFps))/\(decimal(telemetry.fps))/\(decimal(telemetry.hostOutputFps)) FPS")
+                    : text("解码/提交 \(decimal(telemetry.decodedFps))/\(decimal(telemetry.submittedFps)) FPS",
+                           "Decoded/submitted \(decimal(telemetry.decodedFps))/\(decimal(telemetry.submittedFps)) FPS")),
                 (.presentedSize, text("已呈现 \(presentedSize)", "Presented size \(presentedSize)"))
             ]),
             hudMetrics.line([

@@ -6,11 +6,12 @@ struct DisplayTargetProtocolTests {
         let hello = TxdrHelloReq(nativeWidth: 2420, nativeHeight: 1668, maxRefreshHz: 120,
                                  scaleX100: 200, capabilityFlags: 0, edrHeadroomX100: 100, deviceName: "iPad")
         let legacyHello = hello.encode()
-        let webRTCHello = hello.encode(webRTCQuality: TxdrWebRTCQuality(width: 1280, height: 720, fps: 30))
-        precondition(legacyHello.count == 80 && webRTCHello.prefix(80) == legacyHello && webRTCHello.count == 86)
+        let webRTCHello = hello.encode(webRTCQuality: TxdrWebRTCQuality(width: 1280, height: 720, fps: 30, colorQuality: 1))
+        precondition(legacyHello.count == 80 && webRTCHello.prefix(80) == legacyHello && webRTCHello.count == 88)
         precondition(webRTCHello.readLE(UInt16.self, at: 80) == 1280 &&
                      webRTCHello.readLE(UInt16.self, at: 82) == 720 &&
-                     webRTCHello.readLE(UInt16.self, at: 84) == 30)
+                     webRTCHello.readLE(UInt16.self, at: 84) == 30 &&
+                     webRTCHello.readLE(UInt16.self, at: 86) == 1)
 
         let id = #"\\.\DISPLAY1"#
         var target = Data()

@@ -2,6 +2,10 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.35 · Build 37 · 2026-12-06
+
+- WebRTC 视频继续修复 OLED 黑屏与实际帧率统计，并将虚拟按键保持在视频图层上方。结束按键布局编辑后，按键也会留在视频上方。
+
 ## v0.1.0-alpha.34 · Build 36 · 2026-12-06
 
 - WebRTC 视频帧参与 iPad 的 OLED 护屏计时，点按唤醒时重新计时。主机锁屏状态继续单独处理。

@@ -305,7 +305,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             self?.virtualKeyboardLayout = layout
             layout.save()
         }
-        view.insertSubview(keyboardOverlay, aboveSubview: metalTouchView)
+        view.insertSubview(keyboardOverlay, aboveSubview: webRTCVideoView)
         keyboardOverlay.apply(layout: virtualKeyboardLayout, chinese: isChinese)
 
         var configuration = UIButton.Configuration.filled()
@@ -405,7 +405,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         editingKeyboardPosition = false
         keyboardEditDone.isHidden = true
         keyboardOverlay.setEditing(false)
-        view.insertSubview(keyboardOverlay, aboveSubview: metalTouchView)
+        view.insertSubview(keyboardOverlay, aboveSubview: webRTCVideoView)
         updateInputForwarding()
     }
 

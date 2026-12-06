@@ -1502,9 +1502,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     self.webRTCFramesInWindow += 1
                     self.webRTCReceivedFrameSequence &+= 1
                     let receivedSequence = self.webRTCReceivedFrameSequence
+                    self.lastVideoFrameTime = CACurrentMediaTime()
                     self.statsLock.unlock()
                     self.webRTCDrawableProxy?.didReceiveFrame(sequence: receivedSequence, generation: presentationGeneration)
-                    self.noteRemoteVideoFrame()
                 }
                 self.webRTCVideoRenderer = renderer
                 self.webRTCDrawableProxy?.activate(generation: presentationGeneration) { [weak self] token in

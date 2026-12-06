@@ -723,6 +723,8 @@ void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
         }
     }
 
+    if (updatedIds.empty()) return;
+
     std::vector<POINTER_TYPE_INFO> batch;
     batch.reserve(std::min<size_t>(active_touch_pointers_.size() + ended.size(), 10));
     for (const auto& [pointerId, active] : active_touch_pointers_) {

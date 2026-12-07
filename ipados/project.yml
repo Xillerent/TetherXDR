@@ -72,6 +72,10 @@ packages:
     exactVersion: 158.0.0
 
 schemes:
+  TetherXDR:
+    build:
+      targets:
+        TetherXDR: all
   TetherXDRUIKitRenderingTests:
     build:
       targets:

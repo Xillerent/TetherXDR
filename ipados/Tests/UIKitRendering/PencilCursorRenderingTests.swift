@@ -34,10 +34,12 @@ final class PencilCursorRenderingTests: XCTestCase {
         // Use a deterministic synthetic video background; hide unrelated idle/HUD cards.
         video.backgroundColor = UIColor(red: 0.03, green: 0.10, blue: 0.22, alpha: 1)
         video.isOpaque = true
-        video.isHidden = false
-        (child("idleCard", of: controller) as? UIView)?.isHidden = true
-        (child("hudContainer", of: controller) as? UIView)?.isHidden = true
+        let idleCard: UIView = try XCTUnwrap(child("idleCard", of: controller))
+        let hud: UIView = try XCTUnwrap(child("hudContainer", of: controller))
+        idleCard.isHidden = true
+        hud.isHidden = true
         root.layoutIfNeeded()
+        video.isHidden = false
         XCTAssertFalse(video.isHidden)
         XCTAssertGreaterThan(video.bounds.width, 0)
         XCTAssertGreaterThan(video.bounds.height, 0)
@@ -104,6 +106,7 @@ final class PencilCursorRenderingTests: XCTestCase {
 
     private func renderNativeWindow(_ window: UIWindow) -> UIImage {
         let format = UIGraphicsImageRendererFormat()
+        format.preferredRange = .standard
         format.scale = window.screen.scale
         format.opaque = true
         return UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in

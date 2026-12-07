@@ -7,7 +7,8 @@ struct PerformanceHUDSettingsTests {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let baseline = PerformanceHUDSettings.load(from: defaults)
-        precondition(baseline.selectedCount == 21)
+        precondition(baseline.selectedCount == 22)
+        precondition(baseline[.linkAdaptation])
         precondition(baseline[.connection] && baseline[.outputVerdict] && baseline[.total])
         precondition(!baseline[.pipelineFPS] && !baseline[.thermalState])
         precondition(!baseline[.sessionTraffic] && !baseline[.connectionLatency] && !baseline[.packetLoss])
@@ -18,6 +19,7 @@ struct PerformanceHUDSettingsTests {
         selection[.sessionTraffic] = true
         selection[.connectionLatency] = true
         selection[.packetLoss] = true
+        selection[.linkAdaptation] = false
         selection.save(to: defaults)
         precondition(PerformanceHUDSettings.load(from: defaults) == selection)
         precondition(selection.line([(.connection, "USB"), (.pipelineFPS, "59/59"), (.decoder, nil),

@@ -9,29 +9,18 @@ import WebRTC
 private final class CountingRTCVideoRenderer: NSObject, RTCVideoRenderer {
     private let target: RTCVideoRenderer
     private let onFrameReceived: () -> Void
-    private let onGeometryChange: (CGSize, Int) -> Void
     private let timestampLock = NSLock()
     private var lastImmediateTimestampNs: Int64 = 0
-    private var lastFrameGeometry: (CGSize, Int)?
 
-    init(target: RTCVideoRenderer, onFrameReceived: @escaping () -> Void,
-         onGeometryChange: @escaping (CGSize, Int) -> Void) {
+    init(target: RTCVideoRenderer, onFrameReceived: @escaping () -> Void) {
         self.target = target
         self.onFrameReceived = onFrameReceived
-        self.onGeometryChange = onGeometryChange
     }
 
     func setSize(_ size: CGSize) { target.setSize(size) }
 
     func renderFrame(_ frame: RTCVideoFrame?) {
         guard let frame else { return }
-        let size = CGSize(width: CGFloat(frame.width), height: CGFloat(frame.height))
-        let rotation = frame.rotation.rawValue
-        timestampLock.lock()
-        let changed = lastFrameGeometry?.0 != size || lastFrameGeometry?.1 != rotation
-        if changed { lastFrameGeometry = (size, rotation) }
-        timestampLock.unlock()
-        if changed { onGeometryChange(size, rotation) }
         guard frame.timeStampNs <= 0 else {
             target.renderFrame(frame)
             // Publish the frame to RTCMTLVideoView before announcing its arrival.
@@ -194,8 +183,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private let server = WiredStreamServer()
     private let webRTC = WebRTCRemoteClient()
     private let webRTCVideoView = RTCMTLVideoView(frame: .zero)
-    private let hostCursorOverlay = HostCursorOverlayView(frame: .zero)
-    private var localMouseVisibleUntil: CFTimeInterval = 0
     private var webRTCVideoTrack: RTCVideoTrack?
     private var webRTCVideoRenderer: CountingRTCVideoRenderer?
     private var webRTCMetalView: MTKView?
@@ -372,7 +359,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             metalTouchView.frame = bounds
         }
         webRTCVideoView.frame = metalTouchView.frame
-        hostCursorOverlay.frame = webRTCVideoView.bounds
         metalTouchView.pencilCursorOverlay.frame = metalTouchView.frame
         updateWebRTCVideoVisibility()
         renderer?.updateDrawableSize(bounds: metalTouchView.bounds, scale: scale)
@@ -398,9 +384,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         view.addSubview(metalTouchView)
         webRTCVideoView.isUserInteractionEnabled = false
         view.insertSubview(webRTCVideoView, aboveSubview: metalTouchView)
-        hostCursorOverlay.frame = webRTCVideoView.bounds
-        hostCursorOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        webRTCVideoView.addSubview(hostCursorOverlay)
         metalTouchView.pencilCursorOverlay.frame = metalTouchView.frame
         view.insertSubview(metalTouchView.pencilCursorOverlay, aboveSubview: webRTCVideoView)
         renderer?.attach(to: metalTouchView.metalLayer)
@@ -1018,7 +1001,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         if displayRequestID == 0 { displayRequestID = 1 }
         let request = displayRequestID
         pendingDisplayRequest = request
-        hostCursorOverlay.setCursor(nil)
         state.pending = true
         state.timedOut = false
         state.error = nil
@@ -1319,9 +1301,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
         metalTouchView.onMouseEvent = { [weak self] event in
             guard let self, self.connectionPreferences.webRTC, self.webRTC.supportsMouseInput else { return }
-            let now = CACurrentMediaTime()
-            if now >= self.localMouseVisibleUntil { self.hostCursorOverlay.setCursor(nil) }
-            self.localMouseVisibleUntil = now + 1
             self.wakeFromOledBlack()
             self.webRTC.sendMouseEvent(event)
         }
@@ -1552,11 +1531,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         webRTC.onDisplayTargetStatus = { [weak self] status in self?.server.onDisplayTargetStatus?(status) }
         webRTC.onDisplayState = { [weak self] state in self?.server.onDisplayState?(state) }
         webRTC.onLinkDiagnostics = { [weak self] diagnostic in self?.server.onLinkDiagnostics?(diagnostic) }
-        webRTC.onHostCursor = { [weak self] cursor in
-            guard let self, self.pendingDisplayRequest == nil, !self.waitingForDisplaySnapshot,
-                  CACurrentMediaTime() >= self.localMouseVisibleUntil else { return }
-            self.hostCursorOverlay.setCursor(cursor)
-        }
         webRTC.onVideoTrack = { [weak self] track in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1571,15 +1545,13 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.telemetry.webRTCPresentationMeasured = false
                 self.statsLock.unlock()
                 self.webRTCDrawableProxy?.deactivate(generation: presentationGeneration)
-                self.hostCursorOverlay.setCursor(nil)
-                self.hostCursorOverlay.setVideoGeometry(size: .zero, rotation: 0)
                 self.webRTCVideoTrack = track
                 guard let track else {
                     self.webRTCVideoRenderer = nil
                     self.updateWebRTCVideoVisibility()
                     return
                 }
-                let renderer = CountingRTCVideoRenderer(target: self.webRTCVideoView, onFrameReceived: { [weak self] in
+                let renderer = CountingRTCVideoRenderer(target: self.webRTCVideoView) { [weak self] in
                     guard let self else { return }
                     let receivedAt = CACurrentMediaTime()
                     self.statsLock.lock()
@@ -1594,12 +1566,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     self.statsLock.unlock()
                     self.webRTCDrawableProxy?.didReceiveFrame(sequence: receivedSequence, receivedAt: receivedAt,
                                                               generation: presentationGeneration)
-                }, onGeometryChange: { [weak self] size, rotation in
-                    DispatchQueue.main.async {
-                        guard let self, self.webRTCPresentationGeneration == presentationGeneration else { return }
-                        self.hostCursorOverlay.setVideoGeometry(size: size, rotation: rotation)
-                    }
-                })
+                }
                 self.webRTCVideoRenderer = renderer
                 self.webRTCDrawableProxy?.activate(generation: presentationGeneration) { [weak self] token, micros in
                     guard let self else { return }
@@ -1641,7 +1608,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private func updateWebRTCVideoVisibility() {
         let visible = connectionPreferences.webRTC && webRTCVideoTrack != nil && !isOledBlackActive
         webRTCVideoView.isHidden = !visible
-        hostCursorOverlay.setVideoVisible(visible)
         webRTCDrawableProxy?.setVisible(visible)
     }
 

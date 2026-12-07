@@ -48,7 +48,6 @@ public:
     void SetWebRtcImmediatePlayout(bool enabled);
 
     bool SendPacket(PacketType type, const void* payload, uint32_t payloadSize, uint32_t flags = 0);
-    bool TrySendWebRtcCursor(const HostCursorPayload& cursor);
     bool SendVideoFrame(const VideoFrameMeta& meta, const uint8_t* bitstream, uint32_t bitstreamSize);
     bool SendAudioPacket(const AudioPacketMeta& meta, const uint8_t* pcm, uint32_t pcmSize);
     bool SendPing(uint64_t hostSendUs = 0);

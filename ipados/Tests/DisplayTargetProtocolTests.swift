@@ -13,20 +13,6 @@ struct DisplayTargetProtocolTests {
         let mouse = TxdrMouseEvent(x: 0.5, y: 1, buttons: 3).encode()
         precondition(Array(mouse) == [0, 0, 0, 0x3f, 0, 0, 0x80, 0x3f, 3])
         precondition(TxdrPacketType.inputMouse.rawValue == 0x003A)
-        var cursorBytes = Data([0xfe, 0xff, 0xff, 0xff, 0, 0, 0x80, 0x3e, 0, 0, 0x40, 0x3f, 3])
-        let cursor = TxdrHostCursor(data: cursorBytes)!
-        precondition(cursor.sequence == UInt32.max - 1 && cursor.x == 0.25 && cursor.y == 0.75 && cursor.shape == 3)
-        precondition(TxdrHostCursor(data: Data(cursorBytes.dropLast())) == nil)
-        cursorBytes[12] = 0
-        precondition(TxdrHostCursor(data: cursorBytes)?.shape == 0)
-        cursorBytes[12] = 11
-        precondition(TxdrHostCursor(data: cursorBytes) == nil)
-        cursorBytes[12] = 1
-        cursorBytes.replaceSubrange(4..<8, with: [0, 0, 0xc0, 0x7f])
-        precondition(TxdrHostCursor(data: cursorBytes) == nil)
-        var cursorHello = hello
-        cursorHello.capabilityFlags = TxdrHelloReq.webRTCCursorOverlayCapability
-        precondition(cursorHello.encode().readLE(UInt32.self, at: 8) == 0x80)
         let webRTCHello = hello.encode(webRTCQuality: TxdrWebRTCQuality(width: 1280, height: 720, fps: 30, colorQuality: 1))
         precondition(legacyHello.count == 80 && webRTCHello.prefix(80) == legacyHello && webRTCHello.count == 88)
         precondition(webRTCHello.readLE(UInt16.self, at: 80) == 1280 &&

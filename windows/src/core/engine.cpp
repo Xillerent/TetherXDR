@@ -3,7 +3,6 @@
 #include "core/usb_link_diagnostic.h"
 #include "core/clock.h"
 #include "core/logger.h"
-#include "core/host_cursor.h"
 #include "transport/usbmux_client.h"
 
 #include <algorithm>
@@ -589,9 +588,6 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             HelloReqPayload req{};
             std::memcpy(&req, payload.data(), sizeof(req));
             req.device_name[63] = '\0';
-            host_cursor_client_supported_.store(
-                transport_.IsWebRtc() && (req.capability_flags & kCapabilityWebRtcCursorOverlay) != 0,
-                std::memory_order_release);
             if (transport_.IsWebRtc()) {
                 transport_.SetWebRtcImmediatePlayout((req.capability_flags & kCapabilityWebRtcImmediatePlayout) != 0);
                 std::lock_guard<std::mutex> lk(cfg_mu_);
@@ -800,9 +796,6 @@ void TetherEngine::PumpVirtualKeyboard(uint64_t nowUs) {
 
 void TetherEngine::HandleClientDisconnected() {
     TXDR_LOG_INFO("iPad stream disconnected.");
-    host_cursor_client_supported_.store(false, std::memory_order_release);
-    host_cursor_sender_running_.store(false, std::memory_order_release);
-    capture_.SetHostCursorOverlayActive(false);
     input_target_ready_.store(false);
     capture_.ClearRemoteMouseActivity();
     input_.ResetActivePointers();
@@ -915,10 +908,6 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
         capture_monitor_ = selected->monitor;
     }
     input_.SetTargetMonitorRect(capture_monitor_.desktop_rect);
-    {
-        std::lock_guard<std::mutex> lock(host_cursor_target_mu_);
-        host_cursor_target_rect_ = capture_monitor_.desktop_rect;
-    }
     // Keep an established input target usable while only video capture or encoding recovers.
     input_target_ready_.store(transport_.IsConnected());
 
@@ -946,10 +935,6 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
         });
     }
 
-    const bool hostCursorEnabled = host_cursor_client_supported_.load(std::memory_order_acquire) &&
-                                   transport_.IsWebRtc();
-    capture_.SetHostCursorOverlayActive(hostCursorEnabled);
-
     {
         std::lock_guard<std::mutex> lk(tel_mu_);
         telemetry_.vdd_active = true;
@@ -963,7 +948,6 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
     }
 
     streaming_active_.store(true);
-    if (hostCursorEnabled) StartHostCursorSender();
     idr_requested_.store(true);
     TXDR_LOG_INFO("Streaming pipeline live (" + std::to_string(outputWidth) + "x" +
                   std::to_string(outputHeight) + "@" + std::to_string(cfg.refresh_hz) +
@@ -1031,120 +1015,12 @@ void TetherEngine::ApplyPreferredDisplayPlacement(VirtualDisplayPlacement placem
 
 void TetherEngine::StopStreamingPipeline() {
     streaming_active_.store(false);
-    StopHostCursorSender();
-    capture_.SetHostCursorOverlayActive(false);
     capture_.ClearRemoteMouseActivity();
     audio_.Stop();
     encoder_.Shutdown();
     capture_.Shutdown();
     std::lock_guard<std::mutex> lk(tel_mu_);
     telemetry_.vdd_active = false;
-}
-
-void TetherEngine::StartHostCursorSender() {
-    if (!host_cursor_client_supported_.load(std::memory_order_acquire) || !transport_.IsWebRtc()) return;
-    if (host_cursor_sender_running_.exchange(true)) return;
-    host_cursor_sender_thread_ = std::thread(&TetherEngine::HostCursorSenderLoop, this);
-}
-
-void TetherEngine::StopHostCursorSender() {
-    host_cursor_sender_running_.store(false, std::memory_order_release);
-    if (host_cursor_sender_thread_.joinable() &&
-        host_cursor_sender_thread_.get_id() != std::this_thread::get_id()) {
-        host_cursor_sender_thread_.join();
-    }
-}
-
-void TetherEngine::HostCursorSenderLoop() {
-    bool haveLast = false;
-    bool fallbackRequested = false;
-    HostCursorPayload last{};
-    uint32_t sampleFailures = 0;
-    uint32_t sendFailures = 0;
-    uint64_t nextIsolationRetryUs = 0;
-    uint64_t nextHeartbeatUs = 0;
-    uint32_t isolationBackoffMs = 250;
-    while (host_cursor_sender_running_.load(std::memory_order_acquire) &&
-           host_cursor_client_supported_.load(std::memory_order_acquire) && streaming_active_.load()) {
-        RECT target{};
-        {
-            std::lock_guard<std::mutex> lock(host_cursor_target_mu_);
-            target = host_cursor_target_rect_;
-        }
-        CURSORINFO info{};
-        info.cbSize = sizeof(info);
-        HostCursorPayload cursor{};
-        cursor.sequence = host_cursor_sequence_;
-        bool valid = GetCursorInfo(&info) != FALSE;
-        uint8_t shape = kHostCursorHidden;
-        bool unsupportedVisible = !valid && ++sampleFailures >= 3;
-        if (valid) sampleFailures = 0;
-        if (valid && (info.flags & CURSOR_SHOWING) &&
-            (info.flags & CURSOR_SUPPRESSED) == 0 &&
-            info.ptScreenPos.x >= target.left && info.ptScreenPos.x < target.right &&
-            info.ptScreenPos.y >= target.top && info.ptScreenPos.y < target.bottom) {
-            valid = NormalizeSystemCursor(info, target, cursor.x, cursor.y, shape);
-            unsupportedVisible = !valid;
-            if (valid) cursor.shape = shape;
-        } else {
-            cursor.shape = kHostCursorHidden;
-        }
-
-        const uint64_t nowUs = MonotonicClock::NowMicros();
-        const bool isolated = capture_.IsHostCursorOverlayIsolated();
-        if (((unsupportedVisible || sendFailures >= 8) && isolated && !fallbackRequested)) {
-            // Unknown app cursors and sustained transport backpressure fall back
-            // to the cursor embedded by capture. The sender stays alive and can
-            // re-isolate as soon as the cursor shape/send path recovers.
-            capture_.SetHostCursorOverlayActive(false);
-            fallbackRequested = true;
-            if (haveLast) {
-                HostCursorPayload hidden{};
-                hidden.sequence = ++host_cursor_sequence_;
-                (void)transport_.TrySendWebRtcCursor(hidden);
-                haveLast = false;
-            }
-            nextIsolationRetryUs = nowUs + static_cast<uint64_t>(isolationBackoffMs) * 1000ULL;
-            isolationBackoffMs = std::min<uint32_t>(isolationBackoffMs * 2, 2000);
-            sendFailures = 0;
-            if (unsupportedVisible)
-                TXDR_LOG_INFO("Using captured cursor while the active Windows cursor shape is not representable; independent cursor will retry.");
-            Sleep(4);
-            continue;
-        }
-
-        if (!isolated) {
-            if (haveLast) {
-                HostCursorPayload hidden{};
-                hidden.sequence = ++host_cursor_sequence_;
-                if (transport_.TrySendWebRtcCursor(hidden)) {
-                    last = hidden;
-                    haveLast = false;
-                }
-            }
-            if (!unsupportedVisible && nowUs >= nextIsolationRetryUs && capture_.CanHideSystemCursor()) {
-                capture_.SetHostCursorOverlayActive(true);
-                fallbackRequested = false;
-                isolationBackoffMs = 250;
-            }
-            Sleep(4);
-            continue;
-        }
-
-        const bool changed = !haveLast || cursor.x != last.x || cursor.y != last.y || cursor.shape != last.shape;
-        if (valid && (changed || nowUs >= nextHeartbeatUs)) {
-            cursor.sequence = ++host_cursor_sequence_;
-            if (transport_.TrySendWebRtcCursor(cursor)) {
-                last = cursor;
-                haveLast = true;
-                sendFailures = 0;
-                nextHeartbeatUs = nowUs + 250000ULL;
-            } else {
-                ++sendFailures;
-            }
-        }
-        Sleep(4); // 250 Hz cursor polling independent of video frame cadence.
-    }
 }
 
 void TetherEngine::MainLoop() {

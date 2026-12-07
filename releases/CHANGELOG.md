@@ -2,6 +2,10 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.48 · Build 50 · 2026-12-07
+
+- 鼠标接在电脑时，iPad 使用 Windows 当前指针的真实图像、大小和点击热点。换指针时单独传图，连续移动仍只传位置。独立光标无法准确还原的效果会随视频显示。
+
 ## v0.1.0-alpha.47 · Build 49 · 2026-12-07
 
 - 鼠标接在 Windows 时，主机可将系统指针的位置和形状经 WebRTC 控制通道单独发送。iPad 在视频上方绘制指针，移动时可以先看到光标。拖动的窗口、桌面选框和应用画布仍随视频更新。

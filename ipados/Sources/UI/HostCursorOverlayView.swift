@@ -1,15 +1,22 @@
 import UIKit
 import QuartzCore
+import ImageIO
 
 /// A passive host-mouse cursor drawn above the WebRTC image.
 /// It does not participate in hit testing or receive input.
 final class HostCursorOverlayView: UIView {
     private let cursorLayer = CAShapeLayer()
     private let cursorHighlightLayer = CAShapeLayer()
+    private let nativeImageLayer = CALayer()
     private var videoSize = CGSize.zero
     private var videoRotation = 0
     private var cursor: TxdrHostCursor?
     private var renderedShape: UInt8?
+    private var nativeImageID: UInt32?
+    private var nativeCGImage: CGImage?
+    private var nativeCursor: TxdrHostCursorPosition?
+    private var nativeDesktopSize = CGSize.zero
+    private var nativeHotspot = CGPoint.zero
     private static let glyphs = (0...10).map { cursorShape(UInt8($0)) }
 
     override init(frame: CGRect) {
@@ -20,6 +27,9 @@ final class HostCursorOverlayView: UIView {
         clipsToBounds = true
         layer.addSublayer(cursorLayer)
         layer.addSublayer(cursorHighlightLayer)
+        layer.addSublayer(nativeImageLayer)
+        nativeImageLayer.isHidden = true
+        nativeImageLayer.contentsGravity = .resize
         cursorLayer.fillColor = UIColor.white.cgColor
         cursorLayer.strokeColor = UIColor.black.cgColor
         cursorLayer.lineWidth = 3.5
@@ -38,7 +48,84 @@ final class HostCursorOverlayView: UIView {
 
     func setCursor(_ cursor: TxdrHostCursor?) {
         self.cursor = cursor
+        if cursor == nil { clearNativePosition() }
         redraw()
+    }
+
+    /// Installs and decodes one bounded PNG. Position updates never decode or replace its contents.
+    func setNativeImage(_ image: TxdrHostCursorImage) {
+        clearNativePosition()
+        guard image.png.count <= TxdrHostCursorImage.maxPayloadSize,
+              image.width > 0, image.height > 0,
+              image.desktopWidth > 1, image.desktopHeight > 1,
+              image.hotspotX < image.width, image.hotspotY < image.height,
+              let source = CGImageSourceCreateWithData(image.png as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let pixelWidth = properties[kCGImagePropertyPixelWidth] as? Int,
+              let pixelHeight = properties[kCGImagePropertyPixelHeight] as? Int,
+              pixelWidth == Int(image.width), pixelHeight == Int(image.height),
+              pixelWidth <= 256, pixelHeight <= 256,
+              let decoded = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary),
+              decoded.width == pixelWidth, decoded.height == pixelHeight else {
+            resetNativeCursor()
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        nativeImageLayer.isHidden = true
+        nativeImageID = image.imageID
+        nativeCGImage = decoded
+        nativeDesktopSize = CGSize(width: CGFloat(image.desktopWidth), height: CGFloat(image.desktopHeight))
+        nativeHotspot = CGPoint(x: CGFloat(image.hotspotX), y: CGFloat(image.hotspotY))
+        nativeImageLayer.contents = decoded
+        nativeImageLayer.contentsScale = 1
+        nativeCursor = nil
+        nativeImageLayer.isHidden = true
+        CATransaction.commit()
+        redraw()
+    }
+
+    /// Updates only the cached layer transform/position; x and y are normalized desktop coordinates.
+    func setNativePosition(_ position: TxdrHostCursorPosition?) {
+        guard let position else {
+            clearNativePosition()
+            return
+        }
+        guard position.imageID != 0 else {
+            clearNativePosition()
+            return
+        }
+        guard position.x.isFinite, position.y.isFinite,
+              (0...1).contains(position.x), (0...1).contains(position.y),
+              position.imageID == nativeImageID else {
+            clearNativePosition()
+            return
+        }
+        nativeCursor = position
+        redrawNativeCursor()
+    }
+
+    /// Invalidates the native cursor and releases its decoded image.
+    func resetNativeCursor() {
+        nativeCursor = nil
+        nativeImageID = nil
+        nativeCGImage = nil
+        nativeDesktopSize = .zero
+        nativeHotspot = .zero
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        nativeImageLayer.contents = nil
+        nativeImageLayer.isHidden = true
+        nativeImageLayer.transform = CATransform3DIdentity
+        CATransaction.commit()
+    }
+
+    private func clearNativePosition() {
+        nativeCursor = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        nativeImageLayer.isHidden = true
+        CATransaction.commit()
     }
 
     func setVideoGeometry(size: CGSize, rotation: Int) {
@@ -53,6 +140,7 @@ final class HostCursorOverlayView: UIView {
         if !visible {
             cursor = nil
             clearCursorLayer()
+            hideNativeLayer()
             return
         }
         redraw()
@@ -68,6 +156,7 @@ final class HostCursorOverlayView: UIView {
               bounds.width > 0, bounds.height > 0,
               videoSize.width > 0, videoSize.height > 0 else {
             clearCursorLayer()
+            redrawNativeCursor()
             return
         }
 
@@ -108,6 +197,57 @@ final class HostCursorOverlayView: UIView {
         cursorLayer.isHidden = false
         cursorHighlightLayer.position = position
         cursorHighlightLayer.isHidden = !Self.hasOpenStroke(cursor.shape)
+        CATransaction.commit()
+        redrawNativeCursor()
+    }
+
+    private func redrawNativeCursor() {
+        guard !isHidden, let position = nativeCursor, let image = nativeCGImage,
+              let imageID = nativeImageID, imageID == position.imageID,
+              bounds.width > 0, bounds.height > 0,
+              videoSize.width > 0, videoSize.height > 0,
+              nativeDesktopSize.width > 0, nativeDesktopSize.height > 0 else {
+            hideNativeLayer()
+            return
+        }
+        let rotated = videoRotation == 90 || videoRotation == 270
+        let contentWidth = rotated ? videoSize.height : videoSize.width
+        let contentHeight = rotated ? videoSize.width : videoSize.height
+        let fit = min(bounds.width / contentWidth, bounds.height / contentHeight)
+        guard fit.isFinite, fit > 0 else { hideNativeLayer(); return }
+        let content = CGRect(x: (bounds.width - contentWidth * fit) / 2,
+                             y: (bounds.height - contentHeight * fit) / 2,
+                             width: contentWidth * fit, height: contentHeight * fit)
+        var x = CGFloat(position.x)
+        var y = CGFloat(position.y)
+        switch videoRotation {
+        case 90: (x, y) = (1 - y, x)
+        case 180: (x, y) = (1 - x, 1 - y)
+        case 270: (x, y) = (y, 1 - x)
+        default: break
+        }
+        let mappedDesktopWidth = rotated ? nativeDesktopSize.height : nativeDesktopSize.width
+        let mappedDesktopHeight = rotated ? nativeDesktopSize.width : nativeDesktopSize.height
+        let scale = min(content.width / mappedDesktopWidth, content.height / mappedDesktopHeight)
+        guard scale.isFinite, scale > 0 else { hideNativeLayer(); return }
+        let point = CGPoint(x: content.minX + x * content.width, y: content.minY + y * content.height)
+        let width = CGFloat(image.width) * scale
+        let height = CGFloat(image.height) * scale
+        let anchor = CGPoint(x: nativeHotspot.x / CGFloat(image.width), y: nativeHotspot.y / CGFloat(image.height))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        nativeImageLayer.bounds = CGRect(origin: .zero, size: CGSize(width: width, height: height))
+        nativeImageLayer.anchorPoint = anchor
+        nativeImageLayer.position = point
+        nativeImageLayer.transform = CATransform3DMakeRotation(CGFloat(videoRotation) * .pi / 180, 0, 0, 1)
+        nativeImageLayer.isHidden = false
+        CATransaction.commit()
+    }
+
+    private func hideNativeLayer() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        nativeImageLayer.isHidden = true
         CATransaction.commit()
     }
 

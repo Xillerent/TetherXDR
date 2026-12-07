@@ -13,6 +13,7 @@ static constexpr uint16_t kWirelessTcpPort = 27421u;
 static constexpr uint16_t kRelayTcpPort = 27422u;
 static constexpr uint32_t kCapabilityWebRtcImmediatePlayout = 1u << 6;
 static constexpr uint32_t kCapabilityWebRtcCursorOverlay = 1u << 7;
+static constexpr uint32_t kCapabilityWebRtcNativeCursor = 1u << 8;
 
 enum class PacketType : uint16_t {
     HelloReq      = 0x0001, // Client -> Host
@@ -38,6 +39,8 @@ enum class PacketType : uint16_t {
     InputTextResult = 0x0039,
     InputMouse = 0x003A, // Client -> Host normalized absolute position and held mouse buttons
     HostCursor = 0x003B, // Host -> Client system cursor sampled independently of video
+    HostCursorImage = 0x003C,
+    HostCursorPosition = 0x003D,
 
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
     SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
@@ -200,6 +203,7 @@ struct HelloReqPayload {
     // bits 0..5: HEVC10, AV1_10, DUAL_444, EDR_HDR, PENCIL_PRO, AUDIO_PCM.
     // bit 6: the WebRTC renderer supports immediate playout.
     // bit 7: the WebRTC client can render HostCursor snapshots above the video.
+    // bit 8 with bit 7: the client accepts native Windows cursor PNGs and positions.
     uint32_t capability_flags;
     uint32_t edr_headroom_x100;  // e.g. 160 = 1.6x or 1600 nits hint
     char     device_name[64];    // UTF-8 e.g. "iPad Pro 11 (M4)"
@@ -388,6 +392,22 @@ struct HostCursorPayload {
     uint8_t shape; // 0 hidden, 1 arrow, 2 text, 3 hand, 4 cross, 5..8 resize, 9 move, 10 forbidden
 };
 static_assert(sizeof(HostCursorPayload) == 13);
+
+struct HostCursorImageHeader {
+    uint32_t image_id;
+    uint16_t width, height;
+    uint16_t hotspot_x, hotspot_y;
+    uint16_t desktop_width, desktop_height;
+    // Followed by a PNG of the actual Windows cursor at this screen resolution.
+};
+static_assert(sizeof(HostCursorImageHeader) == 16);
+
+struct HostCursorPositionPayload {
+    uint32_t sequence;
+    float x, y;
+    uint32_t image_id; // zero hides the cursor
+};
+static_assert(sizeof(HostCursorPositionPayload) == 16);
 
 struct TouchPoint {
     uint32_t pointer_id;

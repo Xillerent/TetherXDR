@@ -47,6 +47,8 @@ enum TxdrPacketType: UInt16 {
     case inputTextResult = 0x0039
     case inputMouse = 0x003A
     case hostCursor = 0x003B
+    case hostCursorImage = 0x003C
+    case hostCursorPosition = 0x003D
     case clientStats  = 0x0040
     case setupStatus = 0x0052
     case clientBackground = 0x0053
@@ -140,6 +142,7 @@ struct TxdrPacketHeader {
 struct TxdrHelloReq {
     static let webRTCImmediatePlayoutCapability: UInt32 = 1 << 6
     static let webRTCCursorOverlayCapability: UInt32 = 1 << 7
+    static let webRTCNativeCursorCapability: UInt32 = 1 << 8
 
     var nativeWidth: UInt16
     var nativeHeight: UInt16
@@ -411,6 +414,46 @@ struct TxdrHostCursor: Equatable {
         y = Float(bitPattern: data.readLE(UInt32.self, at: 8))
         shape = data[data.startIndex + 12]
         guard x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y), shape <= 10 else { return nil }
+    }
+}
+
+struct TxdrHostCursorImage {
+    static let headerSize = 16
+    static let maxPayloadSize = 60 * 1024 - TxdrProtocol.headerSize
+    let imageID: UInt32
+    let width, height, hotspotX, hotspotY, desktopWidth, desktopHeight: UInt16
+    let png: Data
+
+    init?(data: Data) {
+        guard data.count > Self.headerSize, data.count <= Self.maxPayloadSize else { return nil }
+        imageID = data.readLE(UInt32.self, at: 0)
+        width = data.readLE(UInt16.self, at: 4)
+        height = data.readLE(UInt16.self, at: 6)
+        hotspotX = data.readLE(UInt16.self, at: 8)
+        hotspotY = data.readLE(UInt16.self, at: 10)
+        desktopWidth = data.readLE(UInt16.self, at: 12)
+        desktopHeight = data.readLE(UInt16.self, at: 14)
+        guard imageID != 0, (1...256).contains(width), (1...256).contains(height),
+              hotspotX < width, hotspotY < height, desktopWidth > 1, desktopHeight > 1 else { return nil }
+        let bytes = data.dropFirst(Self.headerSize)
+        guard bytes.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) else { return nil }
+        png = Data(bytes)
+    }
+}
+
+struct TxdrHostCursorPosition {
+    static let size = 16
+    let sequence: UInt32
+    let x, y: Float
+    let imageID: UInt32
+
+    init?(data: Data) {
+        guard data.count == Self.size else { return nil }
+        sequence = data.readLE(UInt32.self, at: 0)
+        x = Float(bitPattern: data.readLE(UInt32.self, at: 4))
+        y = Float(bitPattern: data.readLE(UInt32.self, at: 8))
+        imageID = data.readLE(UInt32.self, at: 12)
+        guard x.isFinite, y.isFinite, (0...1).contains(x), (0...1).contains(y) else { return nil }
     }
 }
 

@@ -37,8 +37,19 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     var onPacket: ((TxdrPacketHeader, Data) -> Void)?
     var onVideoTrack: ((RTCVideoTrack?) -> Void)?
     var onHostCursor: ((TxdrHostCursor?) -> Void)?
+    var onHostCursorImage: ((TxdrHostCursorImage) -> Void)?
+    var onHostCursorPosition: ((TxdrHostCursorPosition) -> Void)?
+    var onHostCursorReset: (() -> Void)?
+    private enum CursorLocation {
+        case legacy(TxdrHostCursor)
+        case native(TxdrHostCursorPosition)
+    }
+    private struct CursorUpdates {
+        var image: TxdrHostCursorImage?
+        var location: CursorLocation?
+    }
     private let cursorLock = NSLock()
-    private var pendingHostCursors: [ObjectIdentifier: TxdrHostCursor] = [:]
+    private var pendingHostCursors: [ObjectIdentifier: CursorUpdates] = [:]
     private var cursorWatchdog: DispatchSourceTimer?
     private var lastVisibleCursorTime: DispatchTime = .now()
     var onHelloAck: ((TxdrHelloAck) -> Void)?
@@ -140,7 +151,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         pendingMouseMove = nil
         sentMouseButtons = 0
         onVideoTrack?(nil)
-        deliverHostCursor(nil)
+        resetHostCursor()
         pendingText?(false)
         pendingText = nil
         textTimeout?.cancel()
@@ -605,8 +616,14 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
                 dataChannel.close()
                 return
             }
-            self.control?.delegate = nil
-            self.control?.close()
+            if self.control === dataChannel { return }
+            if let previous = self.control {
+                previous.delegate = nil
+                previous.close()
+                self.helloSent = false
+                self.helloAcknowledged = false
+                self.resetHostCursor()
+            }
             self.control = dataChannel
             dataChannel.delegate = self
             self.startControlIfReady(dataChannel)
@@ -633,7 +650,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             guard let self, self.control === dataChannel else { return }
             self.startControlIfReady(dataChannel)
             if dataChannel.readyState == .closed {
-                self.deliverHostCursor(nil)
+                self.resetHostCursor()
                 self.onStatus?(false, "Disconnected")
             }
         }
@@ -649,7 +666,8 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
                                    maxRefreshHz: UInt16(screen.maximumFramesPerSecond),
                                    scaleX100: UInt16((screen.nativeScale * 100).rounded()),
                                    capabilityFlags: 0x3F | TxdrHelloReq.webRTCImmediatePlayoutCapability |
-                                                    TxdrHelloReq.webRTCCursorOverlayCapability,
+                                                    TxdrHelloReq.webRTCCursorOverlayCapability |
+                                                    TxdrHelloReq.webRTCNativeCursorCapability,
                                    edrHeadroomX100: UInt32((screen.potentialEDRHeadroom * 100).rounded()),
                                    deviceName: UIDevice.current.name)
         send(type: .helloReq, payload: request.encode(webRTCQuality: settings.quality))
@@ -657,9 +675,8 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
 
     // Main queue only. One timer covers the whole visible interval; motion
     // changes its deadline without allocating a timer for each cursor sample.
-    private func deliverHostCursor(_ cursor: TxdrHostCursor?) {
-        onHostCursor?(cursor)
-        guard let cursor, cursor.shape != 0 else {
+    private func updateCursorWatchdog(visible: Bool) {
+        guard visible else {
             cursorWatchdog?.cancel()
             cursorWatchdog = nil
             return
@@ -672,7 +689,8 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             guard let self else { return }
             let deadline = self.lastVisibleCursorTime + .milliseconds(1100)
             if DispatchTime.now() >= deadline {
-                self.deliverHostCursor(nil)
+                self.onHostCursor?(nil)
+                self.updateCursorWatchdog(visible: false)
             } else {
                 self.cursorWatchdog?.schedule(deadline: deadline)
             }
@@ -681,31 +699,73 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         timer.resume()
     }
 
+    private func resetHostCursor() {
+        updateCursorWatchdog(visible: false)
+        onHostCursor?(nil)
+        onHostCursorReset?()
+    }
+
+    private func queueCursorUpdate(_ data: Data, on channel: RTCDataChannel) -> Bool {
+        guard let header = TxdrPacketHeader(data: data),
+              let type = TxdrPacketType(rawValue: header.type),
+              type == .hostCursor || type == .hostCursorPosition || type == .hostCursorImage else { return false }
+        guard header.version == TxdrProtocol.version,
+              data.count == TxdrProtocol.headerSize + Int(header.payloadSize),
+              Int(header.payloadSize) <= TxdrHostCursorImage.maxPayloadSize else { return true }
+        let payload = data.dropFirst(TxdrProtocol.headerSize)
+        var image: TxdrHostCursorImage?
+        var location: CursorLocation?
+        switch type {
+        case .hostCursorImage:
+            guard let next = TxdrHostCursorImage(data: payload) else { return true }
+            image = next
+        case .hostCursorPosition:
+            guard let next = TxdrHostCursorPosition(data: payload) else { return true }
+            location = .native(next)
+        case .hostCursor:
+            guard let next = TxdrHostCursor(data: payload) else { return true }
+            location = .legacy(next)
+        default: return false
+        }
+
+        // A queued location may be replaced, but install the corresponding image
+        // first even if several packets arrived while the main queue was busy.
+        let id = ObjectIdentifier(channel)
+        cursorLock.lock()
+        let schedule = pendingHostCursors[id] == nil
+        if let image {
+            pendingHostCursors[id] = CursorUpdates(image: image, location: nil)
+        } else {
+            pendingHostCursors[id, default: CursorUpdates()].location = location
+        }
+        cursorLock.unlock()
+        if schedule {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.cursorLock.lock()
+                let updates = self.pendingHostCursors.removeValue(forKey: id)
+                self.cursorLock.unlock()
+                guard self.control === channel, channel.readyState == .open, self.helloAcknowledged,
+                      let updates else { return }
+                if let image = updates.image { self.onHostCursorImage?(image) }
+                switch updates.location {
+                case .legacy(let cursor):
+                    self.onHostCursor?(cursor)
+                    self.updateCursorWatchdog(visible: cursor.shape != 0)
+                case .native(let position):
+                    self.onHostCursorPosition?(position)
+                    self.updateCursorWatchdog(visible: position.imageID != 0)
+                case nil: break
+                }
+            }
+        }
+        return true
+    }
+
     func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
         guard buffer.isBinary else { return }
         let data = buffer.data
-        if data.count == TxdrProtocol.headerSize + TxdrHostCursor.size,
-           let header = TxdrPacketHeader(data: data), header.type == TxdrPacketType.hostCursor.rawValue {
-            guard header.version == TxdrProtocol.version, header.payloadSize == UInt32(TxdrHostCursor.size),
-                  let cursor = TxdrHostCursor(data: Data(data.dropFirst(TxdrProtocol.headerSize))) else { return }
-            // Only the latest absolute position matters if UIKit is busy.
-            let id = ObjectIdentifier(dataChannel)
-            cursorLock.lock()
-            let needsDelivery = pendingHostCursors.updateValue(cursor, forKey: id) == nil
-            cursorLock.unlock()
-            if needsDelivery {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.cursorLock.lock()
-                    let newest = self.pendingHostCursors.removeValue(forKey: id)
-                    self.cursorLock.unlock()
-                    if self.control === dataChannel, dataChannel.readyState == .open, self.helloAcknowledged {
-                        self.deliverHostCursor(newest)
-                    }
-                }
-            }
-            return
-        }
+        if queueCursorUpdate(data, on: dataChannel) { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.control === dataChannel else { return }
             self.receive(buffer.data)

@@ -105,11 +105,13 @@ private:
     std::atomic<bool> input_target_ready_{false};
     std::atomic<bool> display_topology_changed_{false};
     std::atomic<bool> host_cursor_client_supported_{false};
+    std::atomic<bool> host_cursor_native_supported_{false};
     std::atomic<bool> host_cursor_sender_running_{false};
     std::thread host_cursor_sender_thread_;
     std::mutex host_cursor_target_mu_;
     RECT host_cursor_target_rect_{};
     uint32_t host_cursor_sequence_ = 0;
+    std::atomic<uint32_t> host_cursor_image_id_{0};
 
     std::thread worker_thread_;
     MonitorTargetInfo active_monitor_{};

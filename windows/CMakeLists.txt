@@ -66,6 +66,7 @@ set(TETHERXDR_SOURCES
     src/vdd/vdd_manager.cpp
     src/capture/dxgi_capture.cpp
     src/capture/cursor_compositor.cpp
+    src/capture/system_cursor_image.cpp
     src/encode/nvenc_encoder.cpp
     ${TETHERXDR_TRANSPORT_SOURCES}
     src/input/input_injector.cpp
@@ -87,6 +88,7 @@ target_include_directories(TetherXDR PRIVATE
 target_link_libraries(TetherXDR PRIVATE
     "${WV2_LIB_FILE}"
     d3d11
+    windowscodecs
     dxgi
     d3dcompiler
     windowsapp
@@ -146,14 +148,17 @@ if(TETHERXDR_BUILD_TESTS)
     target_link_libraries(tetherxdr_usb_device_smoke PRIVATE ws2_32)
     add_executable(tetherxdr_host_stream_smoke tests/host_stream_smoke.cpp
         src/core/engine.cpp src/core/usb_link_diagnostic.cpp src/vdd/vdd_manager.cpp src/capture/dxgi_capture.cpp src/capture/cursor_compositor.cpp
-        src/encode/nvenc_encoder.cpp ${TETHERXDR_TRANSPORT_SOURCES} src/input/input_injector.cpp src/input/virtual_keyboard.cpp
+        src/capture/system_cursor_image.cpp src/encode/nvenc_encoder.cpp ${TETHERXDR_TRANSPORT_SOURCES} src/input/input_injector.cpp src/input/virtual_keyboard.cpp
         src/audio/wasapi_capture.cpp)
     target_include_directories(tetherxdr_host_stream_smoke PRIVATE src ../protocol ${NV_HEADER_DIRS})
     target_link_libraries(tetherxdr_host_stream_smoke PRIVATE
-        d3d11 dxgi d3dcompiler ws2_32 iphlpapi bcrypt setupapi user32 gdi32 dwmapi advapi32 avrt mmdevapi winmm ole32 cfgmgr32 windowsapp)
+        d3d11 dxgi d3dcompiler ws2_32 iphlpapi bcrypt setupapi user32 gdi32 dwmapi advapi32 avrt mmdevapi winmm ole32 cfgmgr32 windowsapp windowscodecs)
     if(TETHERXDR_ENABLE_WEBRTC)
         target_link_libraries(tetherxdr_host_stream_smoke PRIVATE tetherxdr_webrtc)
     endif()
+    add_executable(tetherxdr_system_cursor_image tests/system_cursor_image.cpp src/capture/system_cursor_image.cpp)
+    target_include_directories(tetherxdr_system_cursor_image PRIVATE src ../protocol)
+    target_link_libraries(tetherxdr_system_cursor_image PRIVATE windowscodecs ole32 user32 gdi32)
     add_executable(tetherxdr_cursor_compositor_smoke tests/cursor_compositor_smoke.cpp src/capture/cursor_compositor.cpp)
     target_include_directories(tetherxdr_cursor_compositor_smoke PRIVATE src)
     target_link_libraries(tetherxdr_cursor_compositor_smoke PRIVATE d3d11 d3dcompiler)
@@ -171,6 +176,8 @@ if(TETHERXDR_BUILD_TESTS)
     set_tests_properties(transport_loopback PROPERTIES TIMEOUT 30)
     add_test(NAME usb_device_smoke_noop COMMAND tetherxdr_usb_device_smoke)
     set_tests_properties(usb_device_smoke_noop PROPERTIES TIMEOUT 5)
+    add_test(NAME system_cursor_image COMMAND tetherxdr_system_cursor_image --export-arrow "${CMAKE_CURRENT_SOURCE_DIR}/out/system-cursor50/extract/system-arrow-payload.bin")
+    set_tests_properties(system_cursor_image PROPERTIES TIMEOUT 10)
     add_test(NAME cursor_compositor_smoke COMMAND tetherxdr_cursor_compositor_smoke)
     set_tests_properties(cursor_compositor_smoke PROPERTIES TIMEOUT 15)
     add_test(NAME host_cursor_normalize COMMAND tetherxdr_host_cursor_normalize)

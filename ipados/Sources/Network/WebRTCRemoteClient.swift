@@ -23,6 +23,10 @@ private final class WebRTCDecoderFactory: RTCDefaultVideoDecoderFactory {
 /// iPad-side answerer for the authenticated, non-trickle TetherXDR WebRTC session.
 /// TXDR packets stay on the reliable data channel; video is delivered as native RTP.
 final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
+    enum Path: String {
+        case lan = "LAN", direct = "Direct UDP", turn = "TURN relay", tailscale = "Tailscale"
+    }
+
     struct Settings {
         var signalingBaseURL = ""
         var stunURL = "stun:stun.l.google.com:19302"
@@ -63,10 +67,15 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     private var sentMouseButtons: UInt8 = 0
     private var pendingMouseMove: TxdrMouseEvent?
     private var mouseRetry: DispatchWorkItem?
-    private var selectedICEPath = "ICE path"
+    private(set) var selectedPath: Path?
     private var helloSent = false
     private var helloAcknowledged = false
+    private var reconnectEnabled = false
+    private var reconnectAttempt = 0
+    private var reconnectWork: DispatchWorkItem?
     private var priorVideoPackets: [String: (received: Int64, lost: Int64)] = [:]
+    private var priorVideoBytes: (streamID: String, bytes: UInt64, uptime: TimeInterval)?
+    private var networkFeedback: TxdrWebRTCNetworkStats?
     private var samplingNetwork = false
     // The negotiated session has a single inbound video track. Difference the
     // counters only across reports for that same inbound RTP stream.
@@ -83,6 +92,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     private(set) var sessionTrafficBytes: UInt64?
     private(set) var roundTripMs: Double?
     private(set) var videoPacketLossPercent: Double?
+    private(set) var receivedVideoMbps: Double?
 
     override init() {
         RTCInitializeSSL()
@@ -104,6 +114,14 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     }
 
     func disconnect() {
+        reconnectEnabled = false
+        reconnectAttempt = 0
+        cancelReconnect()
+        resetConnection()
+        onStatus?(false, "Disconnected")
+    }
+
+    private func resetConnection() {
         signalingTask?.cancel()
         signalingTask = nil
         keyboardTimer?.cancel()
@@ -116,6 +134,9 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         peer?.close()
         peer = nil
         priorVideoPackets.removeAll()
+        priorVideoBytes = nil
+        networkFeedback = nil
+        receivedVideoMbps = nil
         priorFrameTimings = nil
         receiveBufferMs = nil
         videoDecodeMs = nil
@@ -125,7 +146,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         videoPacketLossPercent = nil
         helloSent = false
         helloAcknowledged = false
-        selectedICEPath = "ICE path"
+        selectedPath = nil
         supportsKeyboard = false
         supportsDisplayTargets = false
         supportsInputText = false
@@ -139,7 +160,6 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         pendingText = nil
         textTimeout?.cancel()
         textTimeout = nil
-        onStatus?(false, "Disconnected")
     }
 
     func suspend() {
@@ -204,7 +224,12 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         guard let control, control.readyState == .open else { return true }
         return control.bufferedAmount <= 4096
     }
-    func sendClientStats(_ stats: TxdrClientStats) { send(type: .clientStats, payload: stats.encode()) }
+    func sendClientStats(_ stats: TxdrClientStats) {
+        guard let control, control.bufferedAmount <= 4_096 else { return }
+        if send(type: .clientStats, payload: stats.encode(webRTCNetwork: networkFeedback)) {
+            networkFeedback = nil
+        }
+    }
 
     func sampleNetworkStats(completion: @escaping () -> Void) {
         guard let peer, !samplingNetwork else { return }
@@ -226,6 +251,8 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         var receivedInWindow: Int64 = 0
         var lostInWindow: Int64 = 0
         var frameTimings: FrameTimings?
+        var videoBytes: (streamID: String, bytes: UInt64, uptime: TimeInterval)?
+        let uptime = ProcessInfo.processInfo.systemUptime
         for (id, stats) in report.statistics {
             let values = stats.values
             if stats.type == "transport" {
@@ -233,8 +260,16 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
                     traffic = (traffic ?? 0) + sent.uint64Value + received.uint64Value
                 }
                 if let pairID = values["selectedCandidatePairId"] as? String,
-                   let rtt = report.statistics[pairID]?.values["currentRoundTripTime"] as? NSNumber {
-                    latency = rtt.doubleValue * 1_000
+                   let pair = report.statistics[pairID] {
+                    latency = (pair.values["currentRoundTripTime"] as? NSNumber).map { $0.doubleValue * 1_000 }
+                    let local = (pair.values["localCandidateId"] as? String).flatMap { report.statistics[$0] }
+                    let remote = (pair.values["remoteCandidateId"] as? String).flatMap { report.statistics[$0] }
+                    if let local = local?.values, let remote = remote?.values {
+                        selectedPath = Self.classifyPath(
+                            localType: local["candidateType"] as? String, remoteType: remote["candidateType"] as? String,
+                            localAddress: (local["address"] ?? local["ip"]) as? String,
+                            remoteAddress: (remote["address"] ?? remote["ip"]) as? String) ?? selectedPath
+                    }
                 }
             } else if stats.type == "inbound-rtp", values["kind"] as? String == "video",
                       let received = (values["packetsReceived"] as? NSNumber)?.int64Value,
@@ -244,6 +279,9 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
                     lostInWindow += max(0, lost - previous.lost)
                 }
                 videoPackets[id] = (received, lost)
+                if let bytes = values["bytesReceived"] as? NSNumber {
+                    videoBytes = (id, bytes.uint64Value, uptime)
+                }
                 if let decoded = (values["framesDecoded"] as? NSNumber)?.doubleValue, decoded > 0 {
                     frameTimings = FrameTimings(streamID: id,
                         emitted: (values["jitterBufferEmittedCount"] as? NSNumber)?.doubleValue,
@@ -266,6 +304,23 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         receiveBufferMs = meanMs(\.bufferSeconds, per: \.emitted)
         videoDecodeMs = meanMs(\.decodeSeconds, per: \.decoded)
         priorFrameTimings = frameTimings
+        receivedVideoMbps = nil
+        if let current = videoBytes, let previous = priorVideoBytes,
+           current.streamID == previous.streamID, current.bytes >= previous.bytes,
+           current.uptime > previous.uptime {
+            receivedVideoMbps = Double(current.bytes - previous.bytes) * 8 / (current.uptime - previous.uptime) / 1_000_000
+        }
+        priorVideoBytes = videoBytes
+        networkFeedback = TxdrWebRTCNetworkStats(
+            rttUs: Self.feedbackField(roundTripMs, multiplier: 1_000),
+            videoLossPpm: Self.feedbackField(videoPacketLossPercent, multiplier: 10_000, missing: UInt32.max),
+            receivedVideoKbps: Self.feedbackField(receivedVideoMbps, multiplier: 1_000),
+            jitterBufferUs: Self.feedbackField(receiveBufferMs, multiplier: 1_000))
+    }
+
+    private static func feedbackField(_ value: Double?, multiplier: Double, missing: UInt32 = 0) -> UInt32 {
+        guard let value, value.isFinite, value >= 0 else { return missing }
+        return UInt32(min((value * multiplier).rounded(), Double(UInt32.max - 1)))
     }
     func disconnectDisplay(completion: @escaping (Bool) -> Void) {
         onDisconnectAck = completion
@@ -399,11 +454,16 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             answerRequest.timeoutInterval = 10
             let (_, answerResponse) = try await URLSession.shared.data(for: answerRequest)
             guard (answerResponse as? HTTPURLResponse)?.statusCode == 204 else { throw Self.error("Answer submission failed") }
-            if !helloAcknowledged { onStatus?(false, "Negotiated · waiting for reliable control channel") }
+            if !helloAcknowledged {
+                onStatus?(false, "Negotiated · waiting for reliable control channel")
+                scheduleReconnect(after: 8)
+            }
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled else { return }
             onStatus?(false, error.localizedDescription)
+            scheduleReconnect(after: reconnectBackoff)
         }
     }
 
@@ -477,8 +537,13 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         case .helloAck:
             guard let ack = TxdrHelloAck(data: payload) else { return }
             helloAcknowledged = true
-            if ack.transportActive == 5 { selectedICEPath = "Direct UDP" }
-            if ack.transportActive == 6 { selectedICEPath = "TURN relay" }
+            if selectedPath == nil {
+                if ack.transportActive == 5 { selectedPath = .direct }
+                if ack.transportActive == 6 { selectedPath = .turn }
+            }
+            reconnectEnabled = true
+            reconnectAttempt = 0
+            cancelReconnect()
             supportsKeyboard = ack.supportsVirtualKeyboard
             supportsDisplayTargets = ack.supportsDisplayTargets
             supportsInputText = ack.supportsInputText
@@ -514,7 +579,45 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     }
 
     private var icePathLabel: String {
-        selectedICEPath
+        selectedPath?.rawValue ?? "ICE path"
+    }
+
+    static func classifyPath(localType: String?, remoteType: String?, localAddress: String?, remoteAddress: String?) -> Path? {
+        if localType == "relay" || remoteType == "relay" { return .turn }
+        guard localType != nil, remoteType != nil else { return nil }
+        let local = localAddress.flatMap(IPv4Address.init).map { Array($0.rawValue) }
+        let remote = remoteAddress.flatMap(IPv4Address.init).map { Array($0.rawValue) }
+        if let local, let remote {
+            func inTailscaleRange(_ bytes: [UInt8]) -> Bool { bytes[0] == 100 && (64...127).contains(bytes[1]) }
+            if inTailscaleRange(local), inTailscaleRange(remote) { return .tailscale }
+            let privateLAN = local[0] == 10 || (local[0] == 192 && local[1] == 168) ||
+                (local[0] == 172 && (16...31).contains(local[1]))
+            if localType == "host", remoteType == "host", privateLAN,
+               local.prefix(3).elementsEqual(remote.prefix(3)) { return .lan }
+        }
+        return .direct
+    }
+
+    private var reconnectBackoff: TimeInterval { min(8, pow(2, Double(max(0, reconnectAttempt - 1)))) }
+
+    private func cancelReconnect() {
+        reconnectWork?.cancel()
+        reconnectWork = nil
+    }
+
+    private func scheduleReconnect(after delay: TimeInterval) {
+        guard reconnectEnabled, !backgrounded, reconnectWork == nil, reconnectAttempt < 6 else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.reconnectWork = nil
+            guard self.reconnectEnabled, !self.backgrounded else { return }
+            self.reconnectAttempt += 1
+            self.resetConnection()
+            self.onStatus?(false, "Reconnecting WebRTC · \(self.reconnectAttempt)/6")
+            self.signalingTask = Task { @MainActor [weak self] in await self?.runSignaling() }
+        }
+        reconnectWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private static func decodePairingKey(_ text: String) -> Data? {
@@ -545,10 +648,13 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     private static func error(_ message: String) -> NSError { NSError(domain: "TetherXDR.WebRTC", code: 2, userInfo: [NSLocalizedDescriptionKey: message]) }
     private func reportICE() {
         let state = peer?.iceConnectionState
+        if state == .disconnected { scheduleReconnect(after: 2) }
+        if state == .failed || state == .closed { scheduleReconnect(after: reconnectBackoff) }
         // The authenticated, reliable control channel can remain open while
         // ICE checks another candidate. Preserve in-progress touches in that window.
         if helloAcknowledged, control?.readyState == .open,
            state != .failed, state != .closed {
+            if state == .connected || state == .completed { cancelReconnect() }
             onStatus?(true, "Connected · \(icePathLabel)")
             return
         }
@@ -616,8 +722,12 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
                         remoteCandidate remote: RTCIceCandidate, lastReceivedMs: Int, changeReason: String) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.peer === peerConnection else { return }
-            self.selectedICEPath = local.sdp.localizedCaseInsensitiveContains(" typ relay") ||
-                remote.sdp.localizedCaseInsensitiveContains(" typ relay") ? "TURN relay" : "Direct UDP"
+            let localFields = local.sdp.split(separator: " ")
+            let remoteFields = remote.sdp.split(separator: " ")
+            if localFields.count >= 8, remoteFields.count >= 8 {
+                self.selectedPath = Self.classifyPath(localType: String(localFields[7]), remoteType: String(remoteFields[7]),
+                    localAddress: String(localFields[4]), remoteAddress: String(remoteFields[4])) ?? self.selectedPath
+            }
             self.reportICE()
         }
     }
@@ -628,6 +738,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             self.startControlIfReady(dataChannel)
             if dataChannel.readyState == .closed {
                 self.onStatus?(false, "Disconnected")
+                self.scheduleReconnect(after: self.reconnectBackoff)
             }
         }
     }

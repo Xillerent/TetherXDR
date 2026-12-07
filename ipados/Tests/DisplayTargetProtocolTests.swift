@@ -29,6 +29,25 @@ struct DisplayTargetProtocolTests {
         precondition(immediateWebRTC.count == 88 &&
                      immediateWebRTC.readLE(UInt32.self, at: 8) == 0x40)
 
+        let clientStats = TxdrClientStats(fps: 118, decodeUs: 1, renderUs: 2, transferUs: 3, droppedFrames: 4,
+                                         decoderIsHw: 1, thermalState: 0, outputFlags: 0, outputWidth: 2420,
+                                         outputHeight: 1668, vsyncHz: 120, decodedFps: 119, submittedFps: 118,
+                                         lowPowerMode: false, queueWaitUs: 5)
+        let feedback = TxdrWebRTCNetworkStats(rttUs: 12_000, videoLossPpm: UInt32.max,
+                                             receivedVideoKbps: 9_500, jitterBufferUs: 3_000)
+        let extended = clientStats.encode(webRTCNetwork: feedback)
+        precondition(extended.count == 61 && extended.prefix(45) == clientStats.encode())
+        precondition(extended.readLE(UInt32.self, at: 45) == 12_000 &&
+                     extended.readLE(UInt32.self, at: 49) == UInt32.max &&
+                     extended.readLE(UInt32.self, at: 53) == 9_500 &&
+                     extended.readLE(UInt32.self, at: 57) == 3_000)
+        var link = Data(repeating: 0, count: 48)
+        link[44] = 3
+        link[45] = 60
+        precondition(TxdrLinkDiagnostics(data: link.prefix(44))?.adaptationState == nil)
+        precondition(TxdrLinkDiagnostics(data: link)?.adaptationState == .congestion)
+        precondition(TxdrLinkDiagnostics(data: link)?.adaptiveSendFPS == 60)
+
         let id = #"\\.\DISPLAY1"#
         var target = Data()
         target.appendLE(UInt16(1))

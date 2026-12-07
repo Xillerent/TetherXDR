@@ -128,6 +128,9 @@ public:
         init.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         init.encodeConfig = &config;
         if (!Check(api_->api.nvEncInitializeEncoder(encoder_, &init), error, "nvEncInitializeEncoder")) return false;
+        config_ = config;
+        init_ = init;
+        init_.encodeConfig = nullptr;
 
         NV_ENC_CREATE_BITSTREAM_BUFFER create{};
         create.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
@@ -137,6 +140,21 @@ public:
         // WebRTC receivers request an IDR when decoder recovery is needed.
         // A timer-driven, whole-frame quality reset makes smooth colors jump.
         gop_ = sdr_h264_ ? 0 : std::max<uint32_t>(fps * 2u, 1u);
+        return true;
+    }
+
+    bool ReconfigureBitrate(uint32_t bitrate, std::string& error) {
+        if (!encoder_ || submission_pending_) { error = "NVENC bitrate change requires an idle initialized session."; return false; }
+        NV_ENC_CONFIG config = config_;
+        config.rcParams.averageBitRate = std::max<uint32_t>(bitrate, sdr_h264_ ? 100000u : 1000000u);
+        config.rcParams.maxBitRate = config.rcParams.averageBitRate;
+        NV_ENC_INITIALIZE_PARAMS init = init_;
+        init.encodeConfig = &config;
+        NV_ENC_RECONFIGURE_PARAMS params{};
+        params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        params.reInitEncodeParams = init;
+        if (!Check(api_->api.nvEncReconfigureEncoder(encoder_, &params), error, "nvEncReconfigureEncoder")) return false;
+        config_ = config;
         return true;
     }
 
@@ -260,6 +278,8 @@ private:
     bool submission_pending_ = false;
     bool sdr_h264_ = false;
     uint32_t width_ = 0, height_ = 0, gop_ = 240;
+    NV_ENC_CONFIG config_{};
+    NV_ENC_INITIALIZE_PARAMS init_{};
 };
 
 DualNvEncEngine::DualNvEncEngine() = default;
@@ -308,13 +328,30 @@ bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t 
         if (!chroma_->Open(&api, device, width, static_cast<uint32_t>(height) * 2u,
                            refreshHz, chromaRate, presetGuid, false, false, last_error_)) { Shutdown(); return false; }
     }
-    width_ = width; height_ = height; refresh_hz_ = refreshHz; dual_ = dual444;
+    width_ = width; height_ = height; refresh_hz_ = refreshHz; bitrate_kbps_ = bitrateKbps; dual_ = dual444;
     return true;
 }
 
 void DualNvEncEngine::Shutdown() {
     chroma_.reset(); base_.reset();
-    width_ = height_ = refresh_hz_ = 0; frame_index_ = 0; dual_ = false;
+    width_ = height_ = refresh_hz_ = 0; bitrate_kbps_ = 0; frame_index_ = 0; dual_ = false;
+}
+
+bool DualNvEncEngine::SetBitrateKbps(uint32_t bitrateKbps) {
+    if (!base_ || bitrateKbps < 1) { last_error_ = "NVENC bitrate change requires an initialized session and nonzero rate."; return false; }
+    if (bitrateKbps == bitrate_kbps_) return true;
+    const uint64_t total = static_cast<uint64_t>(bitrateKbps) * 1000ULL;
+    const uint32_t baseRate = static_cast<uint32_t>(std::min<uint64_t>(total / (dual_ ? 3ULL : 1ULL), UINT32_MAX));
+    if (!base_->ReconfigureBitrate(baseRate, last_error_)) return false;
+    if (dual_) {
+        const uint32_t chromaRate = static_cast<uint32_t>(std::min<uint64_t>(total * 2ULL / 3ULL, UINT32_MAX));
+        if (!chroma_->ReconfigureBitrate(chromaRate, last_error_)) {
+            last_error_ = "Chroma NVENC bitrate reconfiguration failed after base stream changed: " + last_error_;
+            return false;
+        }
+    }
+    bitrate_kbps_ = bitrateKbps;
+    return true;
 }
 
 bool DualNvEncEngine::EncodeFrame(ID3D11Texture2D* baseTexture, ID3D11Texture2D* chromaP010,

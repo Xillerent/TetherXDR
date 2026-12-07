@@ -2,6 +2,12 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.50 · Build 52 · 2026-12-07
+
+- WebRTC 根据 iPad 回报的链路状态调节发送码率，并在持续拥塞时降低发送帧率。自定义码率作为上限。
+- 串流中的 XDR 菜单可切换「WebRTC 呈现：标准/低延迟」，可在同一连接里对照。
+- 性能浮窗显示实际 WebRTC 路径、目标与收发视频码率、自适应状态及有效发送帧率。已连接的 WebRTC 会话遇到断线会尝试重新连接。
+
 ## v0.1.0-alpha.49 · Build 51 · 2026-12-07
 
 - Windows 原生光标随桌面视频一起传输，保留系统指针的外观与大小。桌面箭头、网页手形和应用光标由 Windows 随画面更新。

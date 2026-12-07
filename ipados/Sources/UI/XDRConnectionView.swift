@@ -90,15 +90,15 @@ struct XDRConnectionView: View {
                         .pickerStyle(.segmented)
                         if preferences.webRTCCustomBitrate {
                             let range = ConnectionPreferences.webRTCBitrateRange
-                            LabeledContent(text("目标视频码率", "Target video bitrate"),
+                            LabeledContent(text("视频码率上限", "Video bitrate limit"),
                                            value: "\(preferences.webRTCBitrateMbps) Mbps")
                             Slider(value: Binding(get: { Double(preferences.webRTCBitrateMbps) },
                                                   set: { preferences.webRTCBitrateMbps = Int($0) }),
                                    in: Double(range.lowerBound)...Double(range.upperBound), step: 1) {
-                                Text(text("目标视频码率", "Target video bitrate"))
+                                Text(text("视频码率上限", "Video bitrate limit"))
                             }
-                            Text(text("实测码率随画面变化。目标超过链路带宽时，可能出现丢包和画面卡顿。",
-                                      "Actual bitrate varies with the picture. A target above the link capacity can cause packet loss and stutter."))
+                            Text(text("主机会根据网络状况调节码率，起步档和后续码率都受此上限约束。",
+                                      "The host adapts to the connection. This limit applies at startup and throughout streaming."))
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                     }

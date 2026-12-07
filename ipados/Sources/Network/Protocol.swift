@@ -219,6 +219,10 @@ struct TxdrHelloAck {
     }
 }
 
+enum TxdrWebRTCAdaptationState: UInt8 {
+    case probing = 1, stable, congestion, recovering, stale
+}
+
 struct TxdrLinkDiagnostics {
     var transportActive: UInt8
     var negotiatedRateState: UInt8
@@ -240,6 +244,8 @@ struct TxdrLinkDiagnostics {
     var hasCanonicalVerdict = false
     var roundTripUs: UInt32?
     var retransmitPpm: UInt32?
+    var adaptationState: TxdrWebRTCAdaptationState?
+    var adaptiveSendFPS: UInt8?
 
     init?(data: Data) {
         guard data.count >= TxdrProtocol.linkDiagnosticsSize else { return nil }
@@ -267,6 +273,11 @@ struct TxdrLinkDiagnostics {
             let retransmits = data.readLE(UInt32.self, at: 40)
             roundTripUs = rtt > 0 ? rtt : nil
             retransmitPpm = retransmits <= 1_000_000 ? retransmits : nil
+        }
+        if data.count >= 48 {
+            adaptationState = TxdrWebRTCAdaptationState(rawValue: data[data.startIndex + 44])
+            let sendFPS = data[data.startIndex + 45]
+            adaptiveSendFPS = sendFPS > 0 ? sendFPS : nil
         }
     }
 }
@@ -416,6 +427,13 @@ struct TxdrTouchPoint {
     }
 }
 
+struct TxdrWebRTCNetworkStats {
+    var rttUs: UInt32
+    var videoLossPpm: UInt32
+    var receivedVideoKbps: UInt32
+    var jitterBufferUs: UInt32
+}
+
 struct TxdrClientStats {
     var fps: Float
     var decodeUs: UInt32
@@ -433,7 +451,7 @@ struct TxdrClientStats {
     var lowPowerMode: Bool
     var queueWaitUs: UInt32
 
-    func encode() -> Data {
+    func encode(webRTCNetwork: TxdrWebRTCNetworkStats? = nil) -> Data {
         var d = Data(capacity: TxdrProtocol.clientStatsSize)
         d.appendLE(fps.bitPattern)
         d.appendLE(decodeUs)
@@ -450,6 +468,12 @@ struct TxdrClientStats {
         d.appendLE(submittedFps.bitPattern)
         d.append(lowPowerMode ? 1 : 0)
         d.appendLE(queueWaitUs)
+        if let webRTCNetwork {
+            d.appendLE(webRTCNetwork.rttUs)
+            d.appendLE(webRTCNetwork.videoLossPpm)
+            d.appendLE(webRTCNetwork.receivedVideoKbps)
+            d.appendLE(webRTCNetwork.jitterBufferUs)
+        }
         return d
     }
 }

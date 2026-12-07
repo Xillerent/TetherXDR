@@ -4,6 +4,7 @@
 #include "vdd/vdd_manager.h"
 #include "capture/dxgi_capture.h"
 #include "encode/nvenc_encoder.h"
+#include "encode/adaptive_rate_control.h"
 #include "transport/wired_transport.h"
 #include "input/input_injector.h"
 #include "input/virtual_keyboard.h"
@@ -50,6 +51,9 @@ private:
     AppConfig config_;
     WirelessProfilePayload wireless_profile_;
     WebRtcQualityPayload web_rtc_quality_{};
+    ClientWebRtcNetworkStats client_webrtc_stats_{};
+    uint64_t client_webrtc_stats_us_ = 0; // Protected by tel_mu_.
+    bool has_client_webrtc_stats_ = false; // Protected by tel_mu_.
     uint16_t session_native_width_ = 0;
     uint16_t session_native_height_ = 0;
 

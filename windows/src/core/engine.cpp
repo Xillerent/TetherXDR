@@ -739,6 +739,12 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
                 std::memcpy(&queueStats, payload.data() + sizeof(st) + sizeof(ClientCadenceStats), sizeof(queueStats));
                 telemetry_.client_decode_queue_wait_us = queueStats.mean_wait_us;
             }
+            constexpr size_t kClientWebRtcStatsOffset = sizeof(ClientStatsPayload) + sizeof(ClientCadenceStats) + sizeof(ClientDecodeQueueStats);
+            if (transport_.IsWebRtc() && payload.size() >= kClientWebRtcStatsOffset + sizeof(ClientWebRtcNetworkStats)) {
+                std::memcpy(&client_webrtc_stats_, payload.data() + kClientWebRtcStatsOffset, sizeof(client_webrtc_stats_));
+                client_webrtc_stats_us_ = MonotonicClock::NowMicros();
+                has_client_webrtc_stats_ = true;
+            }
             telemetry_.dropped_frames = st.dropped_frames;
             telemetry_.client_output_flags = st.output_flags;
             if (payload.size() >= sizeof(ClientStatsPayload)) {
@@ -805,6 +811,8 @@ void TetherEngine::HandleClientDisconnected() {
     telemetry_.status_text = "Waiting for iPad";
     telemetry_.active_transport = "None";
     telemetry_.has_client_stats = false;
+    has_client_webrtc_stats_ = false;
+    client_webrtc_stats_us_ = 0;
     telemetry_.has_client_cadence = false;
     telemetry_.has_client_output_metadata = false;
     telemetry_.client_output_flags = 0;
@@ -1051,6 +1059,9 @@ void TetherEngine::MainLoop() {
     CapturedGpuFrame lastFrame{}; // Textures belong to the current capture pipeline.
     AppConfig streamConfig;
     uint32_t streamBitrateKbps = 0;
+    uint32_t adaptiveBitrateKbps = 0;
+    uint16_t adaptiveSendFps = 0;
+    AdaptiveRateController adaptiveRate;
     bool firstFrameSent = false;
     FrameDeadlineWaiter frameWaiter;
     SteadyClock::time_point nextCaptureDeadline{};
@@ -1284,9 +1295,9 @@ void TetherEngine::MainLoop() {
                     const auto budgetKbps = streamConfig.refresh_hz > 60 ? highRefreshKbps : nominalKbps;
                     streamBitrateKbps = std::clamp(scaledKbps, 1000u, budgetKbps);
                 }
-                if (quality.target_bitrate_mbps != 0) {
-                    streamBitrateKbps = quality.target_bitrate_mbps * 1000u;
-                }
+                const uint32_t bitrateCap = quality.target_bitrate_mbps != 0
+                    ? quality.target_bitrate_mbps * 1000u : streamBitrateKbps;
+                streamBitrateKbps = std::min(streamBitrateKbps, bitrateCap);
                 streamConfig.codec = VideoCodec::H264;
                 streamConfig.chroma_mode = ChromaMode::Yuv420;
                 streamConfig.color_space = ColorSpace::SrgbRec709;
@@ -1295,8 +1306,14 @@ void TetherEngine::MainLoop() {
                 const char* colorProfileName = streamConfig.web_rtc_color_quality >= 2 ? "Max detail" :
                     streamConfig.web_rtc_color_quality == 1 ? "Detail" : "Balanced";
                 TXDR_LOG_INFO(std::string("WebRTC color profile: ") + colorProfileName +
-                              ", target video bitrate " + std::to_string(streamBitrateKbps) + " kb/s" +
-                              (quality.target_bitrate_mbps != 0 ? " (custom)." : " (auto)."));
+                              ", initial video bitrate " + std::to_string(streamBitrateKbps) +
+                              " kb/s, cap " + std::to_string(bitrateCap) + " kb/s.");
+                adaptiveRate.Reset(streamBitrateKbps, bitrateCap, streamConfig.refresh_hz);
+                adaptiveBitrateKbps = streamBitrateKbps;
+                adaptiveSendFps = streamConfig.refresh_hz;
+            } else {
+                adaptiveBitrateKbps = 0;
+                adaptiveSendFps = 0;
             }
             const auto& cfg = streamConfig;
             const uint16_t targetFps = std::max<uint16_t>(1, cfg.refresh_hz);
@@ -1581,11 +1598,51 @@ void TetherEngine::MainLoop() {
             diagnostic.refresh_hz = streamConfig.refresh_hz;
             diagnostic.color_space = static_cast<uint8_t>(streamConfig.color_space);
             diagnostic.chroma_mode = static_cast<uint8_t>(streamConfig.chroma_mode);
-            diagnostic.target_bitrate_kbps = streamBitrateKbps;
+            diagnostic.target_bitrate_kbps = transport_.IsWebRtc() ? adaptiveBitrateKbps : streamBitrateKbps;
             diagnostic.measured_payload_kbps = static_cast<uint32_t>(bytesWindow * 8.0 / (seconds * 1000.0));
             diagnostic.host_output_fps = static_cast<float>(framesWindow / seconds);
             {
                 std::lock_guard<std::mutex> lk(tel_mu_);
+                if (transport_.IsWebRtc()) {
+                    const bool feedbackPresent = has_client_webrtc_stats_ || telemetry_.rtt_us != 0;
+                    const bool feedbackStale = has_client_webrtc_stats_ &&
+                        (nowUs < client_webrtc_stats_us_ || nowUs - client_webrtc_stats_us_ > 6000000ULL);
+                    const auto& net = client_webrtc_stats_;
+                    const bool highLoss = has_client_webrtc_stats_ && net.video_loss_ppm != UINT32_MAX && net.video_loss_ppm >= 20000;
+                    const bool highRtt = (has_client_webrtc_stats_ && net.rtt_us >= 280000) || telemetry_.rtt_us >= 280000;
+                    const bool highJitter = has_client_webrtc_stats_ && net.jitter_buffer_us >= 180000;
+                    const uint32_t hostPayloadKbps = static_cast<uint32_t>(bytesWindow * 8.0 / (seconds * 1000.0));
+                    // A quiet desktop naturally produces few video bits. Compare the receiver only
+                    // when recent encoded payload proves the stream is actively using its budget.
+                    const bool lowThroughput = has_client_webrtc_stats_ && net.received_video_kbps != 0 &&
+                        hostPayloadKbps > adaptiveBitrateKbps * 55u / 100u &&
+                        uint64_t(net.received_video_kbps) * 100 < uint64_t(hostPayloadKbps) * 75;
+                    const bool queuePressure = telemetry_.has_client_decode_queue_wait && telemetry_.client_decode_queue_wait_us >= 120000;
+                    const bool congested = highLoss || highRtt || highJitter || lowThroughput || queuePressure;
+                    const bool severe = (has_client_webrtc_stats_ && net.video_loss_ppm != UINT32_MAX && net.video_loss_ppm >= 80000) ||
+                        ((has_client_webrtc_stats_ && net.rtt_us >= 600000) || telemetry_.rtt_us >= 600000);
+                    const uint32_t deliveredKbps = lowThroughput && (highLoss || highRtt || highJitter)
+                        ? net.received_video_kbps : 0;
+                    const auto decision = adaptiveRate.Update(nowUs, feedbackPresent, feedbackStale,
+                        congested, severe, queuePressure || highJitter, deliveredKbps);
+                    if (decision.bitrate_kbps != adaptiveBitrateKbps &&
+                        encoder_.SetBitrateKbps(decision.bitrate_kbps)) {
+                        adaptiveBitrateKbps = decision.bitrate_kbps;
+                        TXDR_LOG_INFO("WebRTC adaptive bitrate=" + std::to_string(adaptiveBitrateKbps) + " kb/s");
+                    } else if (decision.bitrate_kbps != adaptiveBitrateKbps) {
+                        TXDR_LOG_WARN("WebRTC adaptive NVENC bitrate update failed: " + encoder_.LastError());
+                    }
+                    if (decision.send_fps != adaptiveSendFps) {
+                        adaptiveSendFps = decision.send_fps;
+                        framePeriod = std::chrono::ceil<SteadyClock::duration>(std::chrono::duration<double>(1.0 / adaptiveSendFps));
+                        nextCaptureDeadline = SteadyClock::now() + framePeriod;
+                        TXDR_LOG_INFO("WebRTC adaptive send cadence=" + std::to_string(adaptiveSendFps) + " fps");
+                    }
+                    diagnostic.adaptation_state = static_cast<uint8_t>(decision.state);
+                    diagnostic.adaptive_send_fps = static_cast<uint8_t>(std::min<uint16_t>(adaptiveSendFps, 255));
+                    diagnostic.refresh_hz = adaptiveSendFps;
+                    diagnostic.target_bitrate_kbps = adaptiveBitrateKbps;
+                }
                 telemetry_.bitrate_mbps = static_cast<float>(bytesWindow * 8.0 / (seconds * 1000000.0));
                 telemetry_.host_fps = static_cast<float>(framesWindow / seconds);
                 telemetry_.tcp_retransmit_ratio_ppm = retransmitRatioPpm;

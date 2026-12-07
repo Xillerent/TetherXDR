@@ -426,6 +426,24 @@ struct ClientDecodeQueueStats {
 };
 static_assert(sizeof(ClientDecodeQueueStats) == 4, "ClientDecodeQueueStats must be 4 bytes");
 
+// Optional WebRTC feedback after the 45-byte ClientStats prefix.
+struct ClientWebRtcNetworkStats {
+    uint32_t rtt_us;              // 0 when unavailable
+    uint32_t video_loss_ppm;      // UINT32_MAX when unavailable
+    uint32_t received_video_kbps; // 0 when idle or unavailable; excludes non-video traffic
+    uint32_t jitter_buffer_us;    // 0 when unavailable
+};
+static_assert(sizeof(ClientWebRtcNetworkStats) == 16);
+
+enum class WebRtcAdaptationState : uint8_t {
+    Unavailable = 0,
+    Probing = 1,
+    Stable = 2,
+    Congestion = 3,
+    Recovering = 4,
+    Stale = 5,
+};
+
 struct SetupStatusPayload { uint32_t stage; uint32_t windows_problem_code; };
 static_assert(sizeof(SetupStatusPayload) == 8);
 
@@ -449,11 +467,15 @@ struct LinkDiagnosticsPayload {
     uint16_t verdict_reasons;           // optional v1 extension: OutputVerdictReason mask
     uint32_t rtt_us;                     // optional v2 extension; 0=unavailable
     uint32_t tcp_retransmit_ratio_ppm;   // optional v2 estimate; 0xffffffff=unavailable
+    uint8_t  adaptation_state;          // optional v3 extension: WebRtcAdaptationState
+    uint8_t  adaptive_send_fps;         // current WebRTC send cap; 0 when unavailable
+    uint16_t reserved_adaptation;
 };
 static_assert(offsetof(LinkDiagnosticsPayload, verdict_state) == 32, "LinkDiagnosticsPayload v1 prefix must stay 32 bytes");
 static_assert(offsetof(LinkDiagnosticsPayload, rtt_us) == 36, "LinkDiagnosticsPayload v2 RTT must start at byte 36");
 static_assert(offsetof(LinkDiagnosticsPayload, tcp_retransmit_ratio_ppm) == 40, "LinkDiagnosticsPayload v2 retransmit estimate must start at byte 40");
-static_assert(sizeof(LinkDiagnosticsPayload) == 44, "LinkDiagnosticsPayload with optional v2 extension must be 44 bytes");
+static_assert(offsetof(LinkDiagnosticsPayload, adaptation_state) == 44);
+static_assert(sizeof(LinkDiagnosticsPayload) == 48);
 
 struct DisplayStatePayload {
     uint8_t  state;              // DisplayPowerState

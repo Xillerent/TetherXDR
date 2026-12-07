@@ -157,6 +157,8 @@ final class TelemetryState {
     var targetBitrateMbps: Double = 0
     var measuredPayloadMbps: Double = 0
     var hasLinkDiagnostics = false
+    var adaptationState: TxdrWebRTCAdaptationState?
+    var adaptiveSendFPS: UInt8?
     var tcpRoundTripMs: Double?
     var tcpRetransmitPercent: Double?
     var hostOutputFps: Double = 0
@@ -189,6 +191,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var webRTCDrawableProxy: RTCMTLDrawablePresentationProxy?
     private var webRTCPresentationGeneration: UInt64 = 0
     private var webRTCReceivedFrameSequence: UInt64 = 0
+    /// Runtime-only A/B switch. The stable RTCMTL path remains the default.
+    private var webRTCLowLatencyMode = false
+    private let webRTCDrawRequestLock = NSLock()
+    private var webRTCDrawRequestPending = false
     private let audioPlayer = LowLatencyAudioPlayer()
     private let decodeQueue = DispatchQueue(label: "com.tetherxdr.decode", qos: .userInteractive)
 
@@ -929,6 +935,13 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                               icon: "wifi", enabled: !awaitingDisconnect, opensPage: true) { [weak self] in
             self?.showConnectionPreferences()
         }
+        let presentationMode = Item(
+            title: isChinese
+                ? "WebRTC 呈现：\(webRTCLowLatencyMode ? "低延迟" : "标准")"
+                : "WebRTC Presentation: \(webRTCLowLatencyMode ? "Low Latency" : "Standard")",
+            icon: "speedometer", enabled: connectionPreferences.webRTC) { [weak self] in
+                self?.setWebRTCLowLatencyMode(!(self?.webRTCLowLatencyMode ?? false))
+            }
         let recoverInput = Item(title: isChinese ? "恢复笔和触控" : "Recover Pen and Touch", icon: "pencil") { [weak self] in
             self?.resetInputForwarding()
         }
@@ -941,7 +954,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                           enabled: !awaitingDisconnect, opensPage: true) { [weak self] in
             self?.showDisplayTargetPicker()
         }
-        let menu = XDRMenuController(items: [nativeKeyboard, screen, connection, settings, recoverInput,
+        let menu = XDRMenuController(items: [nativeKeyboard, screen, connection, presentationMode, settings, recoverInput,
                                              appInfo, connectionAction()])
         menu.popoverPresentationController?.sourceView = pillButton
         menu.popoverPresentationController?.sourceRect = pillButton.bounds
@@ -1250,6 +1263,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         statsLock.unlock()
         telemetry.tcpRoundTripMs = nil
         telemetry.tcpRetransmitPercent = nil
+        telemetry.adaptationState = nil
+        telemetry.adaptiveSendFPS = nil
         hostSupportsVirtualKeyboard = false
         hostSupportsDisplayTargets = false
         hostSupportsInputText = false
@@ -1437,6 +1452,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.telemetry.colorSpace = diagnostic.colorSpace
                 self.telemetry.chromaMode = diagnostic.chromaMode
                 self.telemetry.targetBitrateMbps = Double(diagnostic.targetBitrateKbps) / 1000.0
+                self.telemetry.adaptationState = diagnostic.adaptationState
+                self.telemetry.adaptiveSendFPS = diagnostic.adaptiveSendFPS
                 self.telemetry.measuredPayloadMbps = Double(diagnostic.measuredPayloadKbps) / 1000.0
                 self.telemetry.hasLinkDiagnostics = true
                 self.telemetry.hostOutputFps = Double(diagnostic.hostOutputFps)
@@ -1523,7 +1540,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             DispatchQueue.main.async {
                 guard let self, self.connectionPreferences.webRTC else { return }
                 self.server.onConnectionStateChanged?(connected, message)
-                if connected { self.telemetry.transportLabel = "WebRTC · " + (message.components(separatedBy: " · ").last ?? "ICE") }
             }
         }
         webRTC.onHelloAck = { [weak self] ack in self?.server.onHelloAck?(ack) }
@@ -1566,6 +1582,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     self.statsLock.unlock()
                     self.webRTCDrawableProxy?.didReceiveFrame(sequence: receivedSequence, receivedAt: receivedAt,
                                                               generation: presentationGeneration)
+                    if self.isWebRTCLowLatencyEnabled {
+                        self.requestWebRTCFrameDraw(generation: presentationGeneration)
+                    }
                 }
                 self.webRTCVideoRenderer = renderer
                 self.webRTCDrawableProxy?.activate(generation: presentationGeneration) { [weak self] token, micros in
@@ -1620,10 +1639,54 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let proxy = RTCMTLDrawablePresentationProxy()
         proxy.forwarder = forwarder
         metalView.delegate = proxy
-        // Keep RTCMTLVideoView active for frame reception. The display link
-        // additionally requests draws at the negotiated refresh rate.
-        metalView.isPaused = false
+        // Standard mode keeps the established RTCMTL schedule. Low latency
+        // pauses MTK's independent clock and requests a draw on each newest frame.
+        metalView.isPaused = webRTCLowLatencyMode
         webRTCDrawableProxy = proxy
+    }
+
+    private func setWebRTCLowLatencyMode(_ enabled: Bool) {
+        webRTCDrawRequestLock.lock()
+        guard webRTCLowLatencyMode != enabled else {
+            webRTCDrawRequestLock.unlock()
+            return
+        }
+        webRTCLowLatencyMode = enabled
+        webRTCDrawRequestLock.unlock()
+        webRTCMetalView?.isPaused = enabled
+        if enabled, webRTCVideoTrack != nil {
+            requestWebRTCFrameDraw(generation: webRTCPresentationGeneration)
+        }
+    }
+
+    private func requestWebRTCFrameDraw(generation: UInt64) {
+        webRTCDrawRequestLock.lock()
+        guard !webRTCDrawRequestPending else {
+            webRTCDrawRequestLock.unlock()
+            return
+        }
+        webRTCDrawRequestPending = true
+        webRTCDrawRequestLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.webRTCDrawRequestLock.lock()
+            self.webRTCDrawRequestPending = false
+            self.webRTCDrawRequestLock.unlock()
+            guard self.isWebRTCLowLatencyEnabled,
+                  self.webRTCPresentationGeneration == generation,
+                  self.connectionPreferences.webRTC,
+                  !self.webRTCVideoView.isHidden,
+                  let metalView = self.webRTCMetalView else { return }
+            // RTCMTLVideoView has already received the frame; its renderer keeps
+            // only the newest buffer, so this coalesced request never queues frames.
+            metalView.draw()
+        }
+    }
+
+    private var isWebRTCLowLatencyEnabled: Bool {
+        webRTCDrawRequestLock.lock()
+        defer { webRTCDrawRequestLock.unlock() }
+        return webRTCLowLatencyMode
     }
 
     private func configureWebRTCFrameRate(_ fps: UInt16) {
@@ -1642,7 +1705,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         statsLock.lock()
         vsyncCallbacksInWindow += 1
         statsLock.unlock()
-        if connectionPreferences.webRTC, let webRTCMetalView, webRTCDrawableProxy != nil,
+        if !webRTCLowLatencyMode, connectionPreferences.webRTC, let webRTCMetalView, webRTCDrawableProxy != nil,
            !webRTCVideoView.isHidden {
             webRTCMetalView.draw()
             return
@@ -1723,9 +1786,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     queueWaitUs: meanQueueWaitUs
                 )
                 self.sendClientStats(stats)
-                if self.connectionPreferences.webRTC && !self.hudContainer.isHidden &&
-                    (self.hudMetrics[.sessionTraffic] || self.hudMetrics[.connectionLatency] || self.hudMetrics[.packetLoss] ||
-                     self.hudMetrics[.queue] || self.hudMetrics[.decode]) {
+                if self.connectionPreferences.webRTC {
                     self.webRTC.sampleNetworkStats { [weak self] in self?.updateHudLabel() }
                 }
 
@@ -1792,10 +1853,34 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             (isChinese ? "无线直连" : "Wireless Direct")
         case 4: return isChinese ? "跨网中继" : "Wireless Relay"
         case 5: return isChinese ? "WebRTC 直连" : "WebRTC Direct"
-        case 6: return isChinese ? "WebRTC 中继" : "WebRTC Relay"
+        case 6: return isChinese ? "WebRTC · TURN 中继" : "WebRTC · TURN relay"
         case 7: return "WebRTC"
         default: return "USB usbmuxd"
         }
+    }
+
+    private var measuredTransportLabel: String {
+        guard connectionPreferences.webRTC, let path = webRTC.selectedPath else { return telemetry.transportLabel }
+        switch path {
+        case .lan: return isChinese ? "WebRTC · LAN 直连" : "WebRTC · LAN direct"
+        case .direct: return isChinese ? "WebRTC · UDP 直连" : "WebRTC · UDP direct"
+        case .turn: return isChinese ? "WebRTC · TURN 中继" : "WebRTC · TURN relay"
+        case .tailscale: return "WebRTC · Tailscale"
+        }
+    }
+
+    private var adaptiveLinkStatus: String? {
+        guard connectionPreferences.webRTC, let state = telemetry.adaptationState else { return nil }
+        let status: String
+        switch state {
+        case .probing: status = isChinese ? "自适应：探测带宽" : "Adaptive: probing bandwidth"
+        case .stable: status = isChinese ? "自适应：稳定" : "Adaptive: stable"
+        case .congestion: status = isChinese ? "自适应：拥塞降档" : "Adaptive: reducing for congestion"
+        case .recovering: status = isChinese ? "自适应：逐步升档" : "Adaptive: increasing gradually"
+        case .stale: status = isChinese ? "自适应：等待网络反馈" : "Adaptive: waiting for feedback"
+        }
+        let sendFPS = telemetry.adaptiveSendFPS.map { " · \($0) FPS" } ?? ""
+        return status + sendFPS
     }
 
     private func updateHudLabel() {
@@ -1904,9 +1989,15 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 (.presentedSize, text("已呈现 \(presentedSize)", "Presented size \(presentedSize)"))
             ]),
             hudMetrics.line([
-                (.connection, telemetry.transportLabel),
-                (.measuredBitrate, text("实测 \(decimal(measured, places: 1)) Mb/s", "Measured \(decimal(measured, places: 1)) Mb/s")),
+                (.connection, measuredTransportLabel),
+                (.measuredBitrate, text("实发 \(decimal(measured, places: 1)) Mb/s", "Sent \(decimal(measured, places: 1)) Mb/s")),
                 (.targetBitrate, text("目标 \(decimal(telemetry.targetBitrateMbps)) Mb/s", "Target \(decimal(telemetry.targetBitrateMbps)) Mb/s"))
+            ]),
+            hudMetrics.line([
+                (.linkAdaptation, adaptiveLinkStatus),
+                (.measuredBitrate, isWebRTC ? webRTC.receivedVideoMbps.map {
+                    text("收视频 \(decimal($0, places: 1)) Mb/s", "Video received \(decimal($0, places: 1)) Mb/s")
+                } : nil)
             ]),
             hudMetrics.line([(.negotiatedRate, activeTransport < 3 ? linkRate : nil),
                              (.cable, activeTransport < 3 ? cableRate : nil)]),

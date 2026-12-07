@@ -31,6 +31,10 @@ int main() {
     cursor.flags = CURSOR_SHOWING | CURSOR_SUPPRESSED;
     ok &= !NormalizeSystemCursor(cursor, target, x, y, shape);
     cursor.flags = CURSOR_SHOWING;
+    cursor.hCursor = reinterpret_cast<HCURSOR>(static_cast<uintptr_t>(0x12345));
+    cursor.ptScreenPos = POINT{-960, 640};
+    ok &= !NormalizeSystemCursor(cursor, target, x, y, shape) && shape == kHostCursorHidden;
+    cursor.flags = CURSOR_SHOWING;
     cursor.ptScreenPos = POINT{0, 1180};
     ok &= !NormalizeSystemCursor(cursor, target, x, y, shape);
     const RECT invalid{10, 10, 10, 20};

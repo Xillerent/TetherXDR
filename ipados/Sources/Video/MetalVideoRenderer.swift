@@ -240,6 +240,7 @@ final class MetalVideoRenderer {
             }
             enc.endEncoding()
 
+            #if !targetEnvironment(simulator)
             if !isBlack {
                 var presentedOutputFlags: UInt16 = 0
                 let presentedWidth = baseBuf.map { UInt16(clamping: CVPixelBufferGetWidth($0)) } ?? 0
@@ -270,6 +271,7 @@ final class MetalVideoRenderer {
                     self?.onFramePresented?(UInt32(us), presentedOutputFlags, presentedWidth, presentedHeight)
                 }
             }
+            #endif
             cmdBuf.present(drawable)
             cmdBuf.addCompletedHandler { [weak self, cvMetalTextures] completedBuffer in
                 _ = cvMetalTextures // Retain CoreVideo wrappers until GPU work completes.

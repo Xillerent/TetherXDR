@@ -810,7 +810,8 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) return 0;
         if (FAILED(hr)) return -1;
         pointerChanged = UpdateDuplicationPointer(frameInfo);
-        if (frameInfo.LastMouseUpdateTime.QuadPart != 0 || frameInfo.PointerShapeBufferSize != 0) {
+        if (frameInfo.PointerPosition.Visible &&
+            (frameInfo.LastMouseUpdateTime.QuadPart != 0 || frameInfo.PointerShapeBufferSize != 0)) {
             cursor_hiding_supported_.store(true, std::memory_order_release);
         }
         hr = desktopRes.As(&srcTex);

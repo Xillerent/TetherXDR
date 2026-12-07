@@ -9,8 +9,8 @@ options:
 settings:
   base:
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "50"
-    TETHERXDR_RELEASE_VERSION: "0.1.0-alpha.48"
+    CURRENT_PROJECT_VERSION: "49"
+    TETHERXDR_RELEASE_VERSION: "0.1.0-alpha.47"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "2"
     SUPPORTS_MACCATALYST: NO
@@ -53,11 +53,6 @@ targets:
     deploymentTarget: "18.0"
     sources:
       - path: Tests/UIKitRendering
-        excludes:
-          - Fixtures
-      - path: Tests/UIKitRendering/Fixtures/windows-arrow.bin
-        optional: true
-        buildPhase: resources
     dependencies:
       - target: TetherXDR
       - package: WebRTC

@@ -4,7 +4,6 @@
 #include "core/clock.h"
 #include "core/logger.h"
 #include "core/host_cursor.h"
-#include "capture/system_cursor_image.h"
 #include "transport/usbmux_client.h"
 
 #include <algorithm>
@@ -593,11 +592,6 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             host_cursor_client_supported_.store(
                 transport_.IsWebRtc() && (req.capability_flags & kCapabilityWebRtcCursorOverlay) != 0,
                 std::memory_order_release);
-            host_cursor_native_supported_.store(
-                transport_.IsWebRtc() &&
-                    (req.capability_flags & (kCapabilityWebRtcCursorOverlay | kCapabilityWebRtcNativeCursor)) ==
-                        (kCapabilityWebRtcCursorOverlay | kCapabilityWebRtcNativeCursor),
-                std::memory_order_release);
             if (transport_.IsWebRtc()) {
                 transport_.SetWebRtcImmediatePlayout((req.capability_flags & kCapabilityWebRtcImmediatePlayout) != 0);
                 std::lock_guard<std::mutex> lk(cfg_mu_);
@@ -807,7 +801,6 @@ void TetherEngine::PumpVirtualKeyboard(uint64_t nowUs) {
 void TetherEngine::HandleClientDisconnected() {
     TXDR_LOG_INFO("iPad stream disconnected.");
     host_cursor_client_supported_.store(false, std::memory_order_release);
-    host_cursor_native_supported_.store(false, std::memory_order_release);
     host_cursor_sender_running_.store(false, std::memory_order_release);
     capture_.SetHostCursorOverlayActive(false);
     input_target_ready_.store(false);
@@ -955,10 +948,7 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
 
     const bool hostCursorEnabled = host_cursor_client_supported_.load(std::memory_order_acquire) &&
                                    transport_.IsWebRtc();
-    const bool nativeHostCursor = hostCursorEnabled &&
-                                  host_cursor_native_supported_.load(std::memory_order_acquire);
-    // The system cursor remains in captured video until its actual PNG is sent.
-    capture_.SetHostCursorOverlayActive(hostCursorEnabled && !nativeHostCursor);
+    capture_.SetHostCursorOverlayActive(hostCursorEnabled);
 
     {
         std::lock_guard<std::mutex> lk(tel_mu_);
@@ -1058,22 +1048,10 @@ void TetherEngine::StartHostCursorSender() {
 }
 
 void TetherEngine::StopHostCursorSender() {
-    const bool wasRunning = host_cursor_sender_running_.exchange(false, std::memory_order_acq_rel);
+    host_cursor_sender_running_.store(false, std::memory_order_release);
     if (host_cursor_sender_thread_.joinable() &&
         host_cursor_sender_thread_.get_id() != std::this_thread::get_id()) {
         host_cursor_sender_thread_.join();
-    }
-    if (wasRunning && host_cursor_client_supported_.load(std::memory_order_acquire) && transport_.IsWebRtc()) {
-        if (host_cursor_native_supported_.load(std::memory_order_acquire)) {
-            HostCursorPositionPayload hidden{};
-            hidden.sequence = ++host_cursor_sequence_;
-            hidden.image_id = 0;
-            (void)transport_.TrySendWebRtcCursorPosition(hidden);
-        } else {
-            HostCursorPayload hidden{};
-            hidden.sequence = ++host_cursor_sequence_;
-            (void)transport_.TrySendWebRtcCursor(hidden);
-        }
     }
 }
 
@@ -1081,55 +1059,17 @@ void TetherEngine::HostCursorSenderLoop() {
     bool haveLast = false;
     bool fallbackRequested = false;
     HostCursorPayload last{};
-    const bool nativeCursor = host_cursor_native_supported_.load(std::memory_order_acquire);
-    SystemCursorImage cachedImage{};
-    HCURSOR cachedHandle = nullptr;
-    HCURSOR refreshCandidateHandle = nullptr;
-    SystemCursorImage refreshCandidate{};
-    uint32_t refreshCandidateStableSamples = 0;
-    uint64_t nextImageAuditUs = 0;
-    RECT cachedDesktopRect{};
-    bool haveCachedDesktopRect = false;
-    uint32_t imageId = 0;
-    uint32_t sentImageId = 0;
-    uint32_t lastPositionImageId = 0;
-    uint64_t nextImageReadRetryUs = 0;
     uint32_t sampleFailures = 0;
     uint32_t sendFailures = 0;
     uint64_t nextIsolationRetryUs = 0;
     uint64_t nextHeartbeatUs = 0;
     uint32_t isolationBackoffMs = 250;
-    auto sendHidden = [&]() {
-        const uint32_t sequence = ++host_cursor_sequence_;
-        bool sent = false;
-        if (nativeCursor) {
-            HostCursorPositionPayload hidden{};
-            hidden.sequence = sequence;
-            hidden.image_id = 0;
-            sent = transport_.TrySendWebRtcCursorPosition(hidden);
-        } else {
-            HostCursorPayload hidden{};
-            hidden.sequence = sequence;
-            sent = transport_.TrySendWebRtcCursor(hidden);
-        }
-        if (sent) {
-            haveLast = false;
-            lastPositionImageId = 0;
-        }
-        return sent;
-    };
     while (host_cursor_sender_running_.load(std::memory_order_acquire) &&
            host_cursor_client_supported_.load(std::memory_order_acquire) && streaming_active_.load()) {
         RECT target{};
         {
             std::lock_guard<std::mutex> lock(host_cursor_target_mu_);
             target = host_cursor_target_rect_;
-        }
-        if (nativeCursor && (!haveCachedDesktopRect || !EqualRect(&cachedDesktopRect, &target))) {
-            cachedDesktopRect = target;
-            haveCachedDesktopRect = true;
-            cachedHandle = nullptr;
-            cachedImage = {};
         }
         CURSORINFO info{};
         info.cbSize = sizeof(info);
@@ -1139,126 +1079,15 @@ void TetherEngine::HostCursorSenderLoop() {
         uint8_t shape = kHostCursorHidden;
         bool unsupportedVisible = !valid && ++sampleFailures >= 3;
         if (valid) sampleFailures = 0;
-        const bool cursorOnTarget = valid && target.right > target.left + 1 && target.bottom > target.top + 1 &&
-            (info.flags & CURSOR_SHOWING) &&
+        if (valid && (info.flags & CURSOR_SHOWING) &&
             (info.flags & CURSOR_SUPPRESSED) == 0 &&
             info.ptScreenPos.x >= target.left && info.ptScreenPos.x < target.right &&
-            info.ptScreenPos.y >= target.top && info.ptScreenPos.y < target.bottom;
-        if (cursorOnTarget) {
-            if (nativeCursor) {
-                const LONG desktopWidth = target.right - target.left;
-                const LONG desktopHeight = target.bottom - target.top;
-                valid = desktopWidth <= 65535 && desktopHeight <= 65535;
-                if (valid) {
-                    cursor.x = static_cast<float>(info.ptScreenPos.x - target.left) /
-                               static_cast<float>(desktopWidth - 1);
-                    cursor.y = static_cast<float>(info.ptScreenPos.y - target.top) /
-                               static_cast<float>(desktopHeight - 1);
-                    cursor.x = std::clamp(cursor.x, 0.0f, 1.0f);
-                    cursor.y = std::clamp(cursor.y, 0.0f, 1.0f);
-                }
-                if (info.hCursor != cachedHandle) {
-                    cachedHandle = nullptr;
-                    cachedImage = {};
-                    imageId = 0;
-                    sentImageId = 0;
-                    lastPositionImageId = 0;
-                    refreshCandidate = {};
-                    refreshCandidateHandle = nullptr;
-                    refreshCandidateStableSamples = 0;
-                    nextImageAuditUs = 0;
-                }
-                if (valid && (info.hCursor != cachedHandle ||
-                              (cachedImage.png.empty() && MonotonicClock::NowMicros() >= nextImageReadRetryUs))) {
-                    SystemCursorImage candidate{};
-                    if (ReadSystemCursorImage(info.hCursor, candidate)) {
-                        cachedImage = std::move(candidate);
-                        cachedHandle = info.hCursor;
-                        imageId = host_cursor_image_id_.fetch_add(1, std::memory_order_relaxed) + 1;
-                        if (imageId == 0) imageId = host_cursor_image_id_.fetch_add(1, std::memory_order_relaxed) + 1;
-                        nextImageAuditUs = MonotonicClock::NowMicros() + 3000000ULL;
-                    } else {
-                        valid = false;
-                        cachedImage = {};
-                        cachedHandle = info.hCursor;
-                        nextImageReadRetryUs = MonotonicClock::NowMicros() + 1000000ULL;
-                    }
-                }
-                // Theme/custom-cursor settings can replace pixels while Windows
-                // keeps the same handle. Audit only every few seconds; a changed
-                // frame is kept on video until two identical samples prove stable.
-                if (valid && !cachedImage.png.empty() && MonotonicClock::NowMicros() >= nextImageAuditUs &&
-                    cursor.x == last.x && cursor.y == last.y) {
-                    SystemCursorImage refreshed{};
-                    const uint64_t auditUs = MonotonicClock::NowMicros();
-                    if (!ReadSystemCursorImage(info.hCursor, refreshed)) {
-                        valid = false;
-                        refreshCandidateHandle = info.hCursor;
-                        refreshCandidateStableSamples = 1;
-                        refreshCandidate = {};
-                    } else if (refreshed.png != cachedImage.png || refreshed.width != cachedImage.width ||
-                               refreshed.height != cachedImage.height || refreshed.hotspot_x != cachedImage.hotspot_x ||
-                               refreshed.hotspot_y != cachedImage.hotspot_y) {
-                        if (refreshCandidateHandle == info.hCursor && refreshCandidate.png == refreshed.png &&
-                            refreshCandidate.width == refreshed.width && refreshCandidate.height == refreshed.height &&
-                            refreshCandidate.hotspot_x == refreshed.hotspot_x &&
-                            refreshCandidate.hotspot_y == refreshed.hotspot_y) {
-                            ++refreshCandidateStableSamples;
-                        } else {
-                            refreshCandidate = std::move(refreshed);
-                            refreshCandidateHandle = info.hCursor;
-                            refreshCandidateStableSamples = 1;
-                        }
-                        if (refreshCandidateStableSamples >= 2) {
-                            cachedImage = std::move(refreshCandidate);
-                            imageId = host_cursor_image_id_.fetch_add(1, std::memory_order_relaxed) + 1;
-                            if (imageId == 0) imageId = host_cursor_image_id_.fetch_add(1, std::memory_order_relaxed) + 1;
-                            sentImageId = 0;
-                            refreshCandidate = {};
-                            refreshCandidateHandle = nullptr;
-                            refreshCandidateStableSamples = 0;
-                        } else {
-                            valid = false;
-                        }
-                    } else {
-                        refreshCandidate = {};
-                        refreshCandidateHandle = nullptr;
-                        refreshCandidateStableSamples = 0;
-                    }
-                    nextImageAuditUs = auditUs + 3000000ULL;
-                }
-                if (refreshCandidateHandle == info.hCursor && refreshCandidateStableSamples != 0) valid = false;
-                if (cachedImage.png.empty()) valid = false;
-                if (!capture_.CanHideSystemCursor()) valid = false;
-                unsupportedVisible = !valid;
-            } else {
-                valid = NormalizeSystemCursor(info, target, cursor.x, cursor.y, shape);
-                unsupportedVisible = !valid;
-                if (valid) cursor.shape = shape;
-            }
+            info.ptScreenPos.y >= target.top && info.ptScreenPos.y < target.bottom) {
+            valid = NormalizeSystemCursor(info, target, cursor.x, cursor.y, shape);
+            unsupportedVisible = !valid;
+            if (valid) cursor.shape = shape;
         } else {
-            if (nativeCursor) valid = false;
             cursor.shape = kHostCursorHidden;
-        }
-
-        if (nativeCursor && valid && cursorOnTarget && imageId != 0 && sentImageId != imageId) {
-            const LONG desktopWidth = target.right - target.left;
-            const LONG desktopHeight = target.bottom - target.top;
-            HostCursorImageHeader image{};
-            image.image_id = imageId;
-            image.width = cachedImage.width;
-            image.height = cachedImage.height;
-            image.hotspot_x = cachedImage.hotspot_x;
-            image.hotspot_y = cachedImage.hotspot_y;
-            image.desktop_width = static_cast<uint16_t>(desktopWidth);
-            image.desktop_height = static_cast<uint16_t>(desktopHeight);
-            if (transport_.TrySendWebRtcCursorImage(image, cachedImage.png.data(),
-                                                    static_cast<uint32_t>(cachedImage.png.size()))) {
-                sentImageId = imageId;
-                sendFailures = 0;
-            } else {
-                ++sendFailures;
-            }
         }
 
         const uint64_t nowUs = MonotonicClock::NowMicros();
@@ -1270,7 +1099,10 @@ void TetherEngine::HostCursorSenderLoop() {
             capture_.SetHostCursorOverlayActive(false);
             fallbackRequested = true;
             if (haveLast) {
-                (void)sendHidden();
+                HostCursorPayload hidden{};
+                hidden.sequence = ++host_cursor_sequence_;
+                (void)transport_.TrySendWebRtcCursor(hidden);
+                haveLast = false;
             }
             nextIsolationRetryUs = nowUs + static_cast<uint64_t>(isolationBackoffMs) * 1000ULL;
             isolationBackoffMs = std::min<uint32_t>(isolationBackoffMs * 2, 2000);
@@ -1283,11 +1115,14 @@ void TetherEngine::HostCursorSenderLoop() {
 
         if (!isolated) {
             if (haveLast) {
-                (void)sendHidden();
+                HostCursorPayload hidden{};
+                hidden.sequence = ++host_cursor_sequence_;
+                if (transport_.TrySendWebRtcCursor(hidden)) {
+                    last = hidden;
+                    haveLast = false;
+                }
             }
-            const bool nativeImageReady = !nativeCursor || (valid && imageId != 0 && sentImageId == imageId);
-            if (!unsupportedVisible && nativeImageReady && nowUs >= nextIsolationRetryUs &&
-                capture_.CanHideSystemCursor()) {
+            if (!unsupportedVisible && nowUs >= nextIsolationRetryUs && capture_.CanHideSystemCursor()) {
                 capture_.SetHostCursorOverlayActive(true);
                 fallbackRequested = false;
                 isolationBackoffMs = 250;
@@ -1296,39 +1131,18 @@ void TetherEngine::HostCursorSenderLoop() {
             continue;
         }
 
-        if (nativeCursor && valid && cursorOnTarget && imageId != 0) {
-            if (sentImageId == imageId && (lastPositionImageId != imageId || cursor.x != last.x || cursor.y != last.y ||
-                                           !haveLast || nowUs >= nextHeartbeatUs)) {
-                HostCursorPositionPayload position{};
-                position.sequence = ++host_cursor_sequence_;
-                position.x = cursor.x;
-                position.y = cursor.y;
-                position.image_id = imageId;
-                if (transport_.TrySendWebRtcCursorPosition(position)) {
-                    last = cursor;
-                    haveLast = true;
-                    lastPositionImageId = imageId;
-                    sendFailures = 0;
-                    nextHeartbeatUs = nowUs + 250000ULL;
-                } else {
-                    ++sendFailures;
-                }
-            }
-        } else if (!nativeCursor && valid) {
-            const bool changed = !haveLast || cursor.x != last.x || cursor.y != last.y || cursor.shape != last.shape;
-            if (changed || nowUs >= nextHeartbeatUs) {
-                cursor.sequence = ++host_cursor_sequence_;
-                if (transport_.TrySendWebRtcCursor(cursor)) {
-                    last = cursor;
-                    haveLast = true;
-                    sendFailures = 0;
-                    nextHeartbeatUs = nowUs + 250000ULL;
-                } else {
-                    ++sendFailures;
-                }
+        const bool changed = !haveLast || cursor.x != last.x || cursor.y != last.y || cursor.shape != last.shape;
+        if (valid && (changed || nowUs >= nextHeartbeatUs)) {
+            cursor.sequence = ++host_cursor_sequence_;
+            if (transport_.TrySendWebRtcCursor(cursor)) {
+                last = cursor;
+                haveLast = true;
+                sendFailures = 0;
+                nextHeartbeatUs = nowUs + 250000ULL;
+            } else {
+                ++sendFailures;
             }
         }
-        if (nativeCursor && (!valid || !cursorOnTarget) && haveLast) (void)sendHidden();
         Sleep(4); // 250 Hz cursor polling independent of video frame cadence.
     }
 }

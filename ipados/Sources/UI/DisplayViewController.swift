@@ -196,9 +196,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private let webRTCVideoView = RTCMTLVideoView(frame: .zero)
     private let hostCursorOverlay = HostCursorOverlayView(frame: .zero)
     private var localMouseVisibleUntil: CFTimeInterval = 0
-    private var canDisplayHostCursor: Bool {
-        pendingDisplayRequest == nil && !waitingForDisplaySnapshot && CACurrentMediaTime() >= localMouseVisibleUntil
-    }
     private var webRTCVideoTrack: RTCVideoTrack?
     private var webRTCVideoRenderer: CountingRTCVideoRenderer?
     private var webRTCMetalView: MTKView?
@@ -1556,15 +1553,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         webRTC.onDisplayState = { [weak self] state in self?.server.onDisplayState?(state) }
         webRTC.onLinkDiagnostics = { [weak self] diagnostic in self?.server.onLinkDiagnostics?(diagnostic) }
         webRTC.onHostCursor = { [weak self] cursor in
-            guard let self, cursor == nil || self.canDisplayHostCursor else { return }
+            guard let self, self.pendingDisplayRequest == nil, !self.waitingForDisplaySnapshot,
+                  CACurrentMediaTime() >= self.localMouseVisibleUntil else { return }
             self.hostCursorOverlay.setCursor(cursor)
         }
-        webRTC.onHostCursorImage = { [weak self] image in self?.hostCursorOverlay.setNativeImage(image) }
-        webRTC.onHostCursorPosition = { [weak self] position in
-            guard let self, position.imageID == 0 || self.canDisplayHostCursor else { return }
-            self.hostCursorOverlay.setNativePosition(position)
-        }
-        webRTC.onHostCursorReset = { [weak self] in self?.hostCursorOverlay.resetNativeCursor() }
         webRTC.onVideoTrack = { [weak self] track in
             DispatchQueue.main.async {
                 guard let self else { return }

@@ -27,27 +27,6 @@ struct DisplayTargetProtocolTests {
         var cursorHello = hello
         cursorHello.capabilityFlags = TxdrHelloReq.webRTCCursorOverlayCapability
         precondition(cursorHello.encode().readLE(UInt32.self, at: 8) == 0x80)
-        cursorHello.capabilityFlags |= TxdrHelloReq.webRTCNativeCursorCapability
-        precondition(cursorHello.encode().readLE(UInt32.self, at: 8) == 0x180)
-        var imageHeader = Data()
-        imageHeader.appendLE(UInt32(37))
-        for value in [UInt16(32), 48, 3, 5, 2560, 1440] { imageHeader.appendLE(value) }
-        let signature = Data([137, 80, 78, 71, 13, 10, 26, 10])
-        let image = TxdrHostCursorImage(data: imageHeader + signature)!
-        precondition(image.imageID == 37 && image.hotspotX == 3 && image.hotspotY == 5)
-        precondition(image.desktopWidth == 2560 && image.desktopHeight == 1440 && image.png == signature)
-        precondition(TxdrHostCursorImage(data: imageHeader) == nil)
-        imageHeader[8] = 32
-        precondition(TxdrHostCursorImage(data: imageHeader + signature) == nil)
-        var point = Data()
-        point.appendLE(UInt32(19))
-        point.appendLE(Float(0.75).bitPattern)
-        point.appendLE(Float(0.25).bitPattern)
-        point.appendLE(UInt32(37))
-        let native = TxdrHostCursorPosition(data: point)!
-        precondition(native.imageID == 37 && native.sequence == 19 && native.x == 0.75 && native.y == 0.25)
-        point[12] = 0
-        precondition(TxdrHostCursorPosition(data: point)?.imageID == 0)
         let webRTCHello = hello.encode(webRTCQuality: TxdrWebRTCQuality(width: 1280, height: 720, fps: 30, colorQuality: 1))
         precondition(legacyHello.count == 80 && webRTCHello.prefix(80) == legacyHello && webRTCHello.count == 88)
         precondition(webRTCHello.readLE(UInt16.self, at: 80) == 1280 &&

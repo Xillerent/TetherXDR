@@ -5,8 +5,6 @@ on:
     paths:
       - "ipados/**"
       - "protocol/**"
-      - "windows/src/capture/system_cursor_image.*"
-      - "windows/tests/system_cursor_image.cpp"
       - "release-version.json"
       - ".github/workflows/build-ipados.yml"
   push:
@@ -14,8 +12,6 @@ on:
     paths:
       - "ipados/**"
       - "protocol/**"
-      - "windows/src/capture/system_cursor_image.*"
-      - "windows/tests/system_cursor_image.cpp"
       - "release-version.json"
       - ".github/workflows/build-ipados.yml"
   workflow_dispatch:
@@ -29,33 +25,7 @@ permissions:
   contents: read
 
 jobs:
-  windows-cursor:
-    runs-on: windows-latest
-    outputs:
-      arrow: ${{ steps.export.outputs.arrow }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Capture the Windows system arrow
-        shell: cmd
-        run: |
-          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%%i"
-          call "%VSPATH%\Common7\Tools\VsDevCmd.bat" -arch=x64 || exit /b 1
-          set "CL=/nologo /EHsc /std:c++20 /DUNICODE /D_UNICODE /DNOMINMAX /Iwindows\src /Iprotocol"
-          cl /c windows\tests\system_cursor_image.cpp /Fo:cursor-test-main.obj || exit /b 1
-          cl windows\src\capture\system_cursor_image.cpp cursor-test-main.obj /Fe:cursor-test.exe /link user32.lib gdi32.lib ole32.lib windowscodecs.lib || exit /b 1
-          cursor-test.exe --export-arrow ".\windows-arrow.bin"
-      - name: Pass the native image to the iPad tests
-        id: export
-        shell: pwsh
-        run: |
-          $bytes = [IO.File]::ReadAllBytes("windows-arrow.bin")
-          if ($bytes.Length -le 16 -or $bytes.Length -gt 61408) { throw "Invalid cursor payload" }
-          "arrow=$([Convert]::ToBase64String($bytes))" >> $env:GITHUB_OUTPUT
-
   build-ipados-ipa:
-    needs: windows-cursor
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -151,13 +121,7 @@ jobs:
 
       - name: Generate Xcode project
         working-directory: ipados
-        env:
-          WINDOWS_ARROW: ${{ needs.windows-cursor.outputs.arrow }}
-        run: |
-          mkdir -p Tests/UIKitRendering/Fixtures
-          python3 -c 'import base64, os, pathlib; pathlib.Path("Tests/UIKitRendering/Fixtures/windows-arrow.bin").write_bytes(base64.b64decode(os.environ["WINDOWS_ARROW"], validate=True))'
-          test -s Tests/UIKitRendering/Fixtures/windows-arrow.bin
-          xcodegen generate
+        run: xcodegen generate
 
       - name: Test cursor rendering on iPad Simulator
         working-directory: ipados
@@ -195,7 +159,7 @@ jobs:
             ENABLE_TESTABILITY=YES CODE_SIGN_STYLE=Automatic
           container=$(xcrun simctl get_app_container "$device" com.tetherxdr.ipad data)
           cp "$container/Documents/Build49-Pencil.png" "$RUNNER_TEMP/PencilCursor.png"
-          cp "$container/Documents/Build50-Cursor.png" "$RUNNER_TEMP/NativeCursor.png"
+          cp "$container/Documents/Build51-Cursor.png" "$RUNNER_TEMP/HostCursor.png"
 
       - name: Save iPad cursor rendering evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -203,7 +167,7 @@ jobs:
           name: iPad-cursor-rendering
           path: |
             ${{ runner.temp }}/PencilCursor.png
-            ${{ runner.temp }}/NativeCursor.png
+            ${{ runner.temp }}/HostCursor.png
           if-no-files-found: error
           retention-days: 7
 

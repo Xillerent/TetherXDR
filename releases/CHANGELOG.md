@@ -2,6 +2,10 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.49 · Build 51 · 2026-12-07
+
+- 恢复 Build 49 的 WebRTC 主机指针。iPad 用固定大小的内置图形绘制箭头和手形，无法分离的指针继续随视频显示。
+
 ## v0.1.0-alpha.48 · Build 50 · 2026-12-07
 
 - 鼠标接在电脑时，iPad 使用 Windows 当前指针的真实图像、大小和点击热点。换指针时单独传图，连续移动仍只传位置。独立光标无法准确还原的效果会随视频显示。

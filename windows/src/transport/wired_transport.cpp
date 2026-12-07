@@ -388,53 +388,6 @@ bool WiredTransport::TrySendWebRtcCursor(const HostCursorPayload& cursor) {
 #endif
 }
 
-bool WiredTransport::TrySendWebRtcCursorImage(const HostCursorImageHeader& image, const uint8_t* png,
-                                              uint32_t pngSize) {
-    constexpr uint32_t kMaxCursorPacket = 60u * 1024u;
-    if (!png || pngSize == 0 || pngSize > kMaxCursorPacket - sizeof(PacketHeader) - sizeof(image) ||
-        image.width == 0 || image.height == 0 || image.width > 256 || image.height > 256 ||
-        image.hotspot_x >= image.width || image.hotspot_y >= image.height ||
-        image.desktop_width == 0 || image.desktop_height == 0) return false;
-    std::unique_lock<std::mutex> lk(send_mu_, std::try_to_lock);
-    if (!lk.owns_lock() || !connected_.load() || !IsWebRtc()) return false;
-#ifdef TETHERXDR_ENABLE_WEBRTC
-    if (!webrtc_session_) return false;
-    std::vector<uint8_t> payload(sizeof(image) + pngSize);
-    std::memcpy(payload.data(), &image, sizeof(image));
-    std::memcpy(payload.data() + sizeof(image), png, pngSize);
-    PacketHeader hdr{};
-    hdr.magic = kProtocolMagic;
-    hdr.version = kProtocolVersion;
-    hdr.type = static_cast<uint16_t>(PacketType::HostCursorImage);
-    hdr.payload_size = static_cast<uint32_t>(payload.size());
-    hdr.seq_id = send_seq_.fetch_add(1);
-    hdr.timestamp_us = MonotonicClock::NowMicros();
-    return webrtc_session_->Send(hdr, payload.data());
-#else
-    (void)image;
-    return false;
-#endif
-}
-
-bool WiredTransport::TrySendWebRtcCursorPosition(const HostCursorPositionPayload& position) {
-    std::unique_lock<std::mutex> lk(send_mu_, std::try_to_lock);
-    if (!lk.owns_lock() || !connected_.load() || !IsWebRtc()) return false;
-#ifdef TETHERXDR_ENABLE_WEBRTC
-    if (!webrtc_session_) return false;
-    PacketHeader hdr{};
-    hdr.magic = kProtocolMagic;
-    hdr.version = kProtocolVersion;
-    hdr.type = static_cast<uint16_t>(PacketType::HostCursorPosition);
-    hdr.payload_size = sizeof(position);
-    hdr.seq_id = send_seq_.fetch_add(1);
-    hdr.timestamp_us = MonotonicClock::NowMicros();
-    return webrtc_session_->Send(hdr, &position);
-#else
-    (void)position;
-    return false;
-#endif
-}
-
 bool WiredTransport::SendVideoFrame(const VideoFrameMeta& meta, const uint8_t* bitstream, uint32_t bitstreamSize) {
     std::lock_guard<std::mutex> lk(send_mu_);
     if (!connected_.load() || bitstreamSize == 0 || !bitstream ||

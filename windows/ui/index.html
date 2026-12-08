@@ -71,7 +71,7 @@
   .btn:hover { background:color-mix(in srgb,#fff 62%,var(--shade-1) 36%); }
   .btn.primary { background:var(--shade-4); border-color:var(--shade-4); color:#f8f9fc; }
   .btn.primary:hover { background:var(--shade-5); }
-  .hero { display:flex; align-items:center; justify-content:space-between; position:relative; isolation:isolate; min-height:146px; padding:20px 25px; overflow:hidden; border-radius:16px; border:1px solid var(--card-border); box-shadow:0 4px 18px color-mix(in srgb,var(--shade-5) 8%,transparent); background:radial-gradient(ellipse at 94% 3%,color-mix(in srgb,var(--split-b) 23%,transparent),transparent 51%),radial-gradient(ellipse at 89% 106%,color-mix(in srgb,var(--split-a) 25%,transparent),transparent 63%),linear-gradient(109deg,var(--card),color-mix(in srgb,var(--shade-1) 37%,var(--neutral))); }
+  .hero { display:flex; align-items:center; justify-content:space-between; min-height:146px; padding:20px 25px; border-radius:16px; border:1px solid var(--card-border); box-shadow:0 4px 18px color-mix(in srgb,var(--shade-5) 8%,transparent); background:radial-gradient(ellipse at 94% 3%,color-mix(in srgb,var(--split-b) 23%,transparent),transparent 51%),radial-gradient(ellipse at 89% 106%,color-mix(in srgb,var(--split-a) 25%,transparent),transparent 63%),linear-gradient(109deg,var(--card),color-mix(in srgb,var(--shade-1) 37%,var(--neutral))); }
   .hero h2 { font-size:21px; font-weight:650; margin-bottom:4px; }
   .hero p { color:var(--muted); font-size:13px; margin-bottom:13px; max-width:40ch; }
   .hero-art { position:relative; width:38%; flex:none; height:99px; margin-left:15px; }
@@ -116,7 +116,7 @@
   @media (prefers-reduced-motion:no-preference) {
     .rail summary::after { transition:transform 140ms ease-out; }
     .nav-item { transition:background-color 140ms, border-color 140ms, color 120ms; }
-    .page:not([hidden]) { animation:page-arrive 175ms cubic-bezier(.2,.8,.2,1) backwards; }
+    .page:not([hidden]) > .page-head { animation:page-arrive 175ms cubic-bezier(.2,.8,.2,1) backwards; }
     @keyframes page-arrive { from { opacity:.45; transform:translateY(5px); } to { opacity:1; transform:none; } }
     input[type=checkbox] { transition:background-color 155ms ease-out,border-color 155ms ease-out; }
     input[type=checkbox]::after { transition:transform 175ms cubic-bezier(.18,.85,.2,1),background-color 135ms ease-out; }
@@ -822,10 +822,16 @@ function replaceWirelessKey() {
     sendAction('rotate_wireless_key');
 }
 
+function setTelemetryText(id, value) {
+  const element = document.getElementById(id);
+  const text = String(value);
+  if (element.textContent !== text) element.textContent = text;
+}
+
 window.updateTelemetry = function(t) {
   lastTelemetry = t;
   const dot = document.getElementById('connDot');
-  dot.className = t.connected ? 'dot ok' : 'dot';
+  dot.classList.toggle('ok', t.connected);
   const zh = lang === 'zh';
   const setup = {
     'Display setup failed': zh ? '等待虚拟显示器' : 'Waiting for virtual display',
@@ -837,79 +843,81 @@ window.updateTelemetry = function(t) {
   const waiting = setup || (zh ? '等待 iPad 客户端' : 'Waiting for iPad app');
   const pauseLabel = paused ? (zh ? 'iPad 后台保活' : 'iPad in background') :
     (zh ? '正在恢复连接' : 'Reconnecting iPad');
-  document.getElementById('repairVdd').hidden = !t.vdd_problem;
+  document.getElementById('repairVdd').toggleAttribute('hidden', !t.vdd_problem);
   const problem = t.vdd_problem ? 'Code ' + t.vdd_problem : '';
-  document.getElementById('connText').textContent = t.connected ? (lang === 'zh' ? '已连接' : 'Connected') :
+  setTelemetryText('connText', t.connected ? (lang === 'zh' ? '已连接' : 'Connected') :
     paused || recovering ? pauseLabel :
-    t.status_text === 'Waiting for iPad handshake' ? (zh ? '等待握手' : 'Waiting for handshake') : waiting;
+    t.status_text === 'Waiting for iPad handshake' ? (zh ? '等待握手' : 'Waiting for handshake') : waiting);
   const deviceName = t.device_name || (zh ? '连接概览' : 'Connection overview');
-  document.getElementById('deviceNavLabel').textContent = deviceName;
-  document.getElementById('deviceNavLabel').title = deviceName;
-  document.getElementById('deviceHeading').textContent = deviceName;
-  document.getElementById('deviceStatus').textContent = setup || (t.connected
+  setTelemetryText('deviceNavLabel', deviceName);
+  const navLabel = document.getElementById('deviceNavLabel');
+  if (navLabel.title !== deviceName) navLabel.title = deviceName;
+  setTelemetryText('deviceHeading', deviceName);
+  setTelemetryText('deviceStatus', setup || (t.connected
     ? (zh ? '串流已连接' : 'Streaming connected')
-    : paused || recovering ? pauseLabel : (zh ? '等待 iPad 连接' : 'Waiting for iPad'));
-  document.getElementById('wiredPortActive').textContent = t.wired_port || '—';
+    : paused || recovering ? pauseLabel : (zh ? '等待 iPad 连接' : 'Waiting for iPad')));
+  setTelemetryText('wiredPortActive', t.wired_port || '—');
   const rtc = t.active_transport.startsWith('WebRTC');
-  document.getElementById('mFps').textContent = !t.connected ? '—' : rtc && !t.has_client_stats
+  setTelemetryText('mFps', !t.connected ? '—' : rtc && !t.has_client_stats
     ? `${Number(t.host_fps || 0).toFixed(0)} ${zh ? '主机' : 'host'}`
-    : t.fps.toFixed(0);
-  document.getElementById('mMode').textContent = `${t.active_width}×${t.active_height} @ ${t.active_hz}Hz`;
+    : t.fps.toFixed(0));
+  const mode = t.connected ? `${t.active_width}×${t.active_height} @ ${t.active_hz}Hz` : '—';
+  setTelemetryText('mMode', mode);
   const tot = t.capture_ms + t.convert_ms + t.encode_ms + t.transfer_ms + t.decode_ms + t.render_ms + (t.has_client_decode_queue_wait ? t.client_decode_queue_wait_ms : 0);
-  document.getElementById('mTot').textContent = t.has_client_stats ? `${tot.toFixed(1)} ms` : '-- ms';
-  document.getElementById('mDec').textContent = t.has_client_stats ? (t.client_hw_decode ? 'HW VideoToolbox' : 'SW Fallback') : '—';
-  document.getElementById('mBw').textContent = `${t.bitrate_mbps.toFixed(0)} Mbps`;
+  setTelemetryText('mTot', t.has_client_stats ? `${tot.toFixed(1)} ms` : '-- ms');
+  setTelemetryText('mDec', t.has_client_stats ? (t.client_hw_decode ? 'HW VideoToolbox' : 'SW Fallback') : '—');
+  setTelemetryText('mBw', t.connected ? `${t.bitrate_mbps.toFixed(0)} Mbps` : '—');
   const wireless = t.active_transport === 'Tailscale' || t.active_transport.startsWith('Wireless');
   const protocol = rtc ? 'SRTP / UDP' : wireless ? 'AES-GCM / TCP' : 'TXDR v1 / TCP';
-  document.getElementById('dProtocol').textContent = t.connected ? `${t.active_transport} · ${protocol}` : (lang === 'zh' ? '等待连接' : 'Waiting for connection');
+  setTelemetryText('dProtocol', t.connected ? `${t.active_transport} · ${protocol}` : (lang === 'zh' ? '等待连接' : 'Waiting for connection'));
   const rateSource = t.active_transport === 'Wired NIC' ? (lang === 'zh' ? '本机网卡报告' : 'Local NIC report') : (lang === 'zh' ? 'USB 端口报告' : 'USB port report');
   const negotiated = t.negotiated_rate_known ? (t.negotiated_rate_state === 2 ? (lang === 'zh' ? `${rateSource} ≥ ${t.link_rate_mbps} Mb/s 级（准确值未公开）` : `${rateSource} ≥ ${t.link_rate_mbps} Mb/s class (exact value unavailable)`) : `${rateSource} ${t.link_rate_mbps} Mb/s`) : (lang === 'zh' ? '未由此传输报告' : 'Not reported by this transport');
-  document.getElementById('dPhy').textContent = negotiated;
-  document.getElementById('dCable').textContent = t.physical_capability_known ? `${t.physical_rate_mbps} Mbps` : (lang === 'zh' ? '未知（线材未识别/测试）' : 'Unknown (cable not identified/tested)');
+  setTelemetryText('dPhy', negotiated);
+  setTelemetryText('dCable', t.physical_capability_known ? `${t.physical_rate_mbps} Mbps` : (lang === 'zh' ? '未知（线材未识别/测试）' : 'Unknown (cable not identified/tested)'));
   const codecName = t.active_codec === 4 ? 'H.264 8-bit' :
     (t.active_codec === 2 || t.active_codec === 3) ? '10-bit stream' : '8-bit/unknown stream';
   const colorName = ['Rec.709','Display P3 SDR','BT.2020 PQ HDR10'][t.active_color_space] || 'color unknown';
   const chromaName = t.active_chroma_mode === 1 ? '4:4:4 dual stream' : '4:2:0/other';
   const clientFps = rtc && !t.has_client_stats ? '—' : Number(t.fps || 0).toFixed(0);
   const streamDetails = `${t.active_width}×${t.active_height} · ${codecName} ${colorName} · ${chromaName} · host ${Number(t.host_fps || 0).toFixed(0)} / client ${clientFps} FPS`;
-  document.getElementById('dStream').textContent = `${rtc ? (zh ? 'WebRTC 远程串流' : 'WebRTC remote stream') : outputEvidence(t)} · ${streamDetails}`;
-  document.getElementById('mTx').textContent = t.active_transport && t.active_transport !== 'None' ? t.active_transport : '—';
-  document.getElementById('mVdd').textContent = problem ? problem : t.vdd_active ? (lang==='zh'?'已激活':'Active') : (t.vdd_installed ? (lang==='zh'?'已就绪':'Ready') : (lang==='zh'?'未安装':'Missing'));
-  document.getElementById('mMux').textContent = t.usbmux_available ? (lang==='zh'?'在线':'Online') : (lang==='zh'?'离线':'Offline');
-  document.getElementById('mDev').textContent = t.device_name || '--';
+  setTelemetryText('dStream', t.connected
+    ? `${rtc ? (zh ? 'WebRTC 远程串流' : 'WebRTC remote stream') : outputEvidence(t)} · ${streamDetails}`
+    : (zh ? '等待串流数据' : 'Waiting for stream data'));
+  setTelemetryText('mTx', t.active_transport && t.active_transport !== 'None' ? t.active_transport : '—');
+  setTelemetryText('mVdd', problem ? problem : t.vdd_active ? (lang==='zh'?'已激活':'Active') : (t.vdd_installed ? (lang==='zh'?'已就绪':'Ready') : (lang==='zh'?'未安装':'Missing')));
+  setTelemetryText('mMux', t.usbmux_available ? (lang==='zh'?'在线':'Online') : (lang==='zh'?'离线':'Offline'));
   const usbPresent = t.status_text === 'USB device present';
-  if (usbPresent) document.getElementById('mDev').textContent = lang === 'zh' ? 'USB 已接入' : 'USB device attached';
-  if (paused || recovering) document.getElementById('mDev').textContent = 'iPad';
-  document.getElementById('mDevSub').textContent = setup ? [t.active_transport, setup, problem].filter(Boolean).join(' · ') :
+  setTelemetryText('mDev', paused || recovering ? 'iPad'
+    : usbPresent ? (zh ? 'USB 已接入' : 'USB device attached') : t.device_name || '--');
+  const connectionDetail = setup ? [t.active_transport, setup, problem].filter(Boolean).join(' · ') :
     t.connected ? t.active_transport :
     paused || recovering ? (zh ? '保留扩展屏，等待串流恢复' : 'Display held for streaming to resume') :
     usbPresent ? (lang === 'zh' ? '请在 iPad 上打开 TetherXDR' : 'Open TetherXDR on iPad') :
     (document.getElementById('chkWireless').checked
       ? (zh ? '等待 USB 或已配对的无线设备' : 'Waiting for a wired or paired wireless device')
       : (zh ? '插线自动连接' : 'Connect a USB cable'));
-  if (!t.connected) {
-    document.getElementById('mMode').textContent = '—';
-    document.getElementById('mBw').textContent = '—';
-    document.getElementById('dStream').textContent = zh ? '等待串流数据' : 'Waiting for stream data';
-  }
-  document.getElementById('deviceSummary').textContent = t.connected
-    ? [t.active_transport, document.getElementById('mMode').textContent].join(' · ')
+  setTelemetryText('mDevSub', connectionDetail);
+  setTelemetryText('deviceSummary', t.connected
+    ? [t.active_transport, mode].join(' · ')
     : paused || recovering || usbPresent || setup
-      ? document.getElementById('mDevSub').textContent
+      ? connectionDetail
       : document.getElementById('chkWireless').checked
         ? (zh ? '插入数据线，或从已配对的 iPad 发起无线连接。' : 'Connect a cable or join wirelessly from a paired iPad.')
-        : (zh ? '插入 USB 数据线并打开 iPad 上的 TetherXDR。' : 'Plug in a USB cable and open TetherXDR on iPad.');
-  document.getElementById('lCap').textContent = t.capture_ms.toFixed(1);
-  document.getElementById('lConv').textContent = t.convert_ms.toFixed(1);
-  document.getElementById('lEnc').textContent = t.encode_ms.toFixed(1);
-  document.getElementById('lNet').textContent = t.transfer_ms.toFixed(1);
-  document.getElementById('lDec').textContent = t.decode_ms.toFixed(1);
-  document.getElementById('lQueue').textContent = t.has_client_decode_queue_wait ? t.client_decode_queue_wait_ms.toFixed(1) : '—';
-  document.getElementById('lRen').textContent = t.render_ms.toFixed(1);
+        : (zh ? '插入 USB 数据线并打开 iPad 上的 TetherXDR。' : 'Plug in a USB cable and open TetherXDR on iPad.'));
+  setTelemetryText('lCap', t.capture_ms.toFixed(1));
+  setTelemetryText('lConv', t.convert_ms.toFixed(1));
+  setTelemetryText('lEnc', t.encode_ms.toFixed(1));
+  setTelemetryText('lNet', t.transfer_ms.toFixed(1));
+  setTelemetryText('lDec', t.decode_ms.toFixed(1));
+  setTelemetryText('lQueue', t.has_client_decode_queue_wait ? t.client_decode_queue_wait_ms.toFixed(1) : '—');
+  setTelemetryText('lRen', t.render_ms.toFixed(1));
   if (t.logs && t.logs.length) {
     const lb = document.getElementById('logBox');
-    lb.textContent = t.logs.join('\n');
-    lb.scrollTop = lb.scrollHeight;
+    const log = t.logs.join('\n');
+    if (lb.textContent !== log) {
+      lb.textContent = log;
+      lb.scrollTop = lb.scrollHeight;
+    }
   }
 };
 document.addEventListener('DOMContentLoaded', () => {

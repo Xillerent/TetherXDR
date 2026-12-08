@@ -2,6 +2,10 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.53 · Build 55 · 2026-12-09
+
+- 修正 Windows「连接概览」卡片的闪烁。保留主题和 Acrylic，避免定时状态刷新重复重绘卡片，页面切换时卡片背景保持稳定。
+
 ## v0.1.0-alpha.52 · Build 54 · 2026-12-09
 
 - Windows 设置的侧栏选中指示、页面切换和开关增加过渡动画，并遵循系统的减少动态效果选项。关闭无线连接后，相关设置保留在原位置并灰显。

@@ -189,6 +189,16 @@ int main() {
     check(!mock::injectedMouseLeftDown && mock::inputCalls.back().size() == 1 &&
           mock::inputCalls.back()[0].mi.dwFlags == MOUSEEVENTF_LEFTUP,
           "input reset releases the final held mouse button");
+    mouseCalls = mock::inputCalls.size();
+    injector.InjectMouseButtons(5);
+    check(mock::inputCalls.size() == mouseCalls + 1 && mock::inputCalls.back().size() == 1 &&
+          mock::inputCalls.back()[0].mi.dwFlags == (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_MIDDLEDOWN) &&
+          (mock::inputCalls.back()[0].mi.dwFlags & MOUSEEVENTF_MOVE) == 0,
+          "button-only mouse snapshot presses left and middle without moving the cursor");
+    injector.InjectMouseButtons(0);
+    check(mock::inputCalls.back().size() == 1 &&
+          mock::inputCalls.back()[0].mi.dwFlags == (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_MIDDLEUP),
+          "button-only mouse snapshot releases every held button without moving the cursor");
 
     PenEventPayload pen{};
     pen.norm_x = .25f; pen.norm_y = .75f; pen.pressure = .625f;

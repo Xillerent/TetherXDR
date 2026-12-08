@@ -1,5 +1,7 @@
 #include "transport/wired_transport.h"
 #include "transport/usbmux_client.h"
+#include "transport/wired_port_candidates.h"
+#include "transport/wired_port_rendezvous.h"
 #include "core/clock.h"
 #include "core/usb_link_diagnostic.h"
 #include "core/logger.h"
@@ -11,6 +13,7 @@
 #include <chrono>
 #include <climits>
 #include <cstring>
+#include <unordered_set>
 
 namespace tetherxdr {
 
@@ -118,9 +121,13 @@ static ULONG LocalEthernetIndex(SOCKET s) {
     return index;
 }
 
-SOCKET WiredTransport::TryConnectWiredNic(const std::string& manualIp, uint16_t port) {
+SOCKET WiredTransport::TryConnectWiredNic(const std::string& manualIp, const std::vector<uint16_t>& ports) {
     if (!manualIp.empty()) {
-        return TryConnectTcpWithTimeout(manualIp, port, 120);
+        for (const auto port : ports) {
+            SOCKET s = TryConnectTcpWithTimeout(manualIp, port, 120);
+            if (s != INVALID_SOCKET) { active_port_.store(port); return s; }
+        }
+        return INVALID_SOCKET;
     }
 
     // Probe Apple USB-NCM / Thunderbolt Bridge / ICS common peer subnets on active wired Ethernet NICs
@@ -146,20 +153,50 @@ SOCKET WiredTransport::TryConnectWiredNic(const std::string& manualIp, uint16_t 
                                desc.find(L"NCM") != std::wstring::npos);
         if (!looksWiredPeer) continue;
 
+        std::unordered_set<uint32_t> probedPeers;
         for (auto* ua = a->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
             if (ua->Address.lpSockaddr->sa_family != AF_INET) continue;
             auto* sin = reinterpret_cast<sockaddr_in*>(ua->Address.lpSockaddr);
             uint32_t ipHost = ntohl(sin->sin_addr.s_addr);
-            // Common peer gateway (.1) on Apple NCM 172.20.10.x or ICS 192.168.137.x
-            uint32_t peer1 = (ipHost & 0xFFFFFF00u) | 1u;
-            in_addr peerAddr{};
-            peerAddr.s_addr = htonl(peer1);
-            char ipStr[32]{};
-            inet_ntop(AF_INET, &peerAddr, ipStr, sizeof(ipStr));
-            SOCKET s = TryConnectTcpWithTimeout(ipStr, port, 60);
-            if (s != INVALID_SOCKET) {
-                TXDR_LOG_INFO(std::string("Connected via Direct Wired NIC peer: ") + ipStr);
-                return s;
+            const uint8_t prefix = ua->OnLinkPrefixLength;
+            if (prefix == 0 || prefix > 30) continue;
+            const uint32_t hostMask = (1u << (32 - prefix)) - 1u;
+            const uint32_t subnet = ipHost & ~hostMask;
+            // Apple USB-NCM and Windows ICS can assign .1 to either endpoint.
+            // Probe a small set of likely host addresses, excluding our own.
+            for (const uint32_t host : {1u, 2u, 3u, 4u, 254u}) {
+                if (host > hostMask || host == (ipHost & hostMask)) continue;
+                const uint32_t peer = subnet | host;
+                if (!probedPeers.insert(peer).second) continue;
+                in_addr peerAddr{};
+                peerAddr.s_addr = htonl(peer);
+                char ipStr[32]{};
+                inet_ntop(AF_INET, &peerAddr, ipStr, sizeof(ipStr));
+                if (ports.size() > 1) {
+                    SOCKET rendezvous = TryConnectTcpWithTimeout(ipStr, kWiredPortRendezvousPort, 80);
+                    if (rendezvous != INVALID_SOCKET) {
+                        uint16_t servicePort = 0;
+                        const bool found = QueryWiredServicePort(rendezvous, servicePort);
+                        shutdown(rendezvous, SD_BOTH);
+                        closesocket(rendezvous);
+                        if (found) {
+                            SOCKET service = TryConnectTcpWithTimeout(ipStr, servicePort, 80);
+                            if (service != INVALID_SOCKET) {
+                                active_port_.store(servicePort);
+                                TXDR_LOG_INFO(std::string("Connected via Direct Wired NIC rendezvous: ") + ipStr + ":" + std::to_string(servicePort));
+                                return service;
+                            }
+                        }
+                    }
+                }
+                for (const auto port : ports) {
+                    SOCKET s = TryConnectTcpWithTimeout(ipStr, port, 60);
+                    if (s != INVALID_SOCKET) {
+                        active_port_.store(port);
+                        TXDR_LOG_INFO(std::string("Connected via Direct Wired NIC peer: ") + ipStr + ":" + std::to_string(port));
+                        return s;
+                    }
+                }
             }
         }
     }
@@ -175,13 +212,18 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
     if (!winsock_ok_) return false;
 
     SOCKET s = INVALID_SOCKET;
+    active_port_.store(0);
     outActiveTransport = "None";
     ActiveTransport type = ActiveTransport::None;
+    // Keep older AppConfig callers that only set tcp_port working during migration.
+    const uint16_t preferredPort = cfg.wired_preferred_port == kDefaultTcpPort &&
+        cfg.tcp_port != kDefaultTcpPort ? cfg.tcp_port : cfg.wired_preferred_port;
+    const auto ports = WiredPortCandidates(cfg.wired_auto_port, preferredPort);
 
     // Give an available wired listener priority over a queued wireless handshake.
     if (preferredUsbId == 0 &&
         (cfg.transport_mode == TransportMode::Auto || cfg.transport_mode == TransportMode::WiredNic)) {
-        s = TryConnectWiredNic(cfg.wired_nic_ip, cfg.tcp_port);
+        s = TryConnectWiredNic(cfg.wired_nic_ip, ports);
         if (s != INVALID_SOCKET) {
             outActiveTransport = "Wired NIC";
             type = ActiveTransport::WiredNic;
@@ -195,14 +237,38 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
         for (const auto& d : devs) {
             if (preferredUsbId != 0 && d.device_id != preferredUsbId) continue;
             if (usbDevicePresent) *usbDevicePresent = true;
-            s = UsbMuxClient::ConnectToDevicePort(d.device_id, cfg.tcp_port);
-            if (s != INVALID_SOCKET) {
-                if (connectedUsbId) *connectedUsbId = d.device_id;
-                outActiveTransport = "USB usbmuxd";
-                type = ActiveTransport::Usb;
-                TXDR_LOG_INFO("Connected via USB usbmuxd tunnel.");
-                break;
+            if (ports.size() > 1) {
+                SOCKET rendezvous = UsbMuxClient::ConnectToDevicePort(d.device_id, kWiredPortRendezvousPort);
+                if (rendezvous != INVALID_SOCKET) {
+                    uint16_t servicePort = 0;
+                    const bool found = QueryWiredServicePort(rendezvous, servicePort);
+                    shutdown(rendezvous, SD_BOTH);
+                    closesocket(rendezvous);
+                    if (found) {
+                        s = UsbMuxClient::ConnectToDevicePort(d.device_id, servicePort);
+                        if (s != INVALID_SOCKET) {
+                            active_port_.store(servicePort);
+                            if (connectedUsbId) *connectedUsbId = d.device_id;
+                            outActiveTransport = "USB usbmuxd";
+                            type = ActiveTransport::Usb;
+                            TXDR_LOG_INFO("Connected via USB port rendezvous on iPad port " + std::to_string(servicePort) + ".");
+                            break;
+                        }
+                    }
+                }
             }
+            for (const auto port : ports) {
+                s = UsbMuxClient::ConnectToDevicePort(d.device_id, port);
+                if (s != INVALID_SOCKET) {
+                    active_port_.store(port);
+                    if (connectedUsbId) *connectedUsbId = d.device_id;
+                    outActiveTransport = "USB usbmuxd";
+                    type = ActiveTransport::Usb;
+                    TXDR_LOG_INFO("Connected via USB usbmuxd tunnel on iPad port " + std::to_string(port) + ".");
+                    break;
+                }
+            }
+            if (s != INVALID_SOCKET) break;
         }
     }
 
@@ -266,6 +332,7 @@ void WiredTransport::Disconnect() {
     std::lock_guard<std::mutex> lifecycle(lifecycle_mu_);
     bool wasConnected = connected_.exchange(false);
     active_nic_index_.store(0);
+    active_port_.store(0);
 #ifdef TETHERXDR_ENABLE_WEBRTC
     std::shared_ptr<WebRtcSession> rtcSession;
 #endif

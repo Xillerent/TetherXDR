@@ -22,6 +22,7 @@ public:
     void SetTargetMonitorRect(const RECT& monitorRect);
     void InjectPenEvent(const PenEventPayload& ev);
     void InjectMouseEvent(const MouseEventPayload& event);
+    void InjectMouseButtons(uint8_t buttons);
     void ValidateActiveInputTarget();
     void InjectTouchBatch(const std::vector<TouchPoint>& points);
     void KeepTouchAlive();

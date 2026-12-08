@@ -15,6 +15,7 @@ struct XDRSettingsValues: Equatable {
     var zBrushPressurePercent: Int
     var customGestureBindings: CustomGestureBindings
     var virtualKeyboardLayout: VirtualKeyboardLayout
+    var wiredPortSettings: WiredPortSettings
 }
 
 struct XDRSettingsView: View {
@@ -27,6 +28,8 @@ struct XDRSettingsView: View {
     let keyboardNeedsHostUpdate: Bool
     @State var values: XDRSettingsValues
     @State private var globalPencilPressurePercent = GlobalPencilPressureSettings.load()
+    @State private var wiredPortDraft = ""
+    @State private var wiredPortAutoFallbackNotice = false
     let onChange: (XDRSettingsValues) -> Void
     let onAction: (Action) -> Void
 
@@ -161,6 +164,46 @@ struct XDRSettingsView: View {
                     rowButton("请求刷新关键帧", "Request Keyframe", icon: "arrow.clockwise", action: .requestKeyframe)
                     rowButton("Switch to English", "切换为中文", icon: "globe", action: .switchLanguage)
                 }
+
+                Section(text("有线连接", "Wired Connection")) {
+                    Toggle(isOn: $values.wiredPortSettings.automatic) {
+                        Text(text("自动匹配端口", "Match Port Automatically"))
+                    }
+                    HStack {
+                        Text(text("首选端口", "Preferred Port"))
+                        Spacer()
+                        TextField("27420", text: $wiredPortDraft)
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.trailing)
+                            .monospacedDigit()
+                            .frame(width: 100)
+                            .onChange(of: wiredPortDraft) { _, draft in
+                                guard let port = Int(draft), (1...65535).contains(port),
+                                      !values.wiredPortSettings.automatic || port != Int(TxdrProtocol.wiredPortRendezvousPort) else { return }
+                                wiredPortAutoFallbackNotice = false
+                                values.wiredPortSettings.preferredPort = UInt16(port)
+                            }
+                    }
+                    if let port = Int(wiredPortDraft), (1...65535).contains(port),
+                       !values.wiredPortSettings.automatic || port != Int(TxdrProtocol.wiredPortRendezvousPort) {
+                        EmptyView()
+                    } else {
+                        Text(text("端口必须介于 1 和 65535；自动模式保留 27423 用于匹配。",
+                                  "Port must be 1–65535; automatic mode reserves 27423 for matching."))
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                    if wiredPortAutoFallbackNotice {
+                        Text(text("27423 是自动匹配服务端口，因此首选端口已改回 27420。关闭自动匹配后可手动使用 27423。",
+                                  "27423 is reserved for automatic matching, so the preferred port was reset to 27420. Turn matching off to use 27423 manually."))
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                    Text(text("自动模式优先尝试此端口，再尝试兼容端口。关闭自动匹配后只监听此端口。",
+                              "Automatic mode tries this port first, then compatibility ports. Turn matching off to listen on this port only."))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             }
             .formStyle(.grouped)
             .navigationTitle(text("设置", "Settings"))
@@ -169,6 +212,14 @@ struct XDRSettingsView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(text("完成", "Done")) { onAction(.close) }
                 }
+            }
+        }
+        .onAppear { wiredPortDraft = String(values.wiredPortSettings.preferredPort) }
+        .onChange(of: values.wiredPortSettings.automatic) { _, automatic in
+            if automatic && values.wiredPortSettings.preferredPort == TxdrProtocol.wiredPortRendezvousPort {
+                wiredPortAutoFallbackNotice = true
+                values.wiredPortSettings.preferredPort = TxdrProtocol.defaultTcpPort
+                wiredPortDraft = String(TxdrProtocol.defaultTcpPort)
             }
         }
         .onChange(of: values) { _, latest in onChange(latest) }

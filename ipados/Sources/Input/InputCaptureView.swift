@@ -149,6 +149,16 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         mouseInputEnabled = enabled
     }
 
+    /// Sends a mapped game mouse button at the last known pointer position.
+    /// The protocol carries position and buttons together, so center is used until a pointer sample exists.
+    func sendVirtualMouseButtons(_ buttons: UInt8) {
+        guard mouseInputEnabled else { return }
+        let event = TxdrMouseEvent(x: .nan, y: .nan, buttons: buttons & 0x07)
+        guard event != lastMouseEvent else { return }
+        lastMouseEvent = event
+        onMouseEvent?(event)
+    }
+
     @objc private func handleMouseHover(_ recognizer: UIHoverGestureRecognizer) {
         guard inputCaptureEnabled, mouseInputEnabled, activeMouseTouches.isEmpty else { return }
         switch recognizer.state {
@@ -180,6 +190,13 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
     private func releaseMouseButtons() {
         guard let lastMouseEvent, lastMouseEvent.buttons != 0 else {
+            activeMouseTouches.removeAll(keepingCapacity: true)
+            return
+        }
+        if !lastMouseEvent.x.isFinite || !lastMouseEvent.y.isFinite {
+            let event = TxdrMouseEvent(x: .nan, y: .nan, buttons: 0)
+            self.lastMouseEvent = event
+            onMouseEvent?(event)
             activeMouseTouches.removeAll(keepingCapacity: true)
             return
         }

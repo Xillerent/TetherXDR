@@ -238,16 +238,22 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             ? saved : TxdrPenModifierFlags.defaultZBrushPressurePercent
     }()
     private var virtualKeyboardLayout = VirtualKeyboardLayout.load()
+    private var gameMappingLayout = GameMappingLayout.load()
+    private var gameControlsEnabled = UserDefaults.standard.bool(forKey: "TetherXDR.gameControlsEnabled")
     private var virtualKeyboardSceneActive = false
     private var hostSupportsVirtualKeyboard = false
     private var hostSupportsInputText = false
     private var hostSupportsDisplayTargets = false
+    private var hostSupportsMouseInput = false
+    private var hostSupportsMouseButtonOnly = false
     private var keyboardHostLocked = false
     private var editingKeyboardPosition = false
+    private var editingGameControls = false
     private var customGestureBindings = CustomGestureBindings.load()
     private var customGestureRecognizers: [CustomGestureID: UITapGestureRecognizer] = [:]
     private var manuallyDisconnected = UserDefaults.standard.bool(forKey: "TetherXDR.manuallyDisconnected")
     private var connectionPreferences = ConnectionPreferences.load()
+    private var wiredPortSettings = WiredPortSettings.load()
     private var wirelessContentSize: CGSize?
     private var activeDisplayTarget: TxdrDisplayTargetStatus?
     private var displayPickerState: DisplayTargetPickerState?
@@ -265,8 +271,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     // Overlay Views
     private let keyboardOverlay = VirtualKeyboardOverlay(frame: .zero)
+    private let gameControlsOverlay = GameControlsOverlay(frame: .zero)
     private let deviceKeyboard = DeviceKeyboardBar(frame: .zero)
     private let keyboardEditDone = UIButton(type: .system)
+    private let gameEditDone = UIButton(type: .system)
     private let idleCard = GlassSurfaceView(radius: 26)
     private let idleTitleLabel = UILabel()
     private let idleSubLabel = UILabel()
@@ -301,6 +309,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         setupMetalView()
         setupOverlays()
         setupVirtualKeyboard()
+        setupGameControls()
         setupDeviceKeyboard()
         setupBindings()
         startDisplayLink()
@@ -411,9 +420,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        guard !editingKeyboardPosition else { return false }
+        guard !editingKeyboardPosition, !editingGameControls else { return false }
         guard let hitView = touch.view else { return true }
         return hitView !== keyboardOverlay && !hitView.isDescendant(of: keyboardOverlay) &&
+               hitView !== gameControlsOverlay && !hitView.isDescendant(of: gameControlsOverlay) &&
                hitView !== deviceKeyboard && !hitView.isDescendant(of: deviceKeyboard)
     }
 
@@ -447,6 +457,78 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         updateVirtualKeyboard()
     }
 
+    private func setupGameControls() {
+        gameControlsOverlay.frame = view.bounds
+        gameControlsOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        gameControlsOverlay.onKeysChanged = { [weak self] usages in
+            self?.sendKeyboardState(usages)
+            if !usages.isEmpty { self?.wakeFromOledBlack() }
+        }
+        gameControlsOverlay.onMouseChanged = { [weak self] buttons in
+            guard let self, self.hostSupportsMouseButtonOnly else { return }
+            self.wakeFromOledBlack()
+            self.metalTouchView.sendVirtualMouseButtons(buttons)
+        }
+        gameControlsOverlay.onLayoutChanged = { [weak self] layout in
+            self?.gameMappingLayout = layout
+            layout.save()
+        }
+        view.insertSubview(gameControlsOverlay, aboveSubview: keyboardOverlay)
+        gameControlsOverlay.apply(layout: gameMappingLayout, chinese: isChinese)
+        var config = UIButton.Configuration.filled()
+        config.cornerStyle = .capsule
+        config.title = isChinese ? "完成游戏布局" : "Done Game Layout"
+        config.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 18, bottom: 12, trailing: 18)
+        gameEditDone.configuration = config
+        gameEditDone.translatesAutoresizingMaskIntoConstraints = false
+        gameEditDone.isHidden = true
+        gameEditDone.addTarget(self, action: #selector(finishEditingGameControls), for: .touchUpInside)
+        view.addSubview(gameEditDone)
+        NSLayoutConstraint.activate([
+            gameEditDone.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            gameEditDone.centerXAnchor.constraint(equalTo: view.centerXAnchor)
+        ])
+        updateGameControls()
+    }
+
+    private func updateGameControls() {
+        let canSend = gameControlsEnabled && virtualKeyboardSceneActive && hostSupportsVirtualKeyboard &&
+            !keyboardHostLocked && deviceKeyboard.isHidden && pendingDisplayRequest == nil &&
+            !waitingForDisplaySnapshot && telemetry.connected && inputCaptureEnabled && !manuallyDisconnected &&
+            !editingHudPosition && !editingKeyboardPosition && !editingGameControls
+        gameControlsOverlay.setInputEnabled(canSend)
+        gameControlsOverlay.isHidden = !gameControlsEnabled || (!canSend && !editingGameControls)
+    }
+
+    private func setGameControlsEnabled(_ enabled: Bool) {
+        guard gameControlsEnabled != enabled else { return }
+        keyboardOverlay.releaseAll()
+        gameControlsOverlay.releaseAll()
+        gameControlsEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "TetherXDR.gameControlsEnabled")
+        if !enabled && editingGameControls { finishEditingGameControls() }
+        updateVirtualKeyboard()
+        updateGameControls()
+    }
+
+    private func editGameControls() {
+        guard gameControlsEnabled, !gameMappingLayout.controls.isEmpty else { return }
+        editingGameControls = true
+        gameEditDone.isHidden = false
+        gameControlsOverlay.setEditing(true)
+        view.bringSubviewToFront(gameControlsOverlay)
+        view.bringSubviewToFront(gameEditDone)
+        updateInputForwarding()
+    }
+
+    @objc private func finishEditingGameControls() {
+        editingGameControls = false
+        gameEditDone.isHidden = true
+        gameControlsOverlay.setEditing(false)
+        view.insertSubview(gameControlsOverlay, aboveSubview: keyboardOverlay)
+        updateInputForwarding()
+    }
+
     func setVirtualKeyboardSceneActive(_ active: Bool) {
         if !active { deviceKeyboard.close() }
         virtualKeyboardSceneActive = active
@@ -459,7 +541,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             telemetry.connected && inputCaptureEnabled && !manuallyDisconnected &&
             !editingHudPosition && !editingKeyboardPosition
         keyboardOverlay.setInputEnabled(canSend)
-        keyboardOverlay.isHidden = !virtualKeyboardLayout.isEnabled || (!canSend && !editingKeyboardPosition)
+        keyboardOverlay.isHidden = gameControlsEnabled || !virtualKeyboardLayout.isEnabled || (!canSend && !editingKeyboardPosition)
+        updateGameControls()
     }
 
     private var canUseDeviceKeyboard: Bool {
@@ -721,7 +804,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func updateInputForwarding() {
         metalTouchView.setMouseInputEnabled(inputCaptureEnabled && telemetry.connected &&
-                                            connectionPreferences.webRTC && webRTC.supportsMouseInput &&
+                                            hostSupportsMouseInput &&
                                             !keyboardHostLocked && !manuallyDisconnected && !editingHudPosition &&
                                             !editingKeyboardPosition && pendingDisplayRequest == nil &&
                                             !waitingForDisplaySnapshot)
@@ -729,6 +812,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                                              !keyboardHostLocked && !manuallyDisconnected && !editingHudPosition && !editingKeyboardPosition &&
                                              pendingDisplayRequest == nil && !waitingForDisplaySnapshot)
         updateVirtualKeyboard()
+        updateGameControls()
     }
 
     private func resetInputForwarding() {
@@ -781,7 +865,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                                        zbrushMaskEnabled: zbrushMaskEnabled,
                                        zBrushPressurePercent: zBrushPressurePercent,
                                        customGestureBindings: customGestureBindings,
-                                       virtualKeyboardLayout: virtualKeyboardLayout)
+                                       virtualKeyboardLayout: virtualKeyboardLayout,
+                                       wiredPortSettings: wiredPortSettings)
         let form = XDRSettingsView(chinese: isChinese,
                                    keyboardNeedsHostUpdate: telemetry.connected && !hostSupportsVirtualKeyboard,
                                    values: values, onChange: { [weak self] latest in
@@ -802,6 +887,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 UserDefaults.standard.set(self.isChinese, forKey: "TetherXDR.isChinese")
                 self.refreshLocalizedTexts()
                 self.keyboardOverlay.apply(layout: self.virtualKeyboardLayout, chinese: self.isChinese)
+                self.gameControlsOverlay.apply(layout: self.gameMappingLayout, chinese: self.isChinese)
                 self.dismiss(animated: true)
             case .close:
                 self.dismiss(animated: true)
@@ -839,6 +925,13 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func applySettings(_ values: XDRSettingsValues) {
         let defaults = UserDefaults.standard
+        if wiredPortSettings != values.wiredPortSettings {
+            wiredPortSettings = values.wiredPortSettings
+            wiredPortSettings.save(to: defaults)
+            if !connectionPreferences.wireless && !connectionPreferences.webRTC {
+                server.startListening(settings: wiredPortSettings, rebind: true)
+            }
+        }
         if appearance != values.appearance {
             appearance = values.appearance
             appearance.save(to: defaults)
@@ -921,7 +1014,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     @objc private func showXDRMenu() {
-        guard !editingHudPosition, !editingKeyboardPosition, presentedViewController == nil else { return }
+        guard !editingHudPosition, !editingKeyboardPosition, !editingGameControls, presentedViewController == nil else { return }
         closeDeviceKeyboard()
         keyboardOverlay.releaseAll()
         typealias Item = XDRMenuController.Item
@@ -949,12 +1042,27 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                                   enabled: canUseDeviceKeyboard) { [weak self] in
             self?.showDeviceKeyboard()
         }
+        let gameMode = Item(title: isChinese
+            ? (gameControlsEnabled ? "关闭游戏按键映射" : "开启游戏按键映射")
+            : (gameControlsEnabled ? "Turn Off Game Controls" : "Turn On Game Controls"),
+            icon: "gamecontroller", enabled: telemetry.connected && hostSupportsVirtualKeyboard) { [weak self] in
+                guard let self else { return }
+                self.setGameControlsEnabled(!self.gameControlsEnabled)
+            }
+        let editGame = Item(title: isChinese ? "编辑游戏按键布局" : "Edit Game Control Layout",
+                            icon: "arrow.up.left.and.arrow.down.right", enabled: gameControlsEnabled) { [weak self] in
+                self?.editGameControls()
+            }
+        let gameSettings = Item(title: isChinese ? "游戏映射与透明度" : "Game Mappings and Opacity",
+                                icon: "slider.horizontal.3", enabled: gameControlsEnabled, opensPage: true) { [weak self] in
+                self?.showGameMappingSettings()
+            }
         let screen = Item(title: isChinese ? "切换操控屏幕" : "Switch Controlled Display",
                           icon: "rectangle.on.rectangle",
                           enabled: !awaitingDisconnect, opensPage: true) { [weak self] in
             self?.showDisplayTargetPicker()
         }
-        let menu = XDRMenuController(items: [nativeKeyboard, screen, connection, presentationMode, settings, recoverInput,
+        let menu = XDRMenuController(items: [nativeKeyboard, gameMode, gameSettings, editGame, screen, connection, presentationMode, settings, recoverInput,
                                              appInfo, connectionAction()])
         menu.popoverPresentationController?.sourceView = pillButton
         menu.popoverPresentationController?.sourceRect = pillButton.bounds
@@ -984,6 +1092,25 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         controller.preferredContentSize = CGSize(width: 590, height: 620)
         present(controller, animated: true)
         if telemetry.connected && hostSupportsDisplayTargets { refreshDisplayTargets() }
+    }
+
+    private func showGameMappingSettings() {
+        guard gameControlsEnabled, presentedViewController == nil else { return }
+        gameControlsOverlay.releaseAll()
+        let form = NavigationStack {
+            GameMappingSettingsView(layout: Binding(get: { self.gameMappingLayout }, set: { revised in
+                self.gameMappingLayout = revised.sanitized
+                self.gameMappingLayout.save()
+                self.gameControlsOverlay.apply(layout: self.gameMappingLayout, chinese: self.isChinese)
+            }), chinese: isChinese, arrange: { [weak self] in
+                guard let self else { return }
+                self.dismiss(animated: true) { self.editGameControls() }
+            })
+        }
+        let sheet = UIHostingController(rootView: form)
+        sheet.modalPresentationStyle = .formSheet
+        sheet.preferredContentSize = CGSize(width: 520, height: 700)
+        present(sheet, animated: true)
     }
 
     private func refreshDisplayTargets() {
@@ -1115,7 +1242,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 quality: webRTCQuality(connectionPreferences)))
         } else if !connectionPreferences.wireless {
             webRTC.disconnect()
-            server.startListening(rebind: rebindWired, recoveringExtendedDisplay: recoveringExtendedDisplay)
+            server.startListening(settings: wiredPortSettings, rebind: rebindWired,
+                                  recoveringExtendedDisplay: recoveringExtendedDisplay)
         } else if let destination = connectionPreferences.destination {
             webRTC.disconnect()
             server.startWireless(destination, profile: connectionPreferences.profile,
@@ -1268,6 +1396,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         hostSupportsVirtualKeyboard = false
         hostSupportsDisplayTargets = false
         hostSupportsInputText = false
+        hostSupportsMouseInput = false
+        hostSupportsMouseButtonOnly = false
         keyboardHostLocked = false
         closeDeviceKeyboard()
         activeDisplayTarget = nil
@@ -1315,9 +1445,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         }
 
         metalTouchView.onMouseEvent = { [weak self] event in
-            guard let self, self.connectionPreferences.webRTC, self.webRTC.supportsMouseInput else { return }
+            guard let self, self.hostSupportsMouseInput else { return }
+            if !event.x.isFinite || !event.y.isFinite { guard self.hostSupportsMouseButtonOnly else { return } }
             self.wakeFromOledBlack()
-            self.webRTC.sendMouseEvent(event)
+            if self.connectionPreferences.webRTC { self.webRTC.sendMouseEvent(event) }
+            else { self.server.sendMouseEvent(event) }
         }
 
         renderer?.onFramePresented = { [weak self] renderUs, outputFlags, outputWidth, outputHeight in
@@ -1405,7 +1537,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.displayPickerState?.supportsDisplayTargets = ack.supportsDisplayTargets
                 self.displayPickerState?.connectionStatus = self.telemetry.statusText
                 self.hostSupportsInputText = ack.supportsInputText
-                self.updateVirtualKeyboard()
+                self.hostSupportsMouseInput = ack.supportsMouseInput
+                self.hostSupportsMouseButtonOnly = ack.supportsMouseButtonOnly
+                self.updateInputForwarding()
                 if ack.transportActive >= 3 && ack.streamWidth > 0 && ack.streamHeight > 0 {
                     self.wirelessContentSize = CGSize(width: CGFloat(ack.streamWidth), height: CGFloat(ack.streamHeight))
                 } else {
@@ -1923,7 +2057,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             let status = manuallyDisconnected ? text("已暂停连接", "Connection paused")
                 : connectionPreferences.isTailscaleAddress ? text("等待 Tailscale 连接", "Waiting for Tailscale")
                 : connectionPreferences.wireless ? text("等待无线连接", "Waiting for wireless connection")
-                : text("待机监听 :27420", "Listening :27420")
+                : telemetry.statusText.hasPrefix("Listening :") ? telemetry.statusText
+                : text("监听有线端口", "Listening for wired connection")
             let lines = [hudMetrics.line([(.connection, "TetherXDR · \(status)")]), deviceLine].compactMap { $0 }
             return lines.isEmpty ? nil : lines.joined(separator: "\n")
         }

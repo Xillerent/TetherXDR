@@ -4,6 +4,7 @@
 #include "core/clock.h"
 #include "core/logger.h"
 #include "transport/usbmux_client.h"
+#include "transport/wired_port_candidates.h"
 
 #include <algorithm>
 #include <chrono>
@@ -256,8 +257,19 @@ private:
 namespace tetherxdr {
 
 TetherEngine::TetherEngine() {
+    DWORD wiredAuto = 1;
+    DWORD wiredPort = kDefaultTcpPort;
+    DWORD size = sizeof(wiredAuto);
+    if (RegGetValueW(HKEY_CURRENT_USER, kUserDisplaySettings, L"WiredAutoPort", RRF_RT_REG_DWORD,
+                     nullptr, &wiredAuto, &size) == ERROR_SUCCESS) config_.wired_auto_port = wiredAuto != 0;
+    size = sizeof(wiredPort);
+    if (RegGetValueW(HKEY_CURRENT_USER, kUserDisplaySettings, L"WiredPreferredPort", RRF_RT_REG_DWORD,
+                     nullptr, &wiredPort, &size) == ERROR_SUCCESS &&
+        IsValidWiredPortSettings(config_.wired_auto_port, static_cast<int>(wiredPort)))
+        config_.wired_preferred_port = static_cast<uint16_t>(wiredPort);
+    config_.tcp_port = config_.wired_preferred_port;
     DWORD placement = 0;
-    DWORD size = sizeof(placement);
+    size = sizeof(placement);
     if (RegGetValueW(HKEY_CURRENT_USER, kUserDisplaySettings, L"DisplayPlacement", RRF_RT_REG_DWORD,
                      nullptr, &placement, &size) == ERROR_SUCCESS && placement <= static_cast<DWORD>(VirtualDisplayPlacement::LeftOfPrimary)) {
         config_.display_placement = static_cast<VirtualDisplayPlacement>(placement);
@@ -316,7 +328,11 @@ AppConfig TetherEngine::GetConfig() {
     return config_;
 }
 
-void TetherEngine::UpdateConfig(const AppConfig& newCfg) {
+void TetherEngine::UpdateConfig(const AppConfig& newCfg, bool saveWiredPortSettings) {
+    AppConfig normalized = newCfg;
+    if (!IsValidWiredPortSettings(normalized.wired_auto_port, normalized.wired_preferred_port))
+        normalized.wired_preferred_port = kDefaultTcpPort;
+    normalized.tcp_port = normalized.wired_preferred_port;
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         const auto& prev = config_;
@@ -324,30 +340,48 @@ void TetherEngine::UpdateConfig(const AppConfig& newCfg) {
             (prev.touch_input_enabled && !newCfg.touch_input_enabled)) {
             input_.ResetActivePointers();
         }
-        if (prev.transport_mode != newCfg.transport_mode || prev.tcp_port != newCfg.tcp_port ||
-            prev.wired_nic_ip != newCfg.wired_nic_ip ||
-            prev.wireless_pairing_key != newCfg.wireless_pairing_key || prev.wireless_relay != newCfg.wireless_relay ||
-            prev.webrtc != newCfg.webrtc) {
+        if (prev.transport_mode != normalized.transport_mode || prev.tcp_port != normalized.tcp_port ||
+            prev.wired_auto_port != normalized.wired_auto_port || prev.wired_preferred_port != normalized.wired_preferred_port ||
+            prev.wired_nic_ip != normalized.wired_nic_ip ||
+            prev.wireless_pairing_key != normalized.wireless_pairing_key || prev.wireless_relay != normalized.wireless_relay ||
+            prev.webrtc != normalized.webrtc) {
             reconnect_requested_.store(true);
         }
-        if (prev.width != newCfg.width || prev.height != newCfg.height || prev.refresh_hz != newCfg.refresh_hz ||
-            prev.codec != newCfg.codec || prev.chroma_mode != newCfg.chroma_mode || prev.color_space != newCfg.color_space ||
-            prev.bitrate_mbps != newCfg.bitrate_mbps || prev.audio_enabled != newCfg.audio_enabled ||
-            prev.mirror_mode != newCfg.mirror_mode || prev.auto_vdd_manage != newCfg.auto_vdd_manage ||
-            prev.display_placement != newCfg.display_placement) {
+        if (prev.width != normalized.width || prev.height != normalized.height || prev.refresh_hz != normalized.refresh_hz ||
+            prev.codec != normalized.codec || prev.chroma_mode != normalized.chroma_mode || prev.color_space != normalized.color_space ||
+            prev.bitrate_mbps != normalized.bitrate_mbps || prev.audio_enabled != normalized.audio_enabled ||
+            prev.mirror_mode != normalized.mirror_mode || prev.auto_vdd_manage != normalized.auto_vdd_manage ||
+            prev.display_placement != normalized.display_placement) {
             reconfig_requested_.store(true);
         }
         if (prev.display_placement != newCfg.display_placement) {
-            const auto placement = static_cast<DWORD>(newCfg.display_placement);
+            const auto placement = static_cast<DWORD>(normalized.display_placement);
             if (RegSetKeyValueW(HKEY_CURRENT_USER, kUserDisplaySettings, L"DisplayPlacement", REG_DWORD,
                                 &placement, sizeof(placement)) != ERROR_SUCCESS)
                 TXDR_LOG_WARN("Could not save the virtual display placement preference.");
         }
-        config_ = newCfg;
+        config_ = normalized;
     }
-    TXDR_LOG_INFO("Configuration updated: " + std::to_string(newCfg.width) + "x" +
-                  std::to_string(newCfg.height) + "@" + std::to_string(newCfg.refresh_hz) +
-                  "Hz bitrate=" + std::to_string(newCfg.bitrate_mbps) + "Mbps");
+    const DWORD automatic = normalized.wired_auto_port ? 1 : 0;
+    const DWORD port = normalized.wired_preferred_port;
+    if (saveWiredPortSettings) {
+        HKEY settingsKey = nullptr;
+        bool savedWiredPorts = false;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, kUserDisplaySettings, 0, nullptr, 0, KEY_SET_VALUE,
+                            nullptr, &settingsKey, nullptr) == ERROR_SUCCESS) {
+            const LONG autoRc = RegSetValueExW(settingsKey, L"WiredAutoPort", 0, REG_DWORD,
+                                               reinterpret_cast<const BYTE*>(&automatic), sizeof(automatic));
+            const LONG portRc = RegSetValueExW(settingsKey, L"WiredPreferredPort", 0, REG_DWORD,
+                                               reinterpret_cast<const BYTE*>(&port), sizeof(port));
+            savedWiredPorts = autoRc == ERROR_SUCCESS && portRc == ERROR_SUCCESS;
+            RegCloseKey(settingsKey);
+        }
+        if (!savedWiredPorts)
+            TXDR_LOG_WARN("Could not persist the wired port preferences.");
+    }
+    TXDR_LOG_INFO("Configuration updated: " + std::to_string(normalized.width) + "x" +
+                  std::to_string(normalized.height) + "@" + std::to_string(normalized.refresh_hz) +
+                  "Hz bitrate=" + std::to_string(normalized.bitrate_mbps) + "Mbps");
 }
 
 void TetherEngine::ForceReconnect() {
@@ -643,10 +677,13 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
 
     case PacketType::InputMouse: {
         std::lock_guard<std::mutex> lk(cfg_mu_);
-        if (config_.touch_input_enabled && transport_.IsWebRtc() && payload.size() == sizeof(MouseEventPayload)) {
+        if (config_.touch_input_enabled && payload.size() == sizeof(MouseEventPayload)) {
             MouseEventPayload event{};
             std::memcpy(&event, payload.data(), sizeof(event));
-            if (std::isfinite(event.x) && std::isfinite(event.y) && event.x >= 0.0f && event.x <= 1.0f &&
+            if (std::isnan(event.x) && std::isnan(event.y) && event.buttons <= 7) {
+                capture_.NotifyRemoteMouseActivity();
+                input_.InjectMouseButtons(event.buttons);
+            } else if (std::isfinite(event.x) && std::isfinite(event.y) && event.x >= 0.0f && event.x <= 1.0f &&
                 event.y >= 0.0f && event.y <= 1.0f && event.buttons <= 7) {
                 capture_.NotifyRemoteMouseActivity();
                 input_.InjectMouseEvent(event);
@@ -810,6 +847,7 @@ void TetherEngine::HandleClientDisconnected() {
     telemetry_.connected = false;
     telemetry_.status_text = "Waiting for iPad";
     telemetry_.active_transport = "None";
+    telemetry_.wired_port = 0;
     telemetry_.has_client_stats = false;
     has_client_webrtc_stats_ = false;
     client_webrtc_stats_us_ = 0;
@@ -1203,9 +1241,11 @@ void TetherEngine::MainLoop() {
                     handshakeDeadlineUs = MonotonicClock::NowMicros() + 3000000ULL;
                     std::lock_guard<std::mutex> lk(tel_mu_);
                     telemetry_.active_transport = activeTx;
+                    telemetry_.wired_port = transport_.ActivePort();
                     telemetry_.status_text = displayHeld ? heldStatus() : "Waiting for iPad handshake";
                 } else {
                     std::lock_guard<std::mutex> lk(tel_mu_);
+                    telemetry_.wired_port = 0;
                     telemetry_.status_text = displayHeld ? heldStatus() : usbDevicePresent ? "USB device present"
                         : !cfg.wireless_pairing_key.empty() ? "Waiting for USB or wireless iPad" : "Waiting for iPad";
                 }
@@ -1419,7 +1459,7 @@ void TetherEngine::MainLoop() {
             }
             ack.reserved0 = kHelloAckFlagHostDisconnect | kHelloAckFlagVirtualKeyboard |
                             kHelloAckFlagDisplayTargets | kHelloAckFlagInputText;
-            if (transport_.IsWebRtc()) ack.reserved0 |= kHelloAckFlagMouse;
+            ack.reserved0 |= kHelloAckFlagMouse | kHelloAckFlagMouseButtonOnly;
             const auto currentDisplay = SnapshotDisplayStatus(displayRequestId);
             if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack))) {
                 transport_.Disconnect();

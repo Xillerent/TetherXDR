@@ -10,8 +10,13 @@ struct DisplayTargetProtocolTests {
         precondition(TxdrHelloAck(data: mouseAck)?.supportsMouseInput == false)
         mouseAck[11] = 0x10
         precondition(TxdrHelloAck(data: mouseAck)?.supportsMouseInput == true)
+        mouseAck[11] |= 0x20
+        precondition(TxdrHelloAck(data: mouseAck)?.supportsMouseButtonOnly == true)
         let mouse = TxdrMouseEvent(x: 0.5, y: 1, buttons: 3).encode()
         precondition(Array(mouse) == [0, 0, 0, 0x3f, 0, 0, 0x80, 0x3f, 3])
+        let mouseButtonOnly = TxdrMouseEvent(x: .nan, y: .nan, buttons: 4).encode()
+        precondition(mouseButtonOnly.readLE(UInt32.self, at: 0) == Float.nan.bitPattern &&
+                     mouseButtonOnly.readLE(UInt32.self, at: 4) == Float.nan.bitPattern && mouseButtonOnly[8] == 4)
         precondition(TxdrPacketType.inputMouse.rawValue == 0x003A)
         let webRTCHello = hello.encode(webRTCQuality: TxdrWebRTCQuality(width: 1280, height: 720, fps: 30, colorQuality: 1))
         precondition(legacyHello.count == 80 && webRTCHello.prefix(80) == legacyHello && webRTCHello.count == 88)

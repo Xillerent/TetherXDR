@@ -99,6 +99,7 @@ static constexpr uint8_t kHelloAckFlagVirtualKeyboard = 1u << 1;
 static constexpr uint8_t kHelloAckFlagDisplayTargets = 1u << 2;
 static constexpr uint8_t kHelloAckFlagInputText = 1u << 3;
 static constexpr uint8_t kHelloAckFlagMouse = 1u << 4;
+static constexpr uint8_t kHelloAckFlagMouseButtonOnly = 1u << 5; // InputMouse accepts NaN/NaN coordinates to preserve cursor position
 static constexpr size_t kMaxDisplayTargets = 32;
 static constexpr size_t kMaxInputTextBytes = 4096;
 static constexpr size_t kVirtualKeyboardKeyCount = 87;

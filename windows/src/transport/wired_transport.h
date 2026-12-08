@@ -32,6 +32,7 @@ public:
     void Disconnect();
     void StopWireless();
     uint32_t ActiveNicIndex() const { return active_nic_index_.load(); }
+    uint16_t ActivePort() const { return active_port_.load(); }
     bool IsConnected() const { return connected_.load(); }
     ActiveTransport ActiveType() const { return active_type_.load(); }
     bool IsWebRtc() const {
@@ -60,7 +61,7 @@ public:
     void SetDisconnectCallback(DisconnectCallback cb) { on_disconnect_ = std::move(cb); }
 
 private:
-    SOCKET TryConnectWiredNic(const std::string& manualIp, uint16_t port);
+    SOCKET TryConnectWiredNic(const std::string& manualIp, const std::vector<uint16_t>& ports);
     SOCKET TryConnectTcpWithTimeout(const std::string& ip, uint16_t port, int timeoutMs);
     void RecvLoop(SOCKET socket);
     bool SendBuffersLocked(WSABUF* buffers, DWORD count, DWORD expected);
@@ -78,6 +79,7 @@ private:
     std::atomic<ActiveTransport> active_type_{ActiveTransport::None};
     std::atomic<bool> connected_{false};
     std::atomic<uint32_t> active_nic_index_{0};
+    std::atomic<uint16_t> active_port_{0};
     bool winsock_ok_ = false;
     std::atomic<uint64_t> send_seq_{1};
     // lifecycle_mu_ owns recv_thread_; send_mu_ protects sock_ and serializes whole frames.

@@ -442,7 +442,8 @@ bool RunLive(const std::filesystem::path& outputDir) {
     config.color_space = ColorSpace::DisplayP3Sdr;
     config.transport_mode = TransportMode::WiredNic;
     config.wired_nic_ip = "127.0.0.1";
-    config.tcp_port = endpoint.port;
+    config.wired_auto_port = false;
+    config.wired_preferred_port = endpoint.port;
     config.audio_enabled = false;
     config.auto_vdd_manage = false;
     config.pen_input_enabled = false;

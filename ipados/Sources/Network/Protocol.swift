@@ -8,6 +8,8 @@ enum TxdrProtocol {
     static let defaultUdpPort: UInt16 = 27421
     static let wirelessTcpPort: UInt16 = 27421
     static let relayTcpPort: UInt16 = 27422
+    static let wiredPortRendezvousPort: UInt16 = 27423
+    static let wiredPortRendezvousQuery = Data([0x54, 0x58, 0x44, 0x52, 0x50, 0x4f, 0x52, 0x54, 0x01]) // TXDRPORT v1
 
     static let headerSize = 32
     static let videoMetaSize = 48
@@ -195,6 +197,7 @@ struct TxdrHelloAck {
     var supportsDisplayTargets: Bool
     var supportsInputText: Bool
     var supportsMouseInput: Bool
+    var supportsMouseButtonOnly: Bool
     var targetBitrateKbps: UInt32
     var hostTimeUs: UInt64
 
@@ -214,6 +217,7 @@ struct TxdrHelloAck {
         self.supportsDisplayTargets = features & 4 != 0
         self.supportsInputText = features & 8 != 0
         self.supportsMouseInput = features & 16 != 0
+        self.supportsMouseButtonOnly = features & 32 != 0
         self.targetBitrateKbps = data.readLE(UInt32.self, at: 12)
         self.hostTimeUs = data.readLE(UInt64.self, at: 16)
     }

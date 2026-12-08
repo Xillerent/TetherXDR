@@ -11,7 +11,12 @@ final class WiredStreamServer {
     private let sessionTraffic = StreamTrafficCounter()
     var sessionTrafficBytes: UInt64 { sessionTraffic.total }
     private var listener: NWListener?
+    private var rendezvousListener: NWListener?
+    private var rendezvousRetry: DispatchWorkItem?
+    private var rendezvousConnections: [ObjectIdentifier: NWConnection] = [:]
     private var listenPort: UInt16?
+    private var listenCandidates: [UInt16] = []
+    private var wiredPortSettings = WiredPortSettings()
     private var retryListen: DispatchWorkItem?
     private var activeConnection: NWConnection?
     private var wirelessDestination: WirelessDestination?
@@ -58,11 +63,12 @@ final class WiredStreamServer {
     var onDisplayTargetStatus: ((TxdrDisplayTargetStatus) -> Void)?
     var onVideoSourceChanged: (() -> Void)?
 
-    func startListening(port: UInt16 = TxdrProtocol.defaultTcpPort, rebind: Bool = false,
+    func startListening(settings: WiredPortSettings = .load(), rebind: Bool = false,
                         recoveringExtendedDisplay: Bool = false) {
         queue.async { [weak self] in
             guard let self, self.pendingDisconnect == nil else { return }
             self.prepareConnection(recoveringExtendedDisplay: recoveringExtendedDisplay)
+            self.wiredPortSettings = settings
             if self.wirelessDestination != nil || self.wirelessCrypto != nil {
                 if let conn = self.activeConnection, self.canSendPackets, self.wirelessCrypto != nil {
                     self.sendWirePacket(type: .clientBackground, payload: Data(), on: conn, final: true) { _ in conn.cancel() }
@@ -72,12 +78,23 @@ final class WiredStreamServer {
                 self.stopWirelessAttempts()
                 self.closeActiveConnection()
             }
-            if (rebind || recoveringExtendedDisplay) && self.activeConnection == nil { self.closeListener() }
-            self.listenPort = port
+            if rebind {
+                self.closeListener()
+                self.closeActiveConnection()
+            } else if recoveringExtendedDisplay && self.activeConnection == nil {
+                self.closeListener()
+            }
+            let candidates = settings.candidates
+            guard !candidates.isEmpty else { return }
+            if self.listener != nil && self.listenCandidates != candidates && self.activeConnection == nil {
+                self.closeListener()
+            }
+            self.listenCandidates = candidates
+            self.listenPort = self.listenPort.flatMap { candidates.contains($0) ? $0 : nil } ?? candidates[0]
             guard self.listener == nil else { return }
             self.retryListen?.cancel()
             self.retryListen = nil
-            self.createListener(port: port)
+            if let port = self.listenPort { self.createListener(port: port) }
         }
     }
 
@@ -188,7 +205,12 @@ final class WiredStreamServer {
         retryListen?.cancel()
         let retry = DispatchWorkItem { [weak self] in
             guard let self, !self.backgrounded, self.listenPort == port, self.listener == nil else { return }
-            self.createListener(port: port)
+            if self.listenCandidates.count > 1,
+               let current = self.listenCandidates.firstIndex(of: port) {
+                let next = self.listenCandidates[(current + 1) % self.listenCandidates.count]
+                self.listenPort = next
+            }
+            if let next = self.listenPort { self.createListener(port: next) }
         }
         retryListen = retry
         queue.asyncAfter(deadline: .now() + 1, execute: retry)
@@ -217,9 +239,11 @@ final class WiredStreamServer {
                 if self.activeConnection == nil {
                     self.onConnectionStateChanged?(false, "Listening :\(port)")
                 }
+                if self.wiredPortSettings.automatic { self.startRendezvousListener() }
             case .failed(let err), .waiting(let err):
                 newListener.cancel()
                 self.listener = nil
+                self.stopRendezvousListener()
                 if self.activeConnection == nil {
                     self.onConnectionStateChanged?(false, "Listener failed · \(err.localizedDescription) · retrying")
                 }
@@ -240,6 +264,107 @@ final class WiredStreamServer {
 
         listener = newListener
         newListener.start(queue: queue)
+    }
+
+    private func startRendezvousListener() {
+        guard wiredPortSettings.automatic, let servicePort = listenPort, rendezvousListener == nil,
+              let port = NWEndpoint.Port(rawValue: TxdrProtocol.wiredPortRendezvousPort) else { return }
+        let newListener: NWListener
+        do {
+            newListener = try NWListener(using: NWParameters(tls: nil, tcp: NWProtocolTCP.Options()), on: port)
+        } catch {
+            onConnectionStateChanged?(false, "Listening :\(servicePort) · Auto matching unavailable")
+            retryRendezvousListener()
+            return
+        }
+        newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+            guard let self, let newListener, self.rendezvousListener === newListener else { return }
+            switch state {
+            case .ready:
+                if let servicePort = self.listenPort {
+                    self.onConnectionStateChanged?(false, "Listening :\(servicePort)")
+                }
+            case .failed, .waiting:
+                newListener.cancel()
+                self.rendezvousListener = nil
+                if let servicePort = self.listenPort {
+                    self.onConnectionStateChanged?(false, "Listening :\(servicePort) · Auto matching unavailable")
+                }
+                self.retryRendezvousListener()
+            case .cancelled:
+                self.rendezvousListener = nil
+            default:
+                break
+            }
+        }
+        newListener.newConnectionHandler = { [weak self, weak newListener] connection in
+            guard let self, let newListener, self.rendezvousListener === newListener else {
+                connection.cancel()
+                return
+            }
+            self.handleRendezvousConnection(connection)
+        }
+        rendezvousListener = newListener
+        newListener.start(queue: queue)
+    }
+
+    private func retryRendezvousListener() {
+        guard wiredPortSettings.automatic, listenPort != nil else { return }
+        rendezvousRetry?.cancel()
+        let retry = DispatchWorkItem { [weak self] in self?.startRendezvousListener() }
+        rendezvousRetry = retry
+        queue.asyncAfter(deadline: .now() + 2, execute: retry)
+    }
+
+    private func handleRendezvousConnection(_ connection: NWConnection) {
+        guard wiredPortSettings.automatic, listenPort != nil, rendezvousConnections.count < 4 else {
+            connection.cancel()
+            return
+        }
+        let id = ObjectIdentifier(connection)
+        rendezvousConnections[id] = connection
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard let self, let connection else { return }
+            if case .failed = state { self.finishRendezvousConnection(connection) }
+            if case .cancelled = state { self.rendezvousConnections.removeValue(forKey: id) }
+        }
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: TxdrProtocol.wiredPortRendezvousQuery.count,
+                           maximumLength: TxdrProtocol.wiredPortRendezvousQuery.count) { [weak self, weak connection] data, _, _, error in
+            guard let self, let connection, error == nil,
+                  data == TxdrProtocol.wiredPortRendezvousQuery,
+                  let port = self.listenPort else {
+                if let self, let connection { self.finishRendezvousConnection(connection) }
+                return
+            }
+            let value = port.bigEndian
+            var response = Data([0x54, 0x58, 0x44, 0x50, 0x01, 0x00]) // TXDP v1, reserved
+            withUnsafeBytes(of: value) { response.append(contentsOf: $0) }
+            connection.send(content: response, contentContext: .default, isComplete: true) { [weak self, weak connection] _ in
+                guard let self, let connection else { return }
+                self.finishRendezvousConnection(connection)
+            }
+        }
+        queue.asyncAfter(deadline: .now() + 1.25) { [weak self, weak connection] in
+            guard let self, let connection, self.rendezvousConnections[id] != nil else { return }
+            self.finishRendezvousConnection(connection)
+        }
+    }
+
+    private func finishRendezvousConnection(_ connection: NWConnection) {
+        rendezvousConnections.removeValue(forKey: ObjectIdentifier(connection))
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+    }
+
+    private func stopRendezvousListener() {
+        rendezvousRetry?.cancel()
+        rendezvousRetry = nil
+        rendezvousListener?.cancel()
+        rendezvousListener = nil
+        let connections = Array(rendezvousConnections.values)
+        rendezvousConnections.removeAll()
+        connections.forEach { $0.cancel() }
     }
 
     /// Finishes the lifecycle message within UIKit's short transition window.
@@ -273,6 +398,8 @@ final class WiredStreamServer {
 
     private func closeListener() {
         listenPort = nil
+        listenCandidates = []
+        stopRendezvousListener()
         retryListen?.cancel()
         retryListen = nil
         listener?.cancel()
@@ -514,6 +641,10 @@ final class WiredStreamServer {
 
     func sendPenEvent(_ ev: TxdrPenEvent) {
         sendPacket(type: .inputPen, payload: ev.encode())
+    }
+
+    func sendMouseEvent(_ event: TxdrMouseEvent) {
+        sendPacket(type: .inputMouse, payload: event.encode())
     }
 
     func sendTouchBatch(_ points: [TxdrTouchPoint], palmRejected: Bool) {

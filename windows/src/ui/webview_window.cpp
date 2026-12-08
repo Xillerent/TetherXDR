@@ -9,6 +9,7 @@
 #include <wincred.h>
 #include <iphlpapi.h>
 #include <ws2tcpip.h>
+#include <charconv>
 #include <sstream>
 #include <iomanip>
 #include <regex>
@@ -126,14 +127,14 @@ bool WebViewWindow::CreateAndShow() {
     wc.lpfnWndProc = WebViewWindow::WndProc;
     wc.hInstance = hinst_;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(RGB(11, 13, 18));
+    wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
     wc.lpszClassName = L"TetherXDRMainWindow";
     RegisterClassExW(&wc);
 
     hwnd_ = CreateWindowExW(
         0,
         wc.lpszClassName,
-        L"TetherXDR Studio — iPad Display",
+        L"TetherXDR",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT,
         1060, 780,
@@ -141,9 +142,13 @@ bool WebViewWindow::CreateAndShow() {
 
     if (!hwnd_) return false;
 
-    // Enable Windows 11 dark title bar
-    BOOL darkMode = TRUE;
-    DwmSetWindowAttribute(hwnd_, 20, &darkMode, sizeof(darkMode));
+    const BOOL darkMode = FALSE;
+    DwmSetWindowAttribute(hwnd_, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkMode, sizeof(darkMode));
+    const auto backdrop = DWMSBT_TRANSIENTWINDOW;
+    const MARGINS glass{-1, -1, -1, -1};
+    acrylic_available_ =
+        SUCCEEDED(DwmSetWindowAttribute(hwnd_, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop))) &&
+        SUCCEEDED(DwmExtendFrameIntoClientArea(hwnd_, &glass));
 
     // Register lock/unlock & sleep/wake notifications for OLED burn-in care & auto-reconnect
     WTSRegisterSessionNotification(hwnd_, NOTIFY_FOR_THIS_SESSION);
@@ -182,6 +187,15 @@ LRESULT CALLBACK WebViewWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 
 LRESULT WebViewWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_GETMINMAXINFO: {
+        auto* bounds = reinterpret_cast<MINMAXINFO*>(lp);
+        const UINT dpi = GetDpiForWindow(hwnd);
+        if (dpi != 0) {
+            bounds->ptMinTrackSize.x = MulDiv(600, dpi, USER_DEFAULT_SCREEN_DPI);
+            bounds->ptMinTrackSize.y = MulDiv(470, dpi, USER_DEFAULT_SCREEN_DPI);
+        }
+        return 0;
+    }
     case WM_SIZE:
         ResizeWebView();
         return 0;
@@ -245,6 +259,11 @@ void WebViewWindow::InitWebView() {
                         [this, uiIndex](HRESULT hr2, ICoreWebView2Controller* ctrl) -> HRESULT {
                             if (FAILED(hr2) || !ctrl) return hr2;
                             controller_ = ctrl;
+                            if (acrylic_available_) {
+                                ComPtr<ICoreWebView2Controller2> transparent;
+                                acrylic_available_ = SUCCEEDED(controller_.As(&transparent)) &&
+                                    SUCCEEDED(transparent->put_DefaultBackgroundColor({0, 0, 0, 0}));
+                            }
                             controller_->get_CoreWebView2(&webview_);
                             ResizeWebView();
 
@@ -284,7 +303,11 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
     auto getInt = [&](const std::string& key, int defVal) -> int {
         std::regex re("\"" + key + "\"\\s*:\\s*(-?\\d+)");
         std::smatch m;
-        return std::regex_search(json, m, re) ? std::stoi(m[1].str()) : defVal;
+        if (!std::regex_search(json, m, re)) return defVal;
+        auto digits = m[1].str();
+        int value = 0;
+        const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+        return parsed.ec == std::errc{} ? value : defVal;
     };
     auto getBool = [&](const std::string& key, bool defVal) -> bool {
         std::regex re("\"" + key + "\"\\s*:\\s*(true|false)");
@@ -311,6 +334,27 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
         std::string lang = getStr("language");
         if (!lang.empty()) cfg.language = lang;
         engine_.UpdateConfig(cfg);
+    } else if (cmd == "get_window_appearance") {
+        if (webview_) {
+            webview_->ExecuteScript(acrylic_available_ ? L"window.setAcrylicAvailable(true);"
+                                                     : L"window.setAcrylicAvailable(false);", nullptr);
+        }
+    } else if (cmd == "get_wired_port_settings" || cmd == "set_wired_port_settings") {
+        auto cfg = engine_.GetConfig();
+        if (cmd == "set_wired_port_settings") {
+            const int port = getInt("wired_preferred_port", 0);
+            if (port >= 1 && port <= 65535) {
+                cfg.wired_preferred_port = static_cast<uint16_t>(port);
+                cfg.wired_auto_port = getBool("wired_auto_port", cfg.wired_auto_port);
+                engine_.UpdateConfig(cfg, true);
+            }
+            cfg = engine_.GetConfig();
+        }
+        if (webview_) {
+            const auto script = L"window.setWiredPortSettings(" + std::to_wstring(cfg.wired_preferred_port) +
+                (cfg.wired_auto_port ? L",true);" : L",false);");
+            webview_->ExecuteScript(script.c_str(), nullptr);
+        }
     } else if (cmd == "get_display_placement") {
         const auto mode = static_cast<unsigned>(engine_.GetConfig().display_placement);
         if (webview_) webview_->ExecuteScript((L"window.setDisplayPlacement(" + std::to_wstring(mode) + L");").c_str(), nullptr);
@@ -445,6 +489,7 @@ void WebViewWindow::PushTelemetryToUi() {
         << "\"vdd_problem\":" << t.vdd_problem << ","
         << "\"vdd_active\":" << (t.vdd_active ? "true" : "false") << ","
         << "\"usbmux_available\":" << (t.usbmux_available ? "true" : "false") << ","
+        << "\"wired_port\":" << t.wired_port << ","
         << "\"status_text\":\"" << EscapeJson(t.status_text) << "\","
         << "\"device_name\":\"" << EscapeJson(t.device_name) << "\","
         << "\"active_transport\":\"" << EscapeJson(t.active_transport) << "\","

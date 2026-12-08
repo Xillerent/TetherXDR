@@ -111,6 +111,17 @@ void InputInjector::InjectMouseEvent(const MouseEventPayload& event) {
         mouse_buttons_ = event.buttons;
 }
 
+void InputInjector::InjectMouseButtons(uint8_t buttons) {
+    if (buttons > 7) return;
+    std::lock_guard<std::mutex> lock(state_mu_);
+    const DWORD flags = MouseButtonTransitions(mouse_buttons_, buttons);
+    if (flags == 0) return;
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dwFlags = flags;
+    if (SendInput(1, &input, sizeof(input)) == 1) mouse_buttons_ = buttons;
+}
+
 void InputInjector::ReleaseMouseButtons() {
     if (!mouse_buttons_) return;
     INPUT release{};

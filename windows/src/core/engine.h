@@ -27,7 +27,7 @@ public:
     void Stop();
 
     AppConfig GetConfig();
-    void UpdateConfig(const AppConfig& newCfg);
+    void UpdateConfig(const AppConfig& newCfg, bool saveWiredPortSettings = false);
     void ForceReconnect();
     void NotifyPowerEvent(bool isSuspendingOrLocked);
     void NotifyDisplayTopologyChanged() { display_topology_changed_.store(true); }

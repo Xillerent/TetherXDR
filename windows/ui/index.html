@@ -6,136 +6,234 @@
 <title>TetherXDR Studio</title>
 <style>
   :root {
-    --bg: #0b0d12;
-    --card: #131722;
-    --card-border: #232a3b;
-    --text: #e8edf7;
-    --muted: #8b96ad;
-    --accent: #38bdf8;
-    --accent-glow: rgba(56, 189, 248, 0.22);
-    --ok: #34d399;
-    --warn: #fbbf24;
-    --err: #f87171;
+    color-scheme: light;
+    --shade-1:#4f9cd6; --shade-2:#4282b3; --shade-3:#33648a; --shade-4:#244661; --shade-5:#152938;
+    --split-a:#c06650; --split-b:#b18a42;
+    --neutral:#f2f6f8;
+    --bg:color-mix(in srgb,var(--shade-2) 10%,var(--neutral));
+    --text:color-mix(in srgb,var(--shade-5) 88%,#283440);
+    --muted:color-mix(in srgb,var(--shade-4) 78%,#6e7984);
+    --accent:var(--shade-4);
+    --card:color-mix(in srgb,#fff 72%,var(--bg));
+    --card-border:color-mix(in srgb,var(--shade-3) 17%,transparent);
+    --ok:#3d795f; --warn:#95662c;
+    font:14px/1.45 "Segoe UI Variable","Segoe UI","Microsoft YaHei UI",sans-serif;
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; }
-  body { background: var(--bg); color: var(--text); padding: 18px; user-select: none; overflow-x: hidden; }
-  .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
-  .brand { display: flex; align-items: center; gap: 0; }
-  .title h1 { font-size: 20px; font-weight: 720; letter-spacing: 0.15px; line-height: 1.2; }
-  .title p { font-size: 12px; color: var(--muted); }
-  .header-actions { display: flex; gap: 8px; align-items: center; }
-  .pill { padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--card-border); background: var(--card); }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
-  .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
-  .btn { background: #1c2233; color: var(--text); border: 1px solid #2b344a; padding: 7px 13px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer; transition: 0.15s; }
-  .btn:hover { background: #263047; border-color: var(--accent); }
-  .btn.primary { background: linear-gradient(135deg, #0284c7, #2563eb); border-color: transparent; }
-  .btn.primary:hover { filter: brightness(1.12); }
-
-  .telemetry-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; margin-bottom: 16px; }
-  .metric { background: var(--card); border: 1px solid var(--card-border); border-radius: 12px; padding: 12px; }
-  .metric .label { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
-  .metric .val { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; color: #f8fafc; }
-  .metric .sub { font-size: 11px; color: var(--accent); margin-top: 2px; }
-
-  .main-grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; }
-  .card { background: var(--card); border: 1px solid var(--card-border); border-radius: 14px; padding: 16px; }
-  .card h2 { font-size: 13px; font-weight: 700; color: #cbd5e1; margin-bottom: 12px; text-transform: uppercase; letter-spacing: 0.6px; }
-  .row { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,0.05); gap: 12px; }
-  [hidden] { display: none !important; }
-  .row:last-child { border-bottom: none; }
-  .row label { font-size: 13px; color: #d8e0ef; }
-  .row small { display: block; font-size: 11px; color: var(--muted); margin-top: 2px; }
-  @media (max-width: 950px) {
-    .row:has(select), .row:has(input[type="text"]) { align-items: stretch; flex-direction: column; gap: 6px; }
-    .row select, .row input[type="text"] { width: 100% !important; min-width: 0; }
+  *, *::before, *::after { box-sizing:border-box; }
+  body { margin:0; min-width:0; color:var(--text); background:var(--bg); }
+  .has-acrylic body {
+    background:linear-gradient(125deg,
+      color-mix(in srgb,var(--bg) 79%,transparent),
+      color-mix(in srgb,var(--neutral) 89%,transparent) 72%);
   }
-  @media (max-width: 670px) {
-    .main-grid { grid-template-columns: 1fr; }
-    .telemetry-grid { grid-template-columns: repeat(3, 1fr); }
-    .diag-strip { grid-template-columns:repeat(2,minmax(0,1fr)); }
-    .header { flex-wrap: wrap; gap: 10px; }
+  button, select, input { font:inherit; color:inherit; }
+  button, select, summary, input[type=checkbox], input[type=range] { cursor:pointer; }
+  button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
+    outline:2px solid var(--shade-3); outline-offset:2px;
   }
-
-  select, input[type="text"], input[type="range"] {
-    background: #0d111a; color: var(--text); border: 1px solid #2b344a; border-radius: 8px; padding: 6px 10px; font-size: 12.5px; outline: none;
-  }
-  select:focus, input[type="text"]:focus { border-color: var(--accent); }
-  input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent); cursor: pointer; }
-
-  .latency-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
-  .lat-chip { background: #0e1320; border: 1px solid #222a3d; border-radius: 8px; padding: 6px 10px; font-size: 12px; font-variant-numeric: tabular-nums; }
-  .lat-chip b { color: var(--accent); }
-  .select-with-info { display:flex; align-items:center; gap:7px; }
-  .select-with-info select { min-width:270px; }
-  .info-btn { width:22px; height:22px; padding:0; border-radius:50%; color:#b9c4d8; border:1px solid #3b4860; background:#101625; font-size:12px; font-weight:700; cursor:pointer; vertical-align:middle; }
-  .info-btn:hover, .info-btn:focus-visible { color:white; border-color:var(--accent); outline:none; }
-  .diag-strip { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; margin:-6px 0 14px; }
-  .diag-item { min-width:0; padding:9px 11px; background:#101520; border:1px solid var(--card-border); border-radius:9px; }
-  .diag-item span { display:block; color:var(--muted); font-size:10px; margin-bottom:3px; }
+  h1,h2,h3,p { margin:0; }
+  [hidden] { display:none !important; }
+  small { color:var(--muted); font-size:.86rem; }
+  .shell { display:grid; grid-template-columns:218px minmax(0,1fr); height:100dvh; }
+  .rail { display:flex; flex-direction:column; min-height:0; padding:23px 13px 14px; border-right:1px solid var(--card-border); background:color-mix(in srgb,var(--shade-1) 9%,transparent); overflow:auto; }
+  .rail,.work,.log-box { scrollbar-width:thin; scrollbar-color:color-mix(in srgb,var(--shade-3) 38%,transparent) transparent; }
+  .brand { display:flex; align-items:center; gap:11px; margin:0 7px 27px; font-size:19px; font-weight:690; letter-spacing:-.5px; }
+  .mark { position:relative; width:33px; height:33px; flex:none; border-radius:10px; background:linear-gradient(145deg,var(--shade-2),var(--shade-4)); box-shadow:0 3px 8px color-mix(in srgb,var(--shade-5) 20%,transparent),inset 0 1px 1px #fff5; }
+  .mark::before, .mark::after { position:absolute; content:""; width:15px; height:11px; border:1.4px solid #f5f8fe; border-radius:2px; }
+  .mark::before { top:8px; left:7px; }
+  .mark::after { top:13px; left:12px; background:var(--shade-3); }
+  .rail details + details { margin-top:15px; }
+  .rail summary { display:flex; align-items:center; list-style:none; gap:8px; padding:7px 9px; min-height:34px; color:var(--muted); font-size:12px; font-weight:650; border-radius:7px; }
+  .rail summary::-webkit-details-marker { display:none; }
+  .rail summary::after { content:""; width:6px; height:6px; margin:0 2px 4px auto; border:solid currentColor; border-width:0 1px 1px 0; transform:rotate(45deg); }
+  .rail details:not([open]) summary::after { transform:rotate(-45deg); margin-bottom:0; }
+  .rail summary:hover { background:#fff6; }
+  .nav-item { min-height:39px; width:100%; margin:2px 0; display:flex; align-items:center; gap:9px; padding:7px 8px 7px 12px; position:relative; background:transparent; border:1px solid transparent; border-radius:8px; text-align:left; font-size:13px; line-height:1.25; }
+  .nav-item > span:last-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .nav-item:hover { background:#fff7; }
+  .nav-item[aria-current="page"] { border-color:var(--card-border); background:color-mix(in srgb,#fff 58%,var(--shade-1) 14%); color:var(--accent); font-weight:650; }
+  .nav-item[aria-current="page"]::before { content:""; position:absolute; left:2px; top:10px; bottom:10px; width:3px; border-radius:2px; background:var(--shade-2); }
+  .glyph { display:inline-grid; place-items:center; width:17px; height:17px; flex:none; color:var(--accent); font:15px/1 "Segoe Fluent Icons","Segoe MDL2 Assets",sans-serif; }
+  .rail-footer { margin-top:auto; padding:16px 7px 1px; display:flex; align-items:center; justify-content:space-between; gap:6px; }
+  .version { color:var(--muted); font-size:11px; white-space:nowrap; }
+  #btnLang { min-width:43px; padding-inline:7px; white-space:nowrap; }
+  .work { overflow:auto; scrollbar-gutter:stable; }
+  .page { padding:24px clamp(17px,3.2vw,32px) 28px; margin:0 auto; max-width:1220px; }
+  .page-head { display:flex; align-items:center; justify-content:space-between; min-height:35px; gap:12px; margin-bottom:15px; }
+  .page-head h1 { font-size:25px; line-height:1.2; font-weight:660; letter-spacing:-.6px; overflow-wrap:anywhere; }
+  .page-head.settings { justify-content:flex-start; gap:9px; }
+  .page-head.settings .glyph { font-size:18px; width:23px; }
+  .pill { display:inline-flex; align-items:center; gap:7px; flex:none; padding:5px 10px; background:#fff9; border:1px solid var(--card-border); border-radius:999px; color:var(--muted); font-size:12px; }
+  .dot { background:var(--warn); width:7px; height:7px; border-radius:50%; }
+  .dot.ok { background:var(--ok); }
+  .btn { padding:7px 11px; min-height:32px; border:1px solid var(--card-border); border-radius:7px; background:var(--card); color:var(--accent); font-weight:620; font-size:12px; }
+  .btn:hover { background:color-mix(in srgb,#fff 62%,var(--shade-1) 36%); }
+  .btn.primary { background:var(--shade-4); border-color:var(--shade-4); color:#f8f9fc; }
+  .btn.primary:hover { background:var(--shade-5); }
+  .hero { display:flex; align-items:center; justify-content:space-between; position:relative; isolation:isolate; min-height:146px; padding:20px 25px; overflow:hidden; border-radius:16px; border:1px solid var(--card-border); box-shadow:0 4px 18px color-mix(in srgb,var(--shade-5) 8%,transparent); background:radial-gradient(ellipse at 94% 3%,color-mix(in srgb,var(--split-b) 23%,transparent),transparent 51%),radial-gradient(ellipse at 89% 106%,color-mix(in srgb,var(--split-a) 25%,transparent),transparent 63%),linear-gradient(109deg,var(--card),color-mix(in srgb,var(--shade-1) 37%,var(--neutral))); }
+  .hero h2 { font-size:21px; font-weight:650; margin-bottom:4px; }
+  .hero p { color:var(--muted); font-size:13px; margin-bottom:13px; max-width:40ch; }
+  .hero-art { position:relative; width:38%; flex:none; height:99px; margin-left:15px; }
+  .hero-art span { position:absolute; display:block; }
+  .hero-art .host { width:74%; height:77%; right:15%; top:3%; background:linear-gradient(145deg,color-mix(in srgb,var(--shade-1) 30%,#fff),var(--shade-3)); border:4px solid var(--shade-4); border-bottom-width:6px; border-radius:8px; box-shadow:0 9px 16px #15293835,inset 0 0 0 1px #fff7; transform:skewY(-5deg); }
+  .hero-art .host::before { position:absolute; content:""; bottom:-16px; left:32%; width:36%; height:3px; border-radius:6px; background:var(--shade-4); }
+  .hero-art .host::after { position:absolute; content:""; bottom:-14px; left:46%; width:8%; height:8px; background:var(--shade-4); }
+  .hero-art .tablet { width:53%; height:63%; right:4%; bottom:1%; background:radial-gradient(ellipse at 78% 14%,color-mix(in srgb,var(--split-b) 64%,#fff),transparent 71%),linear-gradient(130deg,var(--shade-1),var(--shade-3) 62%,var(--split-a)); border:4px solid var(--shade-5); border-radius:10px; box-shadow:0 9px 18px #15293845,inset 0 0 0 1px #fff6; transform:skewY(-5deg); }
+  .section-heading { font-size:15px; font-weight:650; margin:16px 0 9px; }
+  .telemetry-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:7px; }
+  .metric, .diag-item, .card { border:1px solid var(--card-border); background:color-mix(in srgb,var(--card) 88%,transparent); border-radius:10px; min-width:0; }
+  .metric { padding:8px 12px 9px; min-height:66px; }
+  .metric .label, .diag-item span { color:var(--muted); font-size:11px; }
+  .metric .val { font-size:17px; font-weight:655; line-height:1.25; margin:2px 0; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+  .metric .sub { font-size:11px; color:var(--muted); overflow-wrap:anywhere; }
+  .diag-strip { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
+  .diag-item { padding:6px 10px; }
   .diag-item strong { display:block; font-size:12px; font-weight:600; overflow-wrap:anywhere; }
-  dialog { color:var(--text); background:#151b28; border:1px solid #39445a; border-radius:12px; width:min(430px,calc(100vw - 36px)); padding:18px; box-shadow:0 20px 70px #0009; }
-  dialog::backdrop { background:#0009; }
-  dialog h3 { margin:0 0 9px; font-size:15px; }
-  dialog p { color:#b7c2d4; font-size:12px; line-height:1.6; }
-  dialog { max-height:calc(100vh - 32px); overflow-y:auto; }
-  dialog[open] { position:fixed; inset:0; margin:auto; max-width:calc(100vw - 32px); max-height:calc(100dvh - 32px); }
-  #wirelessDialog { inset:50vh auto auto 50vw; margin:0; transform:translate(-50%,-50%); width:min(544px,calc(100vw - 32px)); }
-  #wirelessDialog input#wirelessKey { display:block; width:100%; max-width:100%; min-width:0; margin:12px 0; padding:10px 11px; color:var(--text); background:#0d111a; border:1px solid #39445a; border-radius:8px; font:12px/1.4 Consolas,monospace; user-select:text; }
-  #wirelessDialog input#wirelessKey:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .card { padding:12px 16px; }
+  .row { display:flex; justify-content:space-between; align-items:center; gap:14px; min-height:60px; padding:8px 0; border-bottom:1px solid var(--card-border); }
+  .row:last-child { border-bottom:0; }
+  .row label { font-size:13px; font-weight:600; }
+  .row small { display:block; margin-top:2px; line-height:1.4; }
+  select,input[type=text],input[type=password],input[type=number],input:not([type]) {
+    min-height:32px; max-width:100%; padding:5px 9px; border:1px solid var(--card-border); border-radius:7px; background:var(--card); font-size:13px;
+  }
+  .row select { width:min(48%,285px); }
+  .row input[type=range] { width:min(48%,270px); }
+  input[type=range] { accent-color:var(--shade-3); }
+  input[type=checkbox] { appearance:none; flex:none; position:relative; height:20px; width:38px; border:1px solid var(--shade-3); border-radius:12px; margin:0 3px; background:var(--card); }
+  input[type=checkbox]::after { content:""; position:absolute; left:3px; top:3px; height:12px; width:12px; border-radius:50%; background:var(--shade-4); }
+  input[type=checkbox]:checked { background:var(--shade-4); }
+  input[type=checkbox]:checked::after { left:21px; background:#fff; }
+  input:disabled,select:disabled { opacity:.58; cursor:default; }
+  .select-with-info { width:min(48%,285px); }
+  .select-with-info select { width:100%; }
+  .latency-bar,.footer-actions { display:flex; gap:7px; flex-wrap:wrap; }
+  .lat-chip { border:1px solid var(--card-border); border-radius:6px; padding:4px 8px; font-size:12px; font-variant-numeric:tabular-nums; }
+  .lat-chip b { color:var(--accent); }
+  .footer-actions { margin-top:10px; }
+  .log-box { margin-top:10px; height:119px; overflow:auto; padding:9px; border-radius:7px; background:var(--bg); border:1px solid var(--card-border); color:var(--muted); white-space:pre-wrap; overflow-wrap:anywhere; font:11.5px/1.45 Consolas,monospace; }
+  .diagnostics > summary, #webrtcSettings > summary { font-weight:620; padding:5px 0; }
+  .diagnostics[open] > summary { margin-bottom:6px; }
+  #pairActions, #webrtcSettings { margin-top:10px; }
+  #wirelessError, #webrtcStatus, #wiredPortStatus { display:block; margin-top:8px; }
+  dialog { color:var(--text); background:var(--card); border:1px solid var(--card-border); border-radius:13px; width:min(530px,calc(100vw - 36px)); max-height:calc(100dvh - 32px); overflow:auto; padding:18px; box-shadow:0 18px 55px #17273848; }
+  dialog::backdrop { background:#16293855; backdrop-filter:blur(4px); }
+  dialog h3 { margin-bottom:9px; }
+  dialog .btn { margin-top:12px; }
+  #wirelessKey { display:block; width:100%; margin-top:12px; font-family:Consolas,monospace; }
   #wirelessDialog p { display:flex; flex-wrap:wrap; gap:8px; }
-  #wirelessDialog .btn { float:none; margin-top:4px; }
-  .res-info-heading { position:relative; display:grid; grid-template-columns:auto auto; justify-content:start; align-items:center; gap:0 7px; }
-  .res-info-heading small { grid-column:1 / -1; }
-  .res-popover { display:none; position:absolute; z-index:5; top:30px; left:0; width:min(440px,calc(100vw - 48px)); max-height:min(70vh,520px); overflow:auto; padding:12px; background:#151b28; border:1px solid #39445a; border-radius:10px; box-shadow:0 16px 42px #000b; color:var(--text); }
-  .res-info-heading:hover .res-popover, .res-info-heading:focus-within .res-popover { display:block; }
-  .res-table { width:100%; border-collapse:collapse; font-size:11px; line-height:1.4; }
-  .res-table th,.res-table td { padding:6px 5px; border-bottom:1px solid #2a3345; text-align:left; vertical-align:top; }
-  .res-table th { color:#8b96ad; font-weight:600; }
-  .res-table td:first-child { white-space:nowrap; color:#e8edf7; }
-  .res-note { margin-top:9px; color:#aebad0; font-size:11px; line-height:1.5; }
-  dialog .btn { margin-top:14px; float:right; }
+  .res-info-heading { position:relative; display:grid; grid-template-columns:auto auto; align-items:center; justify-content:start; gap:0 7px; }
+  .res-info-heading small { grid-column:1/-1; }
+  .info-btn { width:19px; height:19px; padding:0; border-radius:50%; border:1px solid var(--card-border); background:var(--card); color:var(--accent); font-size:12px; font-weight:700; }
+  .res-popover { display:none; position:absolute; z-index:5; top:100%; left:0; width:min(425px,58vw); padding:11px; background:var(--card); border:1px solid var(--card-border); border-radius:9px; box-shadow:0 10px 28px #15293826; }
+  .res-info-heading:hover .res-popover,.res-info-heading:focus-within .res-popover { display:block; }
+  .res-table { width:100%; border-collapse:collapse; font-size:11px; text-align:left; }
+  .res-table td,.res-table th { padding:5px 4px; border-bottom:1px solid var(--card-border); }
+  .res-note { margin-top:8px; font-size:11px; color:var(--muted); }
+  .theme-intro { max-width:60ch; color:var(--muted); margin-bottom:17px; }
+  .theme-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:11px; }
+  .theme-option { display:flex; flex-direction:column; min-width:0; gap:9px; padding:12px; text-align:left; background:var(--card); border:1px solid var(--card-border); border-radius:11px; }
+  .theme-option[aria-pressed=true] { border-color:var(--shade-3); box-shadow:0 0 0 1px var(--shade-3); }
+  .theme-option:hover { background:#fffc; }
+  .theme-name { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:14px; font-weight:660; }
+  .theme-option[aria-pressed=true] .theme-name::after { content:"✓"; color:var(--accent); }
+  .swatches,.split-swatches { display:flex; width:100%; overflow:hidden; border-radius:5px; height:31px; }
+  .split-swatches { height:10px; }
+  .swatches span,.split-swatches span { flex:1; }
+  @media (max-width:860px) {
+    .shell { grid-template-columns:193px minmax(0,1fr); }
+    .theme-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  }
+  @media (max-width:675px) {
+    .shell { grid-template-columns:156px minmax(0,1fr); }
+    .rail { padding-inline:7px; }
+    .brand { font-size:16px; gap:7px; margin-inline:3px; }
+    .page { padding-inline:12px; }
+    .hero { padding:16px; }
+    .hero-art { margin-left:5px; width:35%; }
+    .telemetry-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .row:has(select),.row:has(input[type=text]),.row:has(input[type=password]) { flex-wrap:wrap; gap:5px; }
+    .row select,.row input[type=text],.row input[type=password],.select-with-info { width:100% !important; }
+  }
 
-  .log-box { margin-top: 14px; background: #080a0f; border: 1px solid var(--card-border); border-radius: 10px; padding: 10px; height: 128px; overflow-y: auto; font-family: Consolas, monospace; font-size: 11.5px; color: #9fb0cc; line-height: 1.45; }
-  .footer-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
 </style>
 </head>
 <body>
-  <div class="header">
-    <div class="brand">
-      <div class="title">
-        <h1>TetherXDR <span style="font-size:11px;color:var(--accent);font-weight:600;">@TETHERXDR_VERSION_TAG@</span></h1>
-        <p id="subtitle">Windows 扩展屏 · 有线与无线串流</p>
+
+<div class="shell">
+  <aside class="rail">
+    <div class="brand"><span class="mark" aria-hidden="true"></span><span>TetherXDR</span></div>
+    <nav aria-label="TetherXDR">
+      <details open>
+        <summary><span class="glyph" aria-hidden="true">&#xE770;</span><span data-i18n="nav_devices">我的设备和状态</span></summary>
+        <button class="nav-item" type="button" data-page="device" aria-controls="page-device" aria-current="page"><span class="glyph" aria-hidden="true">&#xE70A;</span><span id="deviceNavLabel">连接概览</span></button>
+      </details>
+      <details open>
+        <summary><span class="glyph" aria-hidden="true">&#xE713;</span><span data-i18n="nav_settings">设置</span></summary>
+        <button class="nav-item" type="button" data-page="display" aria-controls="page-display"><span class="glyph" aria-hidden="true">&#xE7F4;</span><span data-i18n="sec_display">有线画面与编码引擎</span></button>
+        <button class="nav-item" type="button" data-page="wired" aria-controls="page-wired"><span class="glyph" aria-hidden="true">&#xE968;</span><span data-i18n="sec_link">有线通道与外设护屏</span></button>
+        <button class="nav-item" type="button" data-page="wireless" aria-controls="page-wireless"><span class="glyph" aria-hidden="true">&#xE701;</span><span data-i18n="sec_wireless">无线连接</span></button>
+        <button class="nav-item" type="button" data-page="themes" aria-controls="page-themes"><span class="glyph" aria-hidden="true">&#xE790;</span><span data-i18n="page_themes">主题</span></button>
+      </details>
+    </nav>
+    <div class="rail-footer"><span class="version">@TETHERXDR_VERSION_TAG@</span><button type="button" class="btn" id="btnLang" aria-label="Switch to English" onclick="toggleLang()">EN</button></div>
+  </aside>
+  <main class="work" id="work">
+  <section class="page" id="page-device">
+    <div class="page-head">
+      <h1 id="deviceHeading">连接概览</h1>
+      <div class="pill"><span class="dot" id="connDot"></span><span id="connText">等待 iPad 客户端</span></div>
+    </div>
+    <div class="hero">
+      <div>
+        <h2 id="deviceStatus">等待 iPad 连接</h2>
+        <p id="deviceSummary">插入 USB 数据线并打开 iPad 上的 TetherXDR。</p>
+        <button class="btn primary" onclick="sendAction('reconnect')" data-i18n="b_reconn">重新探测连接</button>
       </div>
+      <div class="hero-art" aria-hidden="true"><span class="host"></span><span class="tablet"></span></div>
     </div>
-    <div class="header-actions">
-      <div class="pill"><span class="dot" id="connDot"></span><span id="connText">等待有线连接</span></div>
-      <button class="btn" id="btnLang" onclick="toggleLang()">EN / 中文</button>
-    </div>
-  </div>
-
-  <div class="telemetry-grid">
-    <div class="metric"><div class="label" data-i18n="m_fps">实时帧率</div><div class="val" id="mFps">0</div><div class="sub" id="mMode">2420×1668 @ 120Hz</div></div>
+    <h2 class="section-heading" data-i18n="live_status">实时状态</h2>
+    <div class="telemetry-grid">
+    <div class="metric"><div class="label" data-i18n="m_fps">实时帧率</div><div class="val" id="mFps">—</div><div class="sub" id="mMode">—</div></div>
     <div class="metric"><div class="label" data-i18n="m_lat">端到端延迟</div><div class="val" id="mTot">-- ms</div><div class="sub" id="mDec">—</div></div>
-    <div class="metric"><div class="label" data-i18n="m_bw">实时码率</div><div class="val" id="mBw">0 Mbps</div><div class="sub" id="mTx">USB / Wired</div></div>
-    <div class="metric"><div class="label" data-i18n="m_vdd">虚拟显示器</div><div class="val" id="mVdd">未激活</div><div class="sub">RTX 4080 IddCx 1.10</div></div>
-    <div class="metric"><div class="label" data-i18n="m_mux">Apple USB 服务</div><div class="val" id="mMux">检测中</div><div class="sub">127.0.0.1:27015</div></div>
-    <div class="metric"><div class="label" data-i18n="m_dev">已连接设备</div><div class="val" id="mDev" style="font-size:14px;">--</div><div class="sub" id="mDevSub">插线自动连接</div></div>
+    <div class="metric"><div class="label" data-i18n="m_bw">实时码率</div><div class="val" id="mBw">—</div><div class="sub" id="mTx">—</div></div>
+    <div class="metric"><div class="label" data-i18n="m_vdd">虚拟显示器</div><div class="val" id="mVdd">未激活</div><div class="sub">IddCx</div></div>
+    <div class="metric"><div class="label" data-i18n="m_mux">Apple USB 服务</div><div class="val" id="mMux">检测中</div><div class="sub">usbmuxd · 127.0.0.1:27015</div></div>
+    <div class="metric"><div class="label" data-i18n="m_dev">已连接设备</div><div class="val" id="mDev">--</div><div class="sub" id="mDevSub">插线自动连接</div></div>
   </div>
 
-  <div class="diag-strip" aria-label="Observed link and output diagnostics">
+  <h2 class="section-heading" data-i18n="connection_details">连接详情</h2>
+  <div class="diag-strip" >
     <div class="diag-item"><span data-i18n="d_protocol">协议通道</span><strong id="dProtocol">等待连接</strong></div>
     <div class="diag-item"><span data-i18n="d_phy">协商链路速率</span><strong id="dPhy">未提供</strong></div>
     <div class="diag-item"><span data-i18n="d_cable">线材物理能力</span><strong id="dCable">未知（未识别/测试）</strong></div>
     <div class="diag-item"><span data-i18n="d_stream">压缩码流与输出</span><strong id="dStream">等待实测</strong></div>
   </div>
-
-  <div class="main-grid">
+    <details class="card diagnostics" style="margin-top:10px;">
+    <summary data-i18n="sec_lat">分项延迟与诊断日志</summary>
+    <div class="latency-bar">
+      <div class="lat-chip"><span data-i18n="lat_cap">采集</span>: <b id="lCap">0.0</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_conv">GPU转换</span>: <b id="lConv">0.0</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_enc">NVENC编码</span>: <b id="lEnc">0.0</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_net">传输</span>: <b id="lNet">0.0</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_dec">iPad解码</span>: <b id="lDec">0.0</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_queue">解码队列</span>: <b id="lQueue">—</b> ms</div>
+      <div class="lat-chip"><span data-i18n="lat_ren">Drawable呈现延迟</span>: <b id="lRen">0.0</b> ms</div>
+    </div>
+    <div class="footer-actions">
+      <button hidden id="repairVdd" class="btn" onclick="sendAction('repair_vdd')" data-i18n="b_repair">重启虚拟显示驱动</button>
+      <button class="btn" onclick="sendAction('install_vdd')" data-i18n="b_vdd">安装/配置虚拟显示驱动</button>
+      <button class="btn" onclick="sendAction('open_docs')" data-i18n="b_docs">打开文档与排错目录</button>
+    </div>
+    <div class="log-box" id="logBox">TetherXDR UI initialized...</div>
+  </details>
+  </section>
+  <section class="page" id="page-display" hidden>
+    <div class="page-head settings"><span class="glyph" aria-hidden="true">&#xE7F4;</span><h1 data-i18n="sec_display">有线画面与编码引擎</h1></div>
     <div class="card">
-      <h2 data-i18n="sec_display">有线画面与编码引擎</h2>
 
       <div class="row">
-        <div class="res-info-heading"><label data-i18n="l_res">分辨率与刷新率</label><button type="button" class="info-btn" id="resInfo" aria-label="查看所有分辨率带宽详情 / View all resolution bandwidth details" aria-haspopup="dialog" aria-controls="resolutionDialog" onclick="showResolutionInfo()">i</button><div class="res-popover" id="resHover" role="tooltip"></div><small data-i18n="s_res">原生 2420×1668@120Hz 点对点匹配</small></div>
+        <div class="res-info-heading"><label for="selRes" data-i18n="l_res">分辨率与刷新率</label><button type="button" class="info-btn" id="resInfo" aria-label="查看所有分辨率带宽详情 / View all resolution bandwidth details" aria-haspopup="dialog" aria-controls="resolutionDialog" onclick="showResolutionInfo()">i</button><div class="res-popover" id="resHover" role="tooltip"></div><small data-i18n="s_res">原生 2420×1668@120Hz 点对点匹配</small></div>
         <div class="select-with-info"><select id="selRes" onchange="updateResolutionInfo();pushConfig()">
           <option value="2420x1668x120" selected>2420 × 1668 @ 120Hz (原生横屏)</option>
           <option value="2420x1668x60">2420 × 1668 @ 60Hz (省电)</option>
@@ -146,7 +244,7 @@
       </div>
 
       <div class="row">
-        <div><label data-i18n="l_chroma">色度模式（4:4:4 锐度）</label><small data-i18n="s_chroma">双流纯硬解 4:4:4 让代码红蓝细字零发虚</small></div>
+        <div><label for="selChroma" data-i18n="l_chroma">色度模式（4:4:4 锐度）</label><small data-i18n="s_chroma">双流纯硬解 4:4:4 让代码红蓝细字零发虚</small></div>
         <select id="selChroma" onchange="pushConfig()">
           <option value="1" selected>双流纯硬解 4:4:4 10-bit (推荐全场景)</option>
           <option value="0">单流极速 4:2:0 10-bit (游戏最低延迟)</option>
@@ -154,7 +252,7 @@
       </div>
 
       <div class="row">
-        <div><label data-i18n="l_color">色彩空间与 HDR</label><small data-i18n="s_color">10-bit Display P3 或 1600 尼特 HDR10</small></div>
+        <div><label for="selColor" data-i18n="l_color">色彩空间与 HDR</label><small data-i18n="s_color">10-bit Display P3 或 1600 尼特 HDR10</small></div>
         <select id="selColor" onchange="pushConfig()">
           <option value="1" selected>10-bit Display P3 (广色域 SDR)</option>
           <option value="2">HDR10 / XDR (BT.2020 PQ 10-bit)</option>
@@ -163,12 +261,12 @@
       </div>
 
       <div class="row">
-        <div><label data-i18n="l_bitrate">目标码率：<span id="lblBitrate">180</span> Mbps</label><small data-i18n="s_bitrate">提高码率可减轻压缩失真</small></div>
+        <div><label for="rngBitrate" data-i18n="l_bitrate">目标码率：<span id="lblBitrate">180</span> Mbps</label><small data-i18n="s_bitrate">提高码率可减轻压缩失真</small></div>
         <input type="range" id="rngBitrate" min="40" max="300" step="10" value="180" oninput="document.getElementById('lblBitrate').textContent=this.value" onchange="pushConfig()">
       </div>
 
       <div class="row">
-        <div><label data-i18n="l_mirror">镜像模式（默认扩展屏）</label><small data-i18n="s_mirror">关闭为独立扩展副屏，开启为同步镜像</small></div>
+        <div><label for="chkMirror" data-i18n="l_mirror">镜像模式（默认扩展屏）</label><small data-i18n="s_mirror">关闭为独立扩展副屏，开启为同步镜像</small></div>
         <input type="checkbox" id="chkMirror" onchange="updateDisplayPlacementControl();pushConfig()">
       </div>
       <div class="row">
@@ -180,12 +278,13 @@
         </select>
       </div>
     </div>
-
+  </section>
+  <section class="page" id="page-wired" hidden>
+    <div class="page-head settings"><span class="glyph" aria-hidden="true">&#xE968;</span><h1 data-i18n="sec_link">有线通道与外设护屏</h1></div>
     <div class="card">
-      <h2 data-i18n="sec_link">有线通道、外设与护屏</h2>
 
       <div class="row">
-        <div><label data-i18n="l_tx">有线传输通道</label><small data-i18n="s_tx">默认优先直连网卡，无则毫秒回退 USB 隧道</small></div>
+        <div><label for="selTx" data-i18n="l_tx">有线传输通道</label><small data-i18n="s_tx">默认优先直连网卡，无则毫秒回退 USB 隧道</small></div>
         <select id="selTx" onchange="pushConfig()">
           <option value="0" selected>自动（高速网卡优先 -> USB 隧道）</option>
           <option value="1">仅 USB 隧道 (usbmuxd)</option>
@@ -194,29 +293,46 @@
       </div>
 
       <div class="row">
-        <div><label data-i18n="l_ip">直连网卡目标 IP（可选）</label><small data-i18n="s_ip">留空自动探测；接入有线网卡直连时可指定</small></div>
+        <div><label for="txtIp" data-i18n="l_ip">直连网卡目标 IP（可选）</label><small data-i18n="s_ip">留空自动探测；接入有线网卡直连时可指定</small></div>
         <input type="text" id="txtIp" placeholder="自动探测 / 192.168.137.x" style="width:180px;" onchange="pushConfig()">
       </div>
 
       <div class="row">
-        <div><label data-i18n="l_audio">低延迟音频（48kHz PCM）</label><small data-i18n="s_audio">将 Windows 声音传至 iPad</small></div>
+        <div><label for="chkAudio" data-i18n="l_audio">低延迟音频（48kHz PCM）</label><small data-i18n="s_audio">将 Windows 声音传至 iPad</small></div>
         <input type="checkbox" id="chkAudio" onchange="pushConfig()">
       </div>
 
       <div class="row">
-        <div><label data-i18n="l_pen">Apple Pencil Pro + 10 指触控注入</label><small data-i18n="s_pen">笔压 / 倾斜 / 笔身旋转 / 悬停 -> Windows Ink</small></div>
+        <div><label for="chkPen" data-i18n="l_pen">Apple Pencil Pro + 10 指触控注入</label><small data-i18n="s_pen">笔压 / 倾斜 / 笔身旋转 / 悬停 -> Windows Ink</small></div>
         <input type="checkbox" id="chkPen" checked onchange="pushConfig()">
       </div>
 
       <div class="row">
-        <div><label data-i18n="l_oled">串联 OLED 防烧屏保护</label><small data-i18n="s_oled">锁屏/休眠/静止超时自动切纯黑像素熄灭</small></div>
+        <div><label for="chkOled" data-i18n="l_oled">串联 OLED 防烧屏保护</label><small data-i18n="s_oled">锁屏/休眠/静止超时自动切纯黑像素熄灭</small></div>
         <input type="checkbox" id="chkOled" checked onchange="pushConfig()">
       </div>
     </div>
-  </div>
+    <h2 class="section-heading" data-i18n="wired_port_heading">iPad 串流端口</h2>
+    <form id="wiredPortForm" class="card">
+      <div class="row">
+        <div><label for="wiredPortAuto" data-i18n="wired_port_auto">自动匹配端口</label><small data-i18n="wired_port_help">优先尝试自定义端口，再自动查找可用的串流端口。</small></div>
+        <input type="checkbox" id="wiredPortAuto" checked>
+      </div>
+      <div class="row">
+        <div><label for="wiredPortPreferred" data-i18n="wired_port_preferred">自定义端口</label><small data-i18n="wired_port_manual_help">关闭自动匹配时，两端填写同一串流端口。</small></div>
+        <input type="number" id="wiredPortPreferred" min="1" max="65535" step="1" value="27420" required>
+      </div>
+      <div class="row">
+        <div><span data-i18n="wired_port_current">当前串流端口</span><strong id="wiredPortActive" style="margin-left:8px">—</strong></div>
+        <button class="btn primary" type="submit" data-i18n="wired_port_save">应用端口设置</button>
+      </div>
+      <small id="wiredPortStatus" role="status" hidden></small>
+    </form>
 
-  <div class="card" style="margin-top:14px;">
-    <h2 data-i18n="sec_wireless">无线连接</h2>
+  </section>
+  <section class="page" id="page-wireless" hidden>
+    <div class="page-head settings"><span class="glyph" aria-hidden="true">&#xE701;</span><h1 data-i18n="sec_wireless">无线连接</h1></div>
+    <div class="card">
     <div class="row">
       <div><label for="chkWireless" data-i18n="l_wireless">允许已配对的 iPad 连接</label><small id="wirelessHost" data-i18n="s_wireless">在 iPad 的 XDR 菜单选择无线模式并调整画质。</small></div>
       <input type="checkbox" id="chkWireless" onchange="pushWireless()">
@@ -244,29 +360,18 @@
       <small id="webrtcStatus" role="status"></small>
     </details>
   </div>
-
-  <div class="card" style="margin-top:14px;">
-    <h2 data-i18n="sec_lat">全链路毫秒级分项延迟与诊断日志</h2>
-    <div class="latency-bar">
-      <div class="lat-chip"><span data-i18n="lat_cap">采集</span>: <b id="lCap">0.0</b> ms</div>
-      <div class="lat-chip"><span data-i18n="lat_conv">GPU转换</span>: <b id="lConv">0.0</b> ms</div>
-      <div class="lat-chip"><span data-i18n="lat_enc">NVENC编码</span>: <b id="lEnc">0.0</b> ms</div>
-      <div class="lat-chip"><span data-i18n="lat_net">传输</span>: <b id="lNet">0.0</b> ms</div>
-      <div class="lat-chip"><span data-i18n="lat_dec">iPad解码</span>: <b id="lDec">0.0</b> ms</div>
-      <div class="lat-chip"><span data-i18n="lat_queue">解码队列</span>: <b id="lQueue">—</b> ms</div>
-      <div class="lat-chip"><span data-i18n="lat_ren">Drawable呈现延迟</span>: <b id="lRen">0.0</b> ms</div>
-    </div>
-    <div class="footer-actions">
-      <button class="btn primary" onclick="sendAction('reconnect')" data-i18n="b_reconn">立即重新探测连接</button>
-      <button hidden id="repairVdd" class="btn" onclick="sendAction('repair_vdd')" data-i18n="b_repair">重启虚拟显示驱动</button>
-      <button class="btn" onclick="sendAction('install_vdd')" data-i18n="b_vdd">安装/配置虚拟显示驱动</button>
-      <button class="btn" onclick="sendAction('open_docs')" data-i18n="b_docs">打开文档与排错目录</button>
-    </div>
-    <div class="log-box" id="logBox">TetherXDR UI initialized...</div>
-  </div>
+  </section>
+  <section class="page" id="page-themes" hidden>
+    <div class="page-head settings"><span class="glyph" aria-hidden="true">&#xE790;</span><h1 data-i18n="page_themes">主题</h1></div>
+    <p class="theme-intro" data-i18n="theme_description">主色按明暗分为五级，两个分裂互补色用于点缀。</p>
+    <div class="theme-grid" id="themes"></div>
+  </section>
+  </main>
+</div>
 
 <script>
 let lang = 'zh';
+let lastTelemetry;
 const dict = {
   zh: {
     subtitle: 'Windows 扩展屏 · 有线与无线串流',
@@ -275,7 +380,7 @@ const dict = {
     l_relay:'中继地址（可选）', s_relay:'跨网时，两端填同一台中继的主机名或 IP，默认 TCP 27422。',
     b_show_key:'显示配对密钥', b_select_key:'选中密钥', b_rotate_key:'更新密钥',
     m_fps:'实时帧率', m_lat:'端到端延迟', m_bw:'实时码率', m_vdd:'虚拟显示器', m_mux:'Apple USB 服务', m_dev:'已连接设备',
-    sec_display:'有线画面与编码引擎', sec_link:'有线通道、外设与护屏', sec_lat:'全链路毫秒级分项延迟与诊断日志',
+    sec_display:'有线画面与编码引擎', sec_link:'有线通道与外设护屏', sec_lat:'分项延迟与诊断日志',
     l_res:'分辨率与刷新率', s_res:'每档右侧 i 查看像素负载与测量边界',
     l_chroma:'色度模式（4:4:4 锐度）', s_chroma:'双流纯硬解 4:4:4 让代码红蓝细字零发虚',
     l_color:'色彩空间与 HDR', s_color:'10-bit Display P3 或 1600 尼特 HDR10',
@@ -289,7 +394,7 @@ const dict = {
     l_pen:'Apple Pencil Pro + 10 指触控注入', s_pen:'笔压 / 倾斜 / 笔身旋转 / 悬停 -> Windows Ink',
     l_oled:'串联 OLED 防烧屏保护', s_oled:'锁屏/休眠/静止超时自动切纯黑像素熄灭',
     lat_cap:'采集', lat_conv:'GPU转换', lat_enc:'NVENC编码', lat_net:'传输', lat_dec:'iPad解码', lat_queue:'解码队列等待', lat_ren:'Drawable呈现延迟',
-    b_repair:'重启虚拟显示驱动', b_reconn:'立即重新探测连接', b_vdd:'安装/配置虚拟显示驱动', b_docs:'打开文档与排错目录', b_close:'关闭',
+    b_repair:'重启虚拟显示驱动', b_reconn:'重新探测连接', b_vdd:'安装/配置虚拟显示驱动', b_docs:'打开文档与排错目录', b_close:'关闭',
     d_protocol:'协议通道', d_phy:'协商链路速率', d_cable:'线材物理能力', d_stream:'压缩码流与输出'
   },
   en: {
@@ -317,6 +422,133 @@ const dict = {
     d_protocol:'Protocol path', d_phy:'Negotiated link rate', d_cable:'Cable physical capability', d_stream:'Compressed stream & output'
   }
 };
+
+Object.assign(dict.zh, {
+  nav_devices: '我的设备和状态', nav_settings: '设置', page_themes: '主题',
+  live_status: '实时状态', connection_details: '连接详情',
+  theme_description: '主色按明暗分为五级，两个分裂互补色用于点缀。',
+  wired_port_heading: 'iPad 串流端口', wired_port_auto: '自动匹配端口',
+  wired_port_help: '优先尝试自定义端口，再自动查找可用的串流端口。',
+  wired_port_preferred: '自定义端口', wired_port_manual_help: '关闭自动匹配时，两端填写同一串流端口。',
+  wired_port_current: '当前串流端口', wired_port_save: '应用端口设置',
+  wired_port_reserved: '自动模式使用 27423 查找设备。请选择另一个串流端口。'
+});
+Object.assign(dict.en, {
+  nav_devices: 'Devices and status', nav_settings: 'Settings', page_themes: 'Themes',
+  live_status: 'Live status', connection_details: 'Connection details',
+  theme_description: 'Five shades define the surfaces. Two split-complementary colors provide accents.',
+  wired_port_heading: 'iPad streaming port', wired_port_auto: 'Automatically match ports',
+  wired_port_help: 'Try the custom port first, then look for an available streaming port.',
+  wired_port_preferred: 'Custom port', wired_port_manual_help: 'Use the same streaming port on both devices in manual mode.',
+  wired_port_current: 'Active streaming port', wired_port_save: 'Apply port settings',
+  wired_port_reserved: 'Automatic mode uses 27423 for discovery. Choose another streaming port.'
+});
+
+const themes = [
+  { id:'mist', zh:'雾湾蓝', en:'Mist Bay', shades:['#4F9CD6','#4282B3','#33648A','#244661','#152938'], hue:206 },
+  { id:'violet', zh:'暮雾紫', en:'Violet Dusk', shades:['#AC68E6','#9057C2','#724599','#533270','#352047'], hue:272 },
+  { id:'coral', zh:'珊瑚霞', en:'Coral Haze', shades:['#E66252','#C25246','#994137','#703028','#471E1A'], hue:7 },
+  { id:'amber', zh:'琥珀光', en:'Amber Glow', shades:['#E6B054','#C29548','#997639','#70562A','#47371A'], hue:38 },
+  { id:'green', zh:'苔原绿', en:'Moss Field', shades:['#7FE652','#6BC246','#549937','#3E7028','#27471A'], hue:102 },
+  { id:'cobalt', zh:'深海钴蓝', en:'Deep Cobalt', shades:['#3B7CE6','#3269C2','#285399','#1D3D70','#132747'], hue:217 }
+];
+let selectedTheme = 'mist';
+
+function splitColors(theme) {
+  return [150, 210].map(offset => 'hsl(' + (theme.hue + offset) % 360 + ' 44% 55%)');
+}
+
+function setTheme(id) {
+  const theme = themes.find(item => item.id === id) || themes[0];
+  selectedTheme = theme.id;
+  const root = document.documentElement;
+  root.dataset.theme = theme.id;
+  theme.shades.forEach((shade, index) => root.style.setProperty('--shade-' + (index + 1), shade));
+  const [first, second] = splitColors(theme);
+  root.style.setProperty('--split-a', first);
+  root.style.setProperty('--split-b', second);
+  document.querySelectorAll('[data-theme-choice]').forEach(button => {
+    button.setAttribute('aria-pressed', String(button.dataset.themeChoice === theme.id));
+  });
+  try { localStorage.setItem('tetherxdr.theme', theme.id); } catch { }
+}
+
+function swatchRow(colors, className) {
+  const strip = document.createElement('span');
+  strip.className = className;
+  for (const color of colors) {
+    const swatch = document.createElement('span');
+    swatch.style.backgroundColor = color;
+    swatch.title = color.toUpperCase();
+    strip.append(swatch);
+  }
+  return strip;
+}
+
+function initThemes() {
+  const container = document.getElementById('themes');
+  for (const theme of themes) {
+    const button = document.createElement('button');
+    const name = document.createElement('span');
+    button.type = 'button';
+    button.className = 'theme-option';
+    button.dataset.themeChoice = theme.id;
+    name.className = 'theme-name';
+    name.textContent = theme[lang];
+    button.append(name, swatchRow(theme.shades, 'swatches'), swatchRow(splitColors(theme), 'split-swatches'));
+    button.addEventListener('click', () => setTheme(theme.id));
+    container.append(button);
+  }
+  try { selectedTheme = localStorage.getItem('tetherxdr.theme') || selectedTheme; } catch { }
+  setTheme(selectedTheme);
+}
+
+function showPage(item) {
+  const destination = item.getAttribute('aria-controls');
+  document.querySelectorAll('.page').forEach(page => { page.hidden = page.id !== destination; });
+  document.querySelectorAll('.nav-item').forEach(button => {
+    if (item === button) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  });
+  document.getElementById('work').scrollTop = 0;
+}
+
+window.setAcrylicAvailable = function(enabled) {
+  document.documentElement.classList.toggle('has-acrylic', enabled === true);
+};
+
+let awaitingWiredPortSettings = false;
+window.setWiredPortSettings = function(preferred, automatic) {
+  document.getElementById('wiredPortPreferred').value = preferred;
+  document.getElementById('wiredPortAuto').checked = automatic;
+  validateWiredPort();
+  if (awaitingWiredPortSettings) {
+    const status = document.getElementById('wiredPortStatus');
+    status.hidden = false;
+    status.textContent = lang === 'zh' ? '已应用端口设置。' : 'Port settings applied.';
+    awaitingWiredPortSettings = false;
+  }
+};
+
+function validateWiredPort() {
+  const field = document.getElementById('wiredPortPreferred');
+  const reserved = document.getElementById('wiredPortAuto').checked && field.valueAsNumber === 27423;
+  field.setCustomValidity(reserved ? dict[lang].wired_port_reserved : '');
+  document.getElementById('wiredPortStatus').hidden = true;
+}
+
+function applyWiredPortSettings(event) {
+  event.preventDefault();
+  validateWiredPort();
+  const field = document.getElementById('wiredPortPreferred');
+  if (!field.reportValidity() || !window.chrome?.webview) return;
+  awaitingWiredPortSettings = true;
+  window.chrome.webview.postMessage(JSON.stringify({
+    cmd: 'set_wired_port_settings',
+    wired_preferred_port: field.valueAsNumber,
+    wired_auto_port: document.getElementById('wiredPortAuto').checked
+  }));
+}
 
 const resolutionTiers = [
   ['2420x1668x120','2420×1668','120 Hz','14.532 Gbps'],
@@ -372,7 +604,10 @@ function outputEvidence(t) {
 
 function toggleLang() {
   lang = (lang === 'zh') ? 'en' : 'zh';
-  document.getElementById('subtitle').textContent = dict[lang].subtitle;
+  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+  const languageButton = document.getElementById('btnLang');
+  languageButton.textContent = lang === 'zh' ? 'EN' : '中文';
+  languageButton.setAttribute('aria-label', lang === 'zh' ? 'Switch to English' : '切换到中文');
   document.querySelectorAll('[data-i18n]').forEach(el => {
     const k = el.getAttribute('data-i18n');
     if (k === 'l_bitrate') {
@@ -381,6 +616,11 @@ function toggleLang() {
       el.textContent = dict[lang][k];
     }
   });
+  for (const theme of themes) {
+    document.querySelector('[data-theme-choice="' + theme.id + '"] .theme-name').textContent = theme[lang];
+  }
+  validateWiredPort();
+  if (lastTelemetry) window.updateTelemetry(lastTelemetry);
   updateResolutionInfo();
   pushConfig();
 }
@@ -533,6 +773,7 @@ function replaceWirelessKey() {
 }
 
 window.updateTelemetry = function(t) {
+  lastTelemetry = t;
   const dot = document.getElementById('connDot');
   dot.className = t.connected ? 'dot ok' : 'dot';
   const zh = lang === 'zh';
@@ -551,8 +792,16 @@ window.updateTelemetry = function(t) {
   document.getElementById('connText').textContent = t.connected ? (lang === 'zh' ? '已连接' : 'Connected') :
     paused || recovering ? pauseLabel :
     t.status_text === 'Waiting for iPad handshake' ? (zh ? '等待握手' : 'Waiting for handshake') : waiting;
+  const deviceName = t.device_name || (zh ? '连接概览' : 'Connection overview');
+  document.getElementById('deviceNavLabel').textContent = deviceName;
+  document.getElementById('deviceNavLabel').title = deviceName;
+  document.getElementById('deviceHeading').textContent = deviceName;
+  document.getElementById('deviceStatus').textContent = setup || (t.connected
+    ? (zh ? '串流已连接' : 'Streaming connected')
+    : paused || recovering ? pauseLabel : (zh ? '等待 iPad 连接' : 'Waiting for iPad'));
+  document.getElementById('wiredPortActive').textContent = t.wired_port || '—';
   const rtc = t.active_transport.startsWith('WebRTC');
-  document.getElementById('mFps').textContent = rtc && !t.has_client_stats
+  document.getElementById('mFps').textContent = !t.connected ? '—' : rtc && !t.has_client_stats
     ? `${Number(t.host_fps || 0).toFixed(0)} ${zh ? '主机' : 'host'}`
     : t.fps.toFixed(0);
   document.getElementById('mMode').textContent = `${t.active_width}×${t.active_height} @ ${t.active_hz}Hz`;
@@ -588,6 +837,18 @@ window.updateTelemetry = function(t) {
     (document.getElementById('chkWireless').checked
       ? (zh ? '等待 USB 或已配对的无线设备' : 'Waiting for a wired or paired wireless device')
       : (zh ? '插线自动连接' : 'Connect a USB cable'));
+  if (!t.connected) {
+    document.getElementById('mMode').textContent = '—';
+    document.getElementById('mBw').textContent = '—';
+    document.getElementById('dStream').textContent = zh ? '等待串流数据' : 'Waiting for stream data';
+  }
+  document.getElementById('deviceSummary').textContent = t.connected
+    ? [t.active_transport, document.getElementById('mMode').textContent].join(' · ')
+    : paused || recovering || usbPresent || setup
+      ? document.getElementById('mDevSub').textContent
+      : document.getElementById('chkWireless').checked
+        ? (zh ? '插入数据线，或从已配对的 iPad 发起无线连接。' : 'Connect a cable or join wirelessly from a paired iPad.')
+        : (zh ? '插入 USB 数据线并打开 iPad 上的 TetherXDR。' : 'Plug in a USB cable and open TetherXDR on iPad.');
   document.getElementById('lCap').textContent = t.capture_ms.toFixed(1);
   document.getElementById('lConv').textContent = t.convert_ms.toFixed(1);
   document.getElementById('lEnc').textContent = t.encode_ms.toFixed(1);
@@ -602,10 +863,16 @@ window.updateTelemetry = function(t) {
   }
 };
 document.addEventListener('DOMContentLoaded', () => {
+  initThemes();
+  document.querySelectorAll('.nav-item').forEach(item => item.addEventListener('click', () => showPage(item)));
+  document.getElementById('wiredPortForm').addEventListener('submit', applyWiredPortSettings);
+  document.getElementById('wiredPortForm').addEventListener('input', validateWiredPort);
   updateResolutionInfo();
   updateDisplayPlacementControl();
   sendAction('get_display_placement');
   sendAction('get_webrtc_support');
+  sendAction('get_window_appearance');
+  sendAction('get_wired_port_settings');
   try {
     const saved = JSON.parse(localStorage.getItem('tetherxdr.wireless'));
     if (saved) {

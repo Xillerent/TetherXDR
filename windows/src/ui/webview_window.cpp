@@ -327,13 +327,20 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
         cfg.mirror_mode = getBool("mirror_mode", cfg.mirror_mode);
         cfg.transport_mode = static_cast<TransportMode>(getInt("transport_mode", static_cast<int>(cfg.transport_mode)));
         cfg.wired_nic_ip = getStr("wired_nic_ip");
-        cfg.audio_enabled = getBool("audio_enabled", cfg.audio_enabled);
         cfg.pen_input_enabled = getBool("pen_input_enabled", cfg.pen_input_enabled);
         cfg.touch_input_enabled = cfg.pen_input_enabled;
         cfg.oled_protect = getBool("oled_protect", cfg.oled_protect);
         std::string lang = getStr("language");
         if (!lang.empty()) cfg.language = lang;
         engine_.UpdateConfig(cfg);
+    } else if (cmd == "get_audio_preference" || cmd == "set_audio_preference") {
+        auto cfg = engine_.GetConfig();
+        if (cmd == "set_audio_preference") {
+            cfg.audio_enabled = getBool("enabled", cfg.audio_enabled);
+            engine_.UpdateConfig(cfg);
+        }
+        if (webview_) webview_->ExecuteScript(cfg.audio_enabled ? L"window.setAudioPreference(true);"
+                                                               : L"window.setAudioPreference(false);", nullptr);
     } else if (cmd == "get_window_appearance") {
         if (webview_) {
             webview_->ExecuteScript(acrylic_available_ ? L"window.setAcrylicAvailable(true);"

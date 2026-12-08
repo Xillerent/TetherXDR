@@ -52,7 +52,8 @@
   .nav-item > span:last-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .nav-item:hover { background:#fff7; }
   .nav-item[aria-current="page"] { border-color:var(--card-border); background:color-mix(in srgb,#fff 58%,var(--shade-1) 14%); color:var(--accent); font-weight:650; }
-  .nav-item[aria-current="page"]::before { content:""; position:absolute; left:2px; top:10px; bottom:10px; width:3px; border-radius:2px; background:var(--shade-2); }
+  .nav-item:active { background:color-mix(in srgb,var(--shade-1) 18%,var(--card)); }
+  .nav-marker { pointer-events:none; position:absolute; z-index:1; left:2px; top:50%; margin-top:-9px; width:3px; height:18px; border-radius:2px; background:var(--accent); }
   .glyph { display:inline-grid; place-items:center; width:17px; height:17px; flex:none; color:var(--accent); font:15px/1 "Segoe Fluent Icons","Segoe MDL2 Assets",sans-serif; }
   .rail-footer { margin-top:auto; padding:16px 7px 1px; display:flex; align-items:center; justify-content:space-between; gap:6px; }
   .version { color:var(--muted); font-size:11px; white-space:nowrap; }
@@ -100,11 +101,35 @@
   .row select { width:min(48%,285px); }
   .row input[type=range] { width:min(48%,270px); }
   input[type=range] { accent-color:var(--shade-3); }
-  input[type=checkbox] { appearance:none; flex:none; position:relative; height:20px; width:38px; border:1px solid var(--shade-3); border-radius:12px; margin:0 3px; background:var(--card); }
-  input[type=checkbox]::after { content:""; position:absolute; left:3px; top:3px; height:12px; width:12px; border-radius:50%; background:var(--shade-4); }
-  input[type=checkbox]:checked { background:var(--shade-4); }
-  input[type=checkbox]:checked::after { left:21px; background:#fff; }
-  input:disabled,select:disabled { opacity:.58; cursor:default; }
+  input[type=checkbox] { appearance:none; flex:none; position:relative; height:20px; width:38px; border:1px solid #737982; border-radius:12px; margin:0 3px; background:#edf0f3; --thumb-x:0px; --thumb-scale:1; }
+  input[type=checkbox]::after { content:""; position:absolute; left:3px; top:3px; height:12px; width:12px; border-radius:50%; background:#59616a; transform:translateX(var(--thumb-x)) scale(var(--thumb-scale)); }
+  input[type=checkbox]:checked { background:var(--accent); border-color:var(--accent); --thumb-x:18px; }
+  input[type=checkbox]:checked::after { background:#fff; }
+  input[type=checkbox]:enabled:hover { --thumb-scale:1.12; }
+  input[type=checkbox]:enabled:active { --thumb-scale:1.2,.92; }
+  input:disabled,select:disabled,button:disabled { opacity:.58; cursor:default; }
+  .dependent-settings { border:0; padding:0; margin:0; min-width:0; }
+  /* Off is a reversible choice; don't disable the switch or its clickable label. */
+  .row:has(input[type=checkbox]:not(:checked)) label { color:#545b63; }
+  .row:has(input[type=checkbox]:not(:checked)) small { color:#60676e; }
+  .row:has(input:disabled,select:disabled) :is(label,small) { color:#70757a; }
+  @media (prefers-reduced-motion:no-preference) {
+    .rail summary::after { transition:transform 140ms ease-out; }
+    .nav-item { transition:background-color 140ms, border-color 140ms, color 120ms; }
+    .page:not([hidden]) { animation:page-arrive 175ms cubic-bezier(.2,.8,.2,1) backwards; }
+    @keyframes page-arrive { from { opacity:.45; transform:translateY(5px); } to { opacity:1; transform:none; } }
+    input[type=checkbox] { transition:background-color 155ms ease-out,border-color 155ms ease-out; }
+    input[type=checkbox]::after { transition:transform 175ms cubic-bezier(.18,.85,.2,1),background-color 135ms ease-out; }
+    .row :is(label,small) { transition:color 150ms ease-out; }
+  }
+  @media (forced-colors:active) {
+    .nav-marker { forced-color-adjust:none; background:Highlight; }
+    input[type=checkbox] { forced-color-adjust:none; background:Canvas; border-color:ButtonText; }
+    input[type=checkbox]::after { background:ButtonText; }
+    input[type=checkbox]:checked { background:Highlight; border-color:Highlight; }
+    input[type=checkbox]:checked::after { background:HighlightText; }
+    .row:has(input:disabled,select:disabled) :is(label,small) { color:GrayText; }
+  }
   .select-with-info { width:min(48%,285px); }
   .select-with-info select { width:100%; }
   .latency-bar,.footer-actions { display:flex; gap:7px; flex-wrap:wrap; }
@@ -166,7 +191,7 @@
     <nav aria-label="TetherXDR">
       <details open>
         <summary><span class="glyph" aria-hidden="true">&#xE770;</span><span data-i18n="nav_devices">我的设备和状态</span></summary>
-        <button class="nav-item" type="button" data-page="device" aria-controls="page-device" aria-current="page"><span class="glyph" aria-hidden="true">&#xE70A;</span><span id="deviceNavLabel">连接概览</span></button>
+        <button class="nav-item" type="button" data-page="device" aria-controls="page-device" aria-current="page"><i class="nav-marker" aria-hidden="true"></i><span class="glyph" aria-hidden="true">&#xE70A;</span><span id="deviceNavLabel">连接概览</span></button>
       </details>
       <details open>
         <summary><span class="glyph" aria-hidden="true">&#xE713;</span><span data-i18n="nav_settings">设置</span></summary>
@@ -298,8 +323,8 @@
       </div>
 
       <div class="row">
-        <div><label for="chkAudio" data-i18n="l_audio">低延迟音频（48kHz PCM）</label><small data-i18n="s_audio">将 Windows 声音传至 iPad</small></div>
-        <input type="checkbox" id="chkAudio" onchange="pushConfig()">
+        <div><label for="chkAudio" data-i18n="l_audio">低延迟音频（48 kHz PCM）</label><small data-i18n="s_audio">将 Windows 声音传至 iPad。两端都需开启，支持有线和加密 TCP。</small></div>
+        <input type="checkbox" id="chkAudio" checked onchange="saveAudioPreference(this.checked)">
       </div>
 
       <div class="row">
@@ -337,16 +362,19 @@
       <div><label for="chkWireless" data-i18n="l_wireless">允许已配对的 iPad 连接</label><small id="wirelessHost" data-i18n="s_wireless">在 iPad 的 XDR 菜单选择无线模式并调整画质。</small></div>
       <input type="checkbox" id="chkWireless" onchange="pushWireless()">
     </div>
-    <div class="row" id="wirelessRelayRow" hidden>
+    <fieldset class="dependent-settings" id="wirelessPairing" disabled>
+    <div class="row">
       <div><label for="txtRelay" data-i18n="l_relay">中继地址（可选）</label><small data-i18n="s_relay">跨网时，两端填同一台中继的主机名或 IP，默认 TCP 27422。</small></div>
       <input type="text" id="txtRelay" placeholder="relay.example.com:27422" maxlength="259" style="width:220px;" onchange="pushWireless()">
     </div>
-    <div id="pairActions" hidden>
+    <div id="pairActions">
       <button class="btn" onclick="sendAction('show_wireless_key')" data-i18n="b_show_key">显示配对密钥</button>
     </div>
+    </fieldset>
     <small id="wirelessError" role="status"></small>
     <details id="webrtcSettings" hidden>
       <summary data-i18n="remote_title">WebRTC 公网连接（原型）</summary>
+      <fieldset class="dependent-settings" id="webrtcConfiguration" disabled>
       <div class="row"><label for="webrtcSignal" data-i18n="remote_signal">信令服务 URL</label><input id="webrtcSignal" type="text" placeholder="https://signal.example.com" maxlength="512" spellcheck="false"></div>
       <div class="row"><label for="webrtcStun" data-i18n="remote_stun">STUN URL（可选）</label><input id="webrtcStun" type="text" placeholder="stun:example.com:3478" maxlength="300" spellcheck="false"></div>
       <div class="row"><label for="webrtcTurn" data-i18n="remote_turn">TURN/UDP URL（可选）</label><input id="webrtcTurn" type="text" placeholder="turn:example.com:3478" maxlength="300" spellcheck="false"></div>
@@ -358,6 +386,7 @@
       <div class="row"><label for="webrtcForce" data-i18n="remote_force">仅用 TURN（测试中继）</label><input id="webrtcForce" type="checkbox"></div>
       <button class="btn" onclick="applyWebRtc()" data-i18n="remote_apply">应用 WebRTC 设置</button>
       <small id="webrtcStatus" role="status"></small>
+      </fieldset>
     </details>
   </div>
   </section>
@@ -390,7 +419,7 @@ const dict = {
     placement_left:'固定在主屏幕左侧', placement_remember:'记住上次位置', placement_windows:'由 Windows 管理',
     l_tx:'有线传输通道', s_tx:'默认优先直连网卡，无则毫秒回退 USB 隧道',
     l_ip:'直连网卡目标 IP（可选）', s_ip:'留空自动探测；接入有线网卡直连时可指定',
-    l_audio:'低延迟音频（48kHz PCM）', s_audio:'将 Windows 声音传至 iPad',
+    l_audio:'低延迟音频（48 kHz PCM）', s_audio:'将 Windows 声音传至 iPad。两端都需开启，支持有线和加密 TCP。',
     l_pen:'Apple Pencil Pro + 10 指触控注入', s_pen:'笔压 / 倾斜 / 笔身旋转 / 悬停 -> Windows Ink',
     l_oled:'串联 OLED 防烧屏保护', s_oled:'锁屏/休眠/静止超时自动切纯黑像素熄灭',
     lat_cap:'采集', lat_conv:'GPU转换', lat_enc:'NVENC编码', lat_net:'传输', lat_dec:'iPad解码', lat_queue:'解码队列等待', lat_ren:'Drawable呈现延迟',
@@ -414,7 +443,7 @@ const dict = {
     placement_left:'Pin to the left of the primary display', placement_remember:'Remember the last position', placement_windows:'Let Windows manage the position',
     l_tx:'Wired Transport Mode', s_tx:'Auto prefers Wired NIC with instant USB tunnel fallback',
     l_ip:'Direct Wired NIC IP (Optional)', s_ip:'Leave blank for auto-probe',
-    l_audio:'Low-Latency Audio (48kHz PCM)', s_audio:'Stream Windows audio to iPad',
+    l_audio:'Low-Latency Audio (48 kHz PCM)', s_audio:'Stream Windows audio to iPad over wired or encrypted TCP when enabled on both devices.',
     l_pen:'Apple Pencil Pro + 10-Finger Touch', s_pen:'Pressure / Tilt / Barrel Roll / Hover -> Windows Ink',
     l_oled:'Tandem OLED Burn-In Care', s_oled:'Pure black pixel-off on PC sleep/lock/idle',
     lat_cap:'Capture', lat_conv:'GPU Conv', lat_enc:'NVENC', lat_net:'Transport', lat_dec:'Decode', lat_queue:'Decode queue wait', lat_ren:'Drawable present latency',
@@ -503,13 +532,30 @@ function initThemes() {
   setTheme(selectedTheme);
 }
 
+const navigationMotion = window.matchMedia('(prefers-reduced-motion: no-preference)');
+let markerTravel;
+navigationMotion.addEventListener('change', () => markerTravel?.cancel());
+
 function showPage(item) {
+  if (item.getAttribute('aria-current') === 'page') return;
+  const marker = document.querySelector('.nav-marker');
+  // Measure before cancelling: quick consecutive selections start where the indicator actually is.
+  const origin = marker.getBoundingClientRect();
+  markerTravel?.cancel();
   const destination = item.getAttribute('aria-controls');
   document.querySelectorAll('.page').forEach(page => { page.hidden = page.id !== destination; });
   document.querySelectorAll('.nav-item').forEach(button => {
     if (item === button) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
   });
+  item.prepend(marker);
+  if (navigationMotion.matches && origin.height > 0) {
+    const delta = origin.top - marker.getBoundingClientRect().top;
+    if (Math.abs(delta) > 1) markerTravel = marker.animate(
+      [{ transform:'translateY(' + delta + 'px)' }, { transform:'translateY(0)' }],
+      { duration:215, easing:'cubic-bezier(.2,.78,.2,1)' }
+    );
+  }
   document.getElementById('work').scrollTop = 0;
 }
 
@@ -636,7 +682,6 @@ function pushConfig() {
     mirror_mode: document.getElementById('chkMirror').checked,
     transport_mode: Number(document.getElementById('selTx').value),
     wired_nic_ip: document.getElementById('txtIp').value.trim(),
-    audio_enabled: document.getElementById('chkAudio').checked,
     pen_input_enabled: document.getElementById('chkPen').checked,
     oled_protect: document.getElementById('chkOled').checked,
     language: lang
@@ -650,6 +695,11 @@ function sendAction(act) {
   if (window.chrome && window.chrome.webview) {
     window.chrome.webview.postMessage(JSON.stringify({ cmd: act }));
   }
+}
+
+window.setAudioPreference = enabled => { document.getElementById('chkAudio').checked = enabled; };
+function saveAudioPreference(enabled) {
+  window.chrome?.webview?.postMessage(JSON.stringify({cmd:'set_audio_preference', enabled}));
 }
 
 function saveDisplayPlacement() {
@@ -668,8 +718,8 @@ function updateDisplayPlacementControl() {
 function pushWireless() {
   const enabled = document.getElementById('chkWireless').checked;
   const relay = document.getElementById('txtRelay').value.trim();
-  document.getElementById('wirelessRelayRow').hidden = !enabled;
-  document.getElementById('pairActions').hidden = !enabled;
+  document.getElementById('wirelessPairing').disabled = !enabled;
+  document.getElementById('webrtcConfiguration').disabled = !enabled;
   if (window.chrome?.webview) window.chrome.webview.postMessage(JSON.stringify({cmd:'update_wireless', enabled, relay}));
 }
 
@@ -870,6 +920,7 @@ document.addEventListener('DOMContentLoaded', () => {
   updateResolutionInfo();
   updateDisplayPlacementControl();
   sendAction('get_display_placement');
+  sendAction('get_audio_preference');
   sendAction('get_webrtc_support');
   sendAction('get_window_appearance');
   sendAction('get_wired_port_settings');

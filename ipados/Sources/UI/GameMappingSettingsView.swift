@@ -1,141 +1,258 @@
 import SwiftUI
 
 struct GameMappingSettingsView: View {
-    @Environment(\.dismiss) private var dismiss
-    @Binding var layout: GameMappingLayout
+    @Binding var profiles: GameMappingProfiles
+    @Binding var isEnabled: Bool
     let chinese: Bool
+    let mouseNeedsHostUpdate: Bool
     let arrange: () -> Void
+
+    private enum Editor: Identifiable {
+        case button(String?), direction(Int)
+        var id: String {
+            switch self {
+            case let .button(id): "button:\(id ?? "new")"
+            case let .direction(direction): "direction:\(direction)"
+            }
+        }
+    }
+    private enum NameAction: String, Identifiable {
+        case duplicate, rename
+        var id: Self { self }
+    }
+
+    @State private var editor: Editor?
+    @State private var nameAction: NameAction?
+    @State private var confirmReset = false
+
+    private var current: GameMappingLayout { profiles.activeLayout }
+    private var actions: [GameMappingControl] {
+        current.controls.filter { if case .stick = $0.kind { return false }; return true }
+    }
+    private func mutate(_ body: (inout GameMappingLayout) -> Void) {
+        var revised = profiles.activeLayout
+        body(&revised)
+        profiles.activeLayout = revised
+    }
 
     var body: some View {
         Form {
             Section {
-                LabeledContent(chinese ? "整体不透明度" : "Overall Opacity", value: layout.buttonOpacity.formatted(.percent.precision(.fractionLength(0))))
-                Slider(value: $layout.buttonOpacity, in: 0.1...1)
+                Toggle(chinese ? "启用游戏按键映射" : "Enable Game Controls", isOn: $isEnabled)
+            } footer: {
+                Text(chinese ? "游戏按键映射和虚拟键盘映射不能同时开启。关闭当前模式后，即可切换。" :
+                     "Game controls and the virtual keyboard are mutually exclusive. Turn the active mode off before switching.")
+                if mouseNeedsHostUpdate {
+                    Text(chinese ? "请更新 Windows 主机以使用完整的五键鼠标映射。" :
+                         "Update the Windows host to use all five mouse mappings.")
+                }
+            }
+            presetsSection
+            Section {
                 Button(action: arrange) {
                     Label(chinese ? "拖动调整游戏按键位置" : "Arrange Game Controls", systemImage: "arrow.up.and.down.and.arrow.left.and.right")
-                }
-                Button(chinese ? "恢复游戏布局默认值" : "Reset Game Profile", systemImage: "arrow.counterclockwise", role: .destructive) {
-                    layout = .defaults
-                }
+                }.disabled(!isEnabled)
+                LabeledContent(chinese ? "整体不透明度" : "Overall Opacity", value: current.buttonOpacity.formatted(.percent.precision(.fractionLength(0))))
+                Slider(value: Binding(get: { current.buttonOpacity },
+                                      set: { value in mutate { $0.buttonOpacity = value } }), in: 0.1...1, step: 0.01)
             } footer: {
-                Text(chinese ? "移动摇杆或按键；各按键还可单独调整大小、不透明度和映射。" : "Drag the stick and buttons. Each action also has its own size, opacity, and mapping.")
+                Text(chinese ? "可以先配置方案；启用后即可在画面上拖动按键。" : "Configure a preset first, then enable it to arrange controls on screen.")
             }
-            Section(chinese ? "摇杆方向按键" : "Stick Direction Keys") {
-                ForEach(0..<4, id: \.self) { index in
-                    Picker(directionTitle(index), selection: movementBinding(index)) {
-                        ForEach(VirtualKeyboardKey.ansiTKL.filter { $0.usage < 0xE0 }) { key in
-                            Text(key.label).tag(Int(key.usage))
-                        }
-                    }
-                }
-            }
-            Section(chinese ? "游戏按键" : "Game Actions") {
-                ForEach($layout.controls) { $control in
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            TextField(chinese ? "标题" : "Label", text: $control.label)
-                            Spacer()
-                            Text(control.id).font(.caption2).foregroundStyle(.secondary)
-                        }
-                        if !isStick(control.kind) {
-                            Picker(chinese ? "映射类型" : "Mapping", selection: mappingBinding(for: $control)) {
-                                Text(chinese ? "键盘" : "Keyboard").tag(0)
-                                Text(chinese ? "鼠标左键" : "Mouse Left").tag(1)
-                                Text(chinese ? "鼠标右键" : "Mouse Right").tag(2)
-                                Text(chinese ? "鼠标中键" : "Mouse Middle").tag(3)
-                            }
-                            .pickerStyle(.segmented)
-                            if case let .key(usages) = control.kind {
-                                ForEach(0..<usages.count, id: \.self) { index in
-                                    Picker(usages.count > 1 ? (chinese ? "组合键 \(index + 1)" : "Chord key \(index + 1)") : (chinese ? "按键" : "Key"),
-                                           selection: keyBinding(for: $control, index: index)) {
-                                        ForEach(allKeys) { key in
-                                            let modifiersCanContinue = usages.prefix(index).allSatisfy { $0 >= 0xE0 }
-                                            let modifierAllowed = index == 0 || modifiersCanContinue
-                                            if (key.usage < 0xE0 || modifierAllowed) &&
-                                                (key.usage == usages[index] || !usages.contains(key.usage)) {
-                                                Text(key.label).tag(Int(key.usage))
-                                            }
-                                        }
-                                    }
-                                }
-                                HStack {
-                                    if usages.count < 3 {
-                                        Button(chinese ? "添加组合键" : "Add Chord Key") { control.kind = .key(usages + [0x04]) }
-                                    }
-                                    if usages.count > 1 {
-                                        Button(chinese ? "移除末尾按键" : "Remove Last Key", role: .destructive) {
-                                            control.kind = .key(Array(usages.dropLast()))
-                                        }
-                                    }
-                                }
-                            }
-                            if let standard = GameMappingControl.defaults.first(where: { $0.id == control.id }) {
-                                Button(chinese ? "恢复此按键默认值" : "Reset This Action", systemImage: "arrow.counterclockwise", role: .destructive) {
-                                    control = standard
-                                }
-                            }
-                        } else {
-                            let directions = layout.movementUsages.map { VirtualKeyboardKey.title(for: $0, chinese: chinese) }.joined(separator: " · ")
-                            Text(chinese ? "八方向摇杆：\(directions)" : "Eight-way stick: \(directions)")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        LabeledContent(chinese ? "大小" : "Size", value: "\(Int(control.size)) pt")
-                        Slider(value: $control.size, in: 44...160, step: 1)
-                        LabeledContent(chinese ? "不透明度" : "Opacity", value: control.opacity.formatted(.percent.precision(.fractionLength(0))))
-                        Slider(value: $control.opacity, in: 0.1...1, step: 0.01)
-                    }
-                    .padding(.vertical, 5)
+            stickSection
+            actionsSection
+            Section {
+                Button(role: .destructive) { confirmReset = true } label: {
+                    Label(chinese ? "将当前方案重置为默认布局" : "Reset Current Preset", systemImage: "arrow.counterclockwise")
                 }
             }
         }
         .navigationTitle(chinese ? "游戏按键映射" : "Game Control Mapping")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button(chinese ? "完成" : "Done") { dismiss() }
-            }
+        .fullScreenCover(item: $editor, content: editorSheet)
+        .sheet(item: $nameAction, content: presetNameSheet)
+        .alert(chinese ? "重置当前布局？" : "Reset this layout?", isPresented: $confirmReset) {
+            Button(chinese ? "取消" : "Cancel", role: .cancel) { }
+            Button(chinese ? "重置" : "Reset", role: .destructive) { profiles.activeLayout = .defaults }
+        } message: {
+            Text(chinese ? "此方案中的按键和位置会恢复默认值，其他方案不受影响。" : "This preset’s buttons and positions will be reset. Other presets will not change.")
         }
+    }
+
+    private var presetsSection: some View {
+        Section {
+            Picker(chinese ? "当前方案" : "Current Preset", selection: Binding(get: { profiles.selectedID }, set: { id in profiles.select(id) })) {
+                ForEach(profiles.presets, id: \.id) { preset in Text(preset.name).tag(preset.id) }
+            }
+            Button { nameAction = .duplicate } label: {
+                Label(chinese ? "另存为新方案" : "Save as New Preset", systemImage: "square.on.square")
+            }
+            Button { nameAction = .rename } label: {
+                Label(chinese ? "重命名当前方案" : "Rename Current Preset", systemImage: "pencil")
+            }
+        } header: {
+            Text(chinese ? "布局方案" : "Layout Presets")
+        } footer: {
+            Text(chinese ? "修改自动保存到当前方案。「另存为」会复制当前按键和位置，并切换到新方案。" :
+                 "Edits are saved to the active preset. Save as New Preset copies its controls and positions, then selects the copy.")
+        }
+    }
+
+    private var stickSection: some View {
+        Section {
+            ForEach(0..<4, id: \.self) { index in
+                let usage = current.movementUsages.indices.contains(index) ? current.movementUsages[index] : 0
+                Button { editor = .direction(index) } label: {
+                    HStack {
+                        Label(directionTitle(index), systemImage: ["arrow.up", "arrow.left", "arrow.down", "arrow.right"][index])
+                        Spacer()
+                        Text(directionMappingName(usage))
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        } header: {
+            Label(chinese ? "固定摇杆" : "Fixed Joystick", systemImage: "gamecontroller")
+        } footer: {
+            Text(chinese ? "每套方案保留一个摇杆，不能删除。横版游戏可将上、下分别设为「无」。" :
+                 "Every preset keeps one joystick. For a side-scroller, you can set Up and Down to None.")
+        }
+    }
+
+    private var actionsSection: some View {
+        Section {
+            ForEach(actions) { button in
+                Button { editor = .button(button.id) } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: icon(button.kind)).foregroundStyle(.tint)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(button.label.isEmpty ? mappingTitle(button.kind) : button.label).font(.headline)
+                            Text("\(mappingTitle(button.kind)) · \(Int(button.size)) pt · \(button.opacity.formatted(.percent.precision(.fractionLength(0))))")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .swipeActions(allowsFullSwipe: false) { removeAction(button.id) }
+                .contextMenu { removeAction(button.id) }
+            }
+            Button { editor = .button(nil) } label: {
+                Label(chinese ? "添加游戏按键" : "Add Game Button", systemImage: "plus.circle.fill").font(.headline)
+            }
+        } header: { Text(chinese ? "游戏按键" : "Game Buttons") }
+    }
+
+    private func removeAction(_ id: String) -> some View {
+        Button(role: .destructive) { mutate { $0.removeButton(id: id) } } label: {
+            Label(chinese ? "删除按键" : "Delete Button", systemImage: "trash")
+        }
+    }
+
+    private func directionMappingName(_ code: UInt8) -> String {
+        if code == 0 { return chinese ? "无" : "None" }
+        if let ordinal = GameMappingLayout.directionMouse(code), let button = GameMouseButton(rawValue: ordinal) {
+            return button.title(chinese)
+        }
+        return VirtualKeyboardKey.title(for: code, chinese: chinese)
     }
 
     private func directionTitle(_ index: Int) -> String {
-        let labels = chinese ? ["上", "左", "下", "右"] : ["Up", "Left", "Down", "Right"]
-        return labels[index]
+        (chinese ? ["上", "左", "下", "右"] : ["Up", "Left", "Down", "Right"])[index]
     }
-
-    private var allKeys: [VirtualKeyboardKey.Key] {
-        VirtualKeyboardKey.ansiTKL.filter { $0.usage < 0xE0 } + VirtualKeyboardKey.modifiers.map {
-            VirtualKeyboardKey.Key(usage: $0.0, label: chinese ? $0.2 : $0.1, x: 0, y: 0)
+    private func icon(_ kind: GameMappingControl.Kind) -> String {
+        switch kind { case .mouse: "computermouse"; case .key: "keyboard"; case .stick: "gamecontroller" }
+    }
+    private func mappingTitle(_ kind: GameMappingControl.Kind) -> String {
+        switch kind {
+        case .stick: return chinese ? "摇杆" : "Joystick"
+        case let .mouse(value): return GameMouseButton(rawValue: value)?.title(chinese) ?? (chinese ? "鼠标" : "Mouse")
+        case let .key(keys): return keys.map { VirtualKeyboardKey.title(for: $0, chinese: chinese) }.joined(separator: " + ")
         }
     }
 
-    private func movementBinding(_ index: Int) -> Binding<Int> {
-        Binding(get: { Int(layout.movementUsages[index]) }, set: { layout.movementUsages[index] = UInt8($0) })
-    }
-
-    private func isStick(_ kind: GameMappingControl.Kind) -> Bool { if case .stick = kind { return true }; return false }
-
-    private func mappingBinding(for control: Binding<GameMappingControl>) -> Binding<Int> {
-        Binding(get: {
-            switch control.wrappedValue.kind { case .mouse(1): 1; case .mouse(2): 2; case .mouse(3): 3; default: 0 }
-        }, set: { value in
-            switch value {
-            case 1: control.wrappedValue.kind = .mouse(1)
-            case 2: control.wrappedValue.kind = .mouse(2)
-            case 3: control.wrappedValue.kind = .mouse(3)
-            default: control.wrappedValue.kind = .key([0x04])
+    @ViewBuilder private func editorSheet(_ item: Editor) -> some View {
+        switch item {
+        case let .direction(index):
+            if current.movementUsages.indices.contains(index) {
+                GameDirectionKeyEditor(title: (chinese ? "摇杆方向：" : "Stick: ") + directionTitle(index),
+                                       chinese: chinese, current: current.movementUsages[index]) { usage in
+                    mutate { if $0.movementUsages.indices.contains(index) { $0.movementUsages[index] = usage } }
+                }
             }
-        })
+        case let .button(id):
+            GameActionButtonEditor(control: actions.first { $0.id == id }, chinese: chinese) { draft in
+                mutate { layout in
+                    let index: Int
+                    if let id {
+                        guard let found = layout.controls.firstIndex(where: { $0.id == id }) else { return }
+                        if case .stick = layout.controls[found].kind { return }
+                        index = found
+                    } else {
+                        let count = layout.controls.count
+                        layout.addButton(kind: draft.kind, label: draft.label)
+                        guard layout.controls.count > count else { return }
+                        index = layout.controls.count - 1
+                    }
+                    layout.controls[index].kind = draft.kind
+                    layout.controls[index].label = draft.label
+                    layout.controls[index].size = draft.size
+                    layout.controls[index].cornerRadius = draft.corner
+                    layout.controls[index].opacity = draft.opacity
+                }
+            }
+        }
     }
 
-    private func keyBinding(for control: Binding<GameMappingControl>, index: Int) -> Binding<Int> {
-        Binding(get: {
-            if case let .key(usages) = control.wrappedValue.kind, usages.indices.contains(index) { return Int(usages[index]) }
-            return 0x04
-        }, set: { value in
-            guard case var .key(usages) = control.wrappedValue.kind, usages.indices.contains(index) else { return }
-            usages[index] = UInt8(value)
-            control.wrappedValue.kind = .key(usages)
-        })
+    private func presetNameSheet(_ action: NameAction) -> some View {
+        let rename = action == .rename
+        let name = profiles.presets.first { $0.id == profiles.selectedID }?.name ?? ""
+        return GamePresetNameEditor(chinese: chinese, rename: rename, initial: rename ? name : "",
+            permitted: { profiles.canUseName($0, excluding: rename ? profiles.selectedID : nil) },
+            save: { value in if rename { profiles.renameActive(to: value) } else { profiles.duplicateActive(named: value) } })
+    }
+}
+
+private struct GamePresetNameEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
+    let chinese: Bool
+    let rename: Bool
+    let permitted: (String) -> Bool
+    let save: (String) -> Void
+    @State private var name: String
+
+    init(chinese: Bool, rename: Bool, initial: String, permitted: @escaping (String) -> Bool, save: @escaping (String) -> Void) {
+        self.chinese = chinese; self.rename = rename; self.permitted = permitted; self.save = save
+        _name = State(initialValue: initial)
+    }
+
+    private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var valid: Bool { !trimmed.isEmpty && trimmed.count <= 64 && permitted(trimmed) }
+    private func commit() { guard valid else { return }; save(trimmed); dismiss() }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(chinese ? "方案名称" : "Preset name", text: $name)
+                        .focused($focused).submitLabel(.done).onSubmit(commit)
+                } footer: {
+                    Text(chinese ? "输入不重复的名称，最多 64 个字符。" : "Choose a unique name of up to 64 characters.")
+                }
+            }
+            .navigationTitle(rename ? (chinese ? "重命名方案" : "Rename Preset") : (chinese ? "另存为新方案" : "New Preset"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(chinese ? "取消" : "Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button(chinese ? "保存" : "Save", action: commit).disabled(!valid) }
+            }
+            .onAppear { focused = true }
+        }
+        .presentationDetents([.medium, .large])
     }
 }

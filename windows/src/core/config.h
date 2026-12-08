@@ -37,7 +37,7 @@ struct AppConfig {
     uint16_t wired_preferred_port = kDefaultTcpPort;
     uint16_t tcp_port = kDefaultTcpPort; // Legacy bridge/config alias; normalized to wired_preferred_port.
     uint32_t bitrate_mbps = 180;                         // 40..300 Mbps
-    bool audio_enabled = false;                          // Optional low-latency 48kHz PCM audio
+    bool audio_enabled = true;                           // Optional low-latency 48kHz PCM audio
     bool mirror_mode = false;                            // false=Extend, true=Duplicate
     VirtualDisplayPlacement display_placement = VirtualDisplayPlacement::LeftOfPrimary;
     bool auto_vdd_manage = true;                         // Auto create VDD on connect & remove on disconnect

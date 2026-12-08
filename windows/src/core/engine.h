@@ -93,6 +93,12 @@ private:
     std::mutex keyboard_mu_;
     uint64_t last_keyboard_packet_us_ = 0;
     WasapiLoopbackCapture audio_;
+    // The main loop alone starts/stops WASAPI. Each peer must explicitly opt in.
+    std::atomic<bool> host_audio_enabled_{true};
+    std::atomic<bool> peer_audio_opted_in_{false};
+    std::atomic<bool> peer_audio_control_{false};
+    std::atomic<bool> pcm_state_dirty_{false};
+    void ReconcilePcmAudio();
 
     std::atomic<bool> running_{false};
     std::atomic<bool> hello_received_{false};

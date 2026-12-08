@@ -93,41 +93,56 @@ bool InputInjector::SendAbsoluteMouseEvent(POINT screenPosition, DWORD mouseFlag
     return SendInput(2, events, sizeof(INPUT)) == 2;
 }
 
-static DWORD MouseButtonTransitions(uint8_t held, uint8_t next) {
+// Snapshot transitions stay in one SendInput batch, keeping absolute move + press atomic.
+static void ApplyMouseButtons(uint8_t& held, uint8_t next, const POINT* position = nullptr) {
+    INPUT events[4]{};
+    uint8_t toggled[4]{};
+    UINT count = 0;
+    if (position) {
+        const int width = GetSystemMetrics(SM_CXVIRTUALSCREEN), height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (width <= 1 || height <= 1) return;
+        INPUT& move = events[count++];
+        move.type = INPUT_MOUSE;
+        move.mi.dx = MulDiv(position->x - GetSystemMetrics(SM_XVIRTUALSCREEN), 65535, width - 1);
+        move.mi.dy = MulDiv(position->y - GetSystemMetrics(SM_YVIRTUALSCREEN), 65535, height - 1);
+        move.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    }
     const uint8_t changed = held ^ next;
-    DWORD flags = 0;
-    if (changed & 1) flags |= (next & 1) ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
-    if (changed & 2) flags |= (next & 2) ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
-    if (changed & 4) flags |= (next & 4) ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
-    return flags;
+    const auto add = [&](DWORD flags, DWORD data, uint8_t mask) {
+        toggled[count] = mask;
+        INPUT& input = events[count++];
+        input.type = INPUT_MOUSE;
+        input.mi.dwFlags = flags;
+        input.mi.mouseData = data;
+    };
+    DWORD primary = 0;
+    if (changed & 1) primary |= (next & 1) ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+    if (changed & 2) primary |= (next & 2) ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+    if (changed & 4) primary |= (next & 4) ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+    if (primary) add(primary, 0, changed & 7);
+    if (changed & 8) add((next & 8) ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP, XBUTTON1, 8);
+    if (changed & 16) add((next & 16) ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP, XBUTTON2, 16);
+    if (!count) return;
+    const UINT sent = SendInput(count, events, sizeof(INPUT));
+    for (UINT i = 0; i < sent; ++i) held ^= toggled[i];
 }
 
 void InputInjector::InjectMouseEvent(const MouseEventPayload& event) {
     if (!std::isfinite(event.x) || !std::isfinite(event.y) ||
-        event.x < 0 || event.x > 1 || event.y < 0 || event.y > 1 || event.buttons > 7) return;
+        event.x < 0 || event.x > 1 || event.y < 0 || event.y > 1 || event.buttons > kMouseButtonMask) return;
     std::lock_guard<std::mutex> lock(state_mu_);
     const POINT screen = SyntheticPointerPosition(event.x, event.y, POINT{0, 0});
-    if (SendAbsoluteMouseEvent(screen, MouseButtonTransitions(mouse_buttons_, event.buttons)))
-        mouse_buttons_ = event.buttons;
+    ApplyMouseButtons(mouse_buttons_, event.buttons, &screen);
 }
 
 void InputInjector::InjectMouseButtons(uint8_t buttons) {
-    if (buttons > 7) return;
+    if (buttons > kMouseButtonMask) return;
     std::lock_guard<std::mutex> lock(state_mu_);
-    const DWORD flags = MouseButtonTransitions(mouse_buttons_, buttons);
-    if (flags == 0) return;
-    INPUT input{};
-    input.type = INPUT_MOUSE;
-    input.mi.dwFlags = flags;
-    if (SendInput(1, &input, sizeof(input)) == 1) mouse_buttons_ = buttons;
+    ApplyMouseButtons(mouse_buttons_, buttons);
 }
 
 void InputInjector::ReleaseMouseButtons() {
-    if (!mouse_buttons_) return;
-    INPUT release{};
-    release.type = INPUT_MOUSE;
-    release.mi.dwFlags = MouseButtonTransitions(mouse_buttons_, 0);
-    if (SendInput(1, &release, sizeof(release)) == 1) mouse_buttons_ = 0;
+    ApplyMouseButtons(mouse_buttons_, 0);
 }
 
 bool InputInjector::SendSyntheticControl(bool down) {

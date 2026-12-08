@@ -24,6 +24,7 @@ enum class PacketType : uint16_t {
     KeyframeReq   = 0x0011, // Client -> Host request immediate IDR
 
     AudioPacket   = 0x0020, // Host -> Client 48kHz PCM / Opus
+    AudioPreference = 0x0021, // One byte, 0/1: client requests PCM, host reports the effective state.
 
     InputPen      = 0x0030, // Client -> Host Apple Pencil Pro 240Hz event
     InputTouch    = 0x0031, // Client -> Host multi-touch batch
@@ -100,6 +101,8 @@ static constexpr uint8_t kHelloAckFlagDisplayTargets = 1u << 2;
 static constexpr uint8_t kHelloAckFlagInputText = 1u << 3;
 static constexpr uint8_t kHelloAckFlagMouse = 1u << 4;
 static constexpr uint8_t kHelloAckFlagMouseButtonOnly = 1u << 5; // InputMouse accepts NaN/NaN coordinates to preserve cursor position
+static constexpr uint8_t kHelloAckFlagPcmPreference = 1u << 6; // Host accepts live audio opt-in. Legacy clients never opt in.
+static constexpr uint8_t kHelloAckFlagMouseSideButtons = 1u << 7;
 static constexpr size_t kMaxDisplayTargets = 32;
 static constexpr size_t kMaxInputTextBytes = 4096;
 static constexpr size_t kVirtualKeyboardKeyCount = 87;
@@ -372,10 +375,11 @@ struct PenEventPayload {
 };
 static_assert(sizeof(PenEventPayload) == 40, "PenEventPayload must be 40 bytes");
 
+inline constexpr uint8_t kMouseButtonMask = 0x1f;
 struct MouseEventPayload {
     float x;
     float y;
-    uint8_t buttons; // held snapshot: bit 0 left, 1 right, 2 middle
+    uint8_t buttons; // held snapshot: bits 0...4 = left, right, middle, X1, X2
 };
 static_assert(sizeof(MouseEventPayload) == 9);
 

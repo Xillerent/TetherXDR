@@ -35,6 +35,9 @@ final class WiredStreamServer {
     private var sendSeq: UInt64 = 1
     private var pendingDisconnect: ((DisconnectResult) -> Void)?
     private var disconnectTimeout: DispatchWorkItem?
+    private var wantsPCMAudio = PCMAudioPreference.load()
+    private var hostSupportsPCMAudioPreference = false
+    private var hostAllowsPCMAudio = false
     private var hostSupportsManualDisconnect: Bool?
     private var hostSupportsVirtualKeyboard = false
     private var hostSupportsDisplayTargets = false
@@ -58,10 +61,23 @@ final class WiredStreamServer {
     var onLinkDiagnostics: ((TxdrLinkDiagnostics) -> Void)?
     var onVideoPacket: ((TxdrVideoFrameMeta, Data, UInt32, @escaping () -> Void) -> Void)?
     var onAudioPacket: ((TxdrAudioMeta, Data) -> Void)?
+    var onAudioStopped: (() -> Void)?
     var onDisplayState: ((TxdrDisplayPowerState) -> Void)?
     var onDisplayTargets: (([TxdrDisplayTarget]) -> Void)?
     var onDisplayTargetStatus: ((TxdrDisplayTargetStatus) -> Void)?
     var onVideoSourceChanged: (() -> Void)?
+
+    func setPCMAudioRequested(_ enabled: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.wantsPCMAudio = enabled
+            if !enabled { self.onAudioStopped?() }
+            if let conn = self.activeConnection, self.hostSupportsPCMAudioPreference, self.canSendPackets,
+               !self.backgrounded, self.pendingDisconnect == nil {
+                self.sendWirePacket(type: .audioPreference, payload: PCMAudioPreference.encode(enabled), on: conn)
+            }
+        }
+    }
 
     func startListening(settings: WiredPortSettings = .load(), rebind: Bool = false,
                         recoveringExtendedDisplay: Bool = false) {
@@ -183,6 +199,9 @@ final class WiredStreamServer {
     }
 
     private func closeActiveConnection() {
+        hostSupportsPCMAudioPreference = false
+        hostAllowsPCMAudio = false
+        onAudioStopped?()
         clearKeyboardState()
         hostSupportsVirtualKeyboard = false
         hostSupportsDisplayTargets = false
@@ -784,6 +803,12 @@ final class WiredStreamServer {
         case .helloAck:
             if let ack = TxdrHelloAck(data: payload) {
                 isUsbSession = ack.transportActive == 1 && wirelessCrypto == nil
+                hostSupportsPCMAudioPreference = ack.supportsPCMAudioPreference
+                hostAllowsPCMAudio = ack.audioEnabled
+                if !hostAllowsPCMAudio { onAudioStopped?() }
+                if hostSupportsPCMAudioPreference, let conn = activeConnection, !backgrounded, pendingDisconnect == nil {
+                    sendWirePacket(type: .audioPreference, payload: PCMAudioPreference.encode(wantsPCMAudio), on: conn)
+                }
                 hostSupportsManualDisconnect = ack.supportsManualDisconnect
                 hostSupportsVirtualKeyboard = ack.supportsVirtualKeyboard
                 hostSupportsDisplayTargets = ack.supportsDisplayTargets
@@ -870,9 +895,17 @@ final class WiredStreamServer {
             }
             return ticket
 
+        case .audioPreference:
+            if hostSupportsPCMAudioPreference, let enabled = PCMAudioPreference.decode(payload) {
+                hostAllowsPCMAudio = enabled
+                if !enabled { onAudioStopped?() }
+            }
+
         case .audioPacket:
-            guard !backgrounded, payload.count > TxdrProtocol.audioMetaSize,
-                  let meta = TxdrAudioMeta(data: payload) else { return nil }
+            guard wantsPCMAudio, hostAllowsPCMAudio, !backgrounded, pendingDisconnect == nil,
+                  payload.count > TxdrProtocol.audioMetaSize, let meta = TxdrAudioMeta(data: payload),
+                  meta.codec == 0, meta.sampleRate == 48000, meta.channels == 2, meta.bitsPerSample == 16,
+                  Int(meta.frameSamples) * 4 == payload.count - TxdrProtocol.audioMetaSize else { return nil }
             let audioBytes = payload.subdata(in: TxdrProtocol.audioMetaSize..<payload.count)
             onAudioPacket?(meta, audioBytes)
 

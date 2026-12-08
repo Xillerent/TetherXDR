@@ -1,164 +1,242 @@
 import UIKit
 
-/// Game-only controls, with a multi-touch eight-way stick and independently positioned actions.
+/// Touch samples come from the stationary overlay, not from the moving button.
 final class GameControlsOverlay: UIView {
+    enum TouchPhase { case began, moved, ended, cancelled }
+
     var onKeysChanged: (([UInt8]) -> Void)?
     var onMouseChanged: ((UInt8) -> Void)?
     var onLayoutChanged: ((GameMappingLayout) -> Void)?
-
-    private(set) var layout = GameMappingLayout.load()
-    private var chinese = false
-    private var inputEnabled = false
+    private(set) var layout = GameMappingLayout.defaults
     private var editing = false
+    private var inputEnabled = false
     private var views: [String: GameControlView] = [:]
-    private var mouseButtonsByTouch: [String: UInt8] = [:]
     private var keyState = GameMappingKeyState()
-    private var activeTouches: [String: Set<ObjectIdentifier>] = [:]
+    private var mouseByTouch: [ObjectIdentifier: UInt8] = [:]
+    private var active: [String: Set<ObjectIdentifier>] = [:]
+    private var lastKeys: [UInt8] = []
+    private var lastMask: UInt8 = 0
 
+    private struct Drag {
+        var owner: ObjectIdentifier
+        var pickup: CGPoint
+    }
+    private var drags: [String: Drag] = [:]
     override init(frame: CGRect) { super.init(frame: frame); isMultipleTouchEnabled = true; backgroundColor = .clear }
     required init?(coder: NSCoder) { super.init(coder: coder); isMultipleTouchEnabled = true; backgroundColor = .clear }
-
-    override var isHidden: Bool { didSet { if isHidden { releaseAll() } } }
+    override var isHidden: Bool { didSet { if isHidden && !oldValue { releaseAll() } } }
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        !isHidden && views.values.contains { !$0.isHidden && $0.frame.contains(point) }
+        !isHidden && (inputEnabled || editing) && views.values.contains { view in
+            (!editing || !view.isStick) && view.point(inside: convert(point, to: view), with: event)
+        }
     }
 
     func apply(layout: GameMappingLayout, chinese: Bool) {
         releaseAll()
+        drags.removeAll()
         self.layout = layout.sanitized
-        self.chinese = chinese
-        rebuild()
-    }
-
-    func setInputEnabled(_ enabled: Bool) {
-        guard inputEnabled != enabled else { return }
-        inputEnabled = enabled
-        if !enabled { releaseAll() }
-    }
-
-    func setEditing(_ enabled: Bool) {
-        guard editing != enabled else { return }
-        editing = enabled
-        if enabled { releaseAll() }
-        for view in views.values { view.isEditing = enabled; view.alpha = enabled ? 1 : CGFloat(view.opacity * layout.buttonOpacity) }
-    }
-
-    func releaseAll() {
-        let hadKeys = !keyState.usages.isEmpty
-        let hadMouseButtons = !mouseButtonsByTouch.isEmpty
-        mouseButtonsByTouch.removeAll()
-        keyState.clear()
-        activeTouches.removeAll()
-        if hadKeys { onKeysChanged?([]) }
-        if hadMouseButtons { onMouseChanged?(0) }
-        for control in views.values { control.isPressed = false }
-    }
-
-    private func rebuild() {
         views.values.forEach { $0.removeFromSuperview() }
         views.removeAll()
-        for model in layout.controls {
+        for model in self.layout.controls {
             let control = GameControlView(frame: .zero)
-            control.label = model.label.isEmpty && isStick(model) ? "✣" : model.label
-            control.isStick = isStick(model)
-            control.opacity = model.opacity * layout.buttonOpacity
-            control.isEditing = editing
-            control.backgroundColor = UIColor.secondarySystemBackground.withAlphaComponent(0.78)
-            control.layer.borderColor = UIColor.white.withAlphaComponent(0.34).cgColor
-            control.layer.borderWidth = 1
-            control.layer.cornerRadius = control.isStick ? 999 : min(CGFloat(model.size) * 0.28, 22)
-            control.titleLabel.textColor = .label
-            control.titleLabel.font = .systemFont(ofSize: control.isStick ? 34 : max(15, CGFloat(model.size) * 0.25), weight: .semibold)
-            control.opacity = model.opacity * layout.buttonOpacity
             control.identifier = model.id
-            control.onTouch = { [weak self] identifier, phase, point, owner in self?.handle(identifier, phase: phase, point: point, owner: owner) }
-            addSubview(control)
+            control.isStick = model.kind == .stick
+            control.titleLabel.text = control.isStick ? nil : model.label
+            control.accessibilityLabel = control.isStick ? (chinese ? "移动摇杆" : "Movement stick") : model.label
+            control.corner = CGFloat(model.cornerRadius)
+            control.baseAlpha = CGFloat(model.opacity * self.layout.buttonOpacity)
+            control.titleLabel.font = .systemFont(ofSize: max(14, CGFloat(model.size) * 0.26), weight: .semibold)
+            control.isEditing = editing
+            control.refreshStyle()
+            control.onTouch = { [weak self] id, phase, point, owner in
+                self?.handle(id, phase: phase, point: point, owner: owner)
+            }
             views[model.id] = control
+            addSubview(control)
         }
         setNeedsLayout()
     }
 
+    func setInputEnabled(_ enabled: Bool) {
+        guard enabled != inputEnabled else { return }
+        inputEnabled = enabled
+        if !enabled { releaseAll() }
+    }
+    func setEditing(_ enabled: Bool) {
+        guard enabled != editing else { return }
+        if !enabled {
+            drags.removeAll()
+            setNeedsLayout()
+        }
+        releaseAll()
+        editing = enabled
+        views.values.forEach { $0.isEditing = enabled }
+    }
+    func releaseAll() {
+        keyState.clear(); mouseByTouch.removeAll(); active.removeAll()
+        views.values.forEach { $0.isPressed = false; $0.stickVector = .zero }
+        publish()
+    }
     override func layoutSubviews() {
         super.layoutSubviews()
         for model in layout.controls {
-            guard let control = views[model.id] else { continue }
-            let size = CGFloat(model.size)
-            control.frame = CGRect(x: CGFloat(model.x) * max(0, bounds.width - size),
-                                   y: CGFloat(model.y) * max(0, bounds.height - size), width: size, height: size)
+            guard drags[model.id] == nil, let control = views[model.id] else { continue }
+            let s = min(CGFloat(model.size), min(bounds.width, bounds.height))
+            control.frame = CGRect(x: CGFloat(model.x) * max(0, bounds.width-s),
+                                   y: CGFloat(model.y) * max(0, bounds.height-s), width: s, height: s)
         }
     }
-
-    private func isStick(_ control: GameMappingControl) -> Bool { if case .stick = control.kind { return true }; return false }
-
-    private func handle(_ id: String, phase: GameControlView.Phase, point: CGPoint, owner: ObjectIdentifier) {
+    func handle(_ id: String, phase: TouchPhase, point: CGPoint, owner: ObjectIdentifier) {
+        guard let control = views[id], let index = layout.controls.firstIndex(where: { $0.id == id }) else { return }
+        let model = layout.controls[index]
         if editing {
+            guard !control.isStick else { return }
             switch phase {
-            case .began: break
-            case .moved:
-                guard let index = layout.controls.firstIndex(where: { $0.id == id }), let control = views[id] else { return }
-                let sx = max(0, bounds.width - control.bounds.width), sy = max(0, bounds.height - control.bounds.height)
-                if sx > 0 { layout.controls[index].x = min(1, max(0, layout.controls[index].x + Double(point.x / sx))) }
-                if sy > 0 { layout.controls[index].y = min(1, max(0, layout.controls[index].y + Double(point.y / sy))) }
-                setNeedsLayout(); layoutSubviews(); layout.save(); onLayoutChanged?(layout)
-            case .ended: break
+            case .began:
+                guard drags[id] == nil else { return }
+                drags[id] = Drag(owner: owner, pickup: CGPoint(x: point.x - control.frame.minX, y: point.y - control.frame.minY))
+            case .moved, .ended, .cancelled:
+                guard let drag = drags[id], drag.owner == owner else { return }
+                if phase == .cancelled {
+                    drags.removeValue(forKey: id)
+                    setNeedsLayout()
+                    return
+                }
+                let width = max(0, bounds.width - control.bounds.width)
+                let height = max(0, bounds.height - control.bounds.height)
+                let origin = CGPoint(x: min(width, max(0, point.x - drag.pickup.x)),
+                                     y: min(height, max(0, point.y - drag.pickup.y)))
+                // Keep the preview in the view until this finger releases it.
+                control.frame.origin = origin
+                if phase == .ended {
+                    if width > 0 { layout.controls[index].x = Double(origin.x / width) }
+                    if height > 0 { layout.controls[index].y = Double(origin.y / height) }
+                    drags.removeValue(forKey: id)
+                    onLayoutChanged?(layout)
+                }
             }
             return
         }
-        guard inputEnabled, let model = layout.controls.first(where: { $0.id == id }) else { return }
-        let usages: [UInt8]
-        switch model.kind { case let .key(keys): usages = keys; case .stick: usages = directionKeys(point, in: views[id]?.bounds ?? .zero); case .mouse: usages = [] }
+
+        guard inputEnabled else { return }
+        let token = String(describing: owner)
         switch phase {
         case .began, .moved:
-            if phase == .began { activeTouches[id, default: []].insert(owner) }
-            let touchID = String(describing: owner)
-            if case .stick = model.kind { keyState.update(usages, for: touchID) }
-            if case let .mouse(button) = model.kind, phase == .began { mouseButtonsByTouch[String(describing: owner)] = button; views[id]?.isPressed = true }
-            else if !usages.isEmpty { keyState.update(usages, for: touchID); views[id]?.isPressed = true }
-            publish()
-        case .ended:
-            keyState.release(String(describing: owner))
-            activeTouches[id]?.remove(owner)
-            if activeTouches[id]?.isEmpty == true {
-                activeTouches.removeValue(forKey: id)
-                if case .mouse(_) = model.kind { mouseButtonsByTouch.removeValue(forKey: String(describing: owner)) }
-                views[id]?.isPressed = false
+            if phase == .began {
+                if control.isStick && !(active[id]?.isEmpty ?? true) { return }
+                active[id, default: []].insert(owner)
             }
-            publish()
+            guard active[id]?.contains(owner) == true else { return }
+            switch model.kind {
+            case .stick:
+                let local = convert(point, to: control)
+                let r = max(1, min(control.bounds.width, control.bounds.height) / 2)
+                let dx = (local.x - control.bounds.midX) / r, dy = (local.y - control.bounds.midY) / r
+                let length = max(1, hypot(dx, dy))
+                control.stickVector = CGPoint(x: dx/length, y: dy/length)
+                let directions = GameMappingLayout.directionBindings(dx: Double(dx), dy: Double(dy),
+                                                                     mappings: layout.movementUsages)
+                keyState.update(directions.filter { GameMappingLayout.directionMouse($0) == nil }, for: token)
+                let directionMouseMask = directions.compactMap { GameMappingLayout.directionMouse($0) }
+                    .reduce(UInt8(0)) { $0 | GameMappingControl.Kind.mouse($1).mouseMask }
+                if directionMouseMask == 0 { mouseByTouch.removeValue(forKey: owner) }
+                else { mouseByTouch[owner] = directionMouseMask }
+            case let .key(keys): keyState.update(keys, for: token)
+            case .mouse: mouseByTouch[owner] = model.kind.mouseMask
+            }
+            control.isPressed = true
+        case .ended, .cancelled:
+            guard active[id]?.remove(owner) != nil else { return }
+            keyState.release(token)
+            mouseByTouch.removeValue(forKey: owner)
+            if active[id]?.isEmpty == true {
+                active.removeValue(forKey: id)
+                control.isPressed = false; control.stickVector = .zero
+            }
         }
-    }
-
-    private func directionKeys(_ point: CGPoint, in rect: CGRect) -> [UInt8] {
-        guard rect.width > 0, rect.height > 0 else { return [] }
-        let dx = (point.x - rect.midX) / (rect.width / 2), dy = (point.y - rect.midY) / (rect.height / 2)
-        return GameMappingLayout.directionKeys(dx: Double(dx), dy: Double(dy), mappings: layout.movementUsages)
+        publish()
     }
 
     private func publish() {
-        onKeysChanged?(keyState.usages)
-        let buttons = Set(mouseButtonsByTouch.values).reduce(UInt8(0)) { $0 | $1 }
-        onMouseChanged?(buttons)
+        let keys = keyState.usages, mask = mouseByTouch.values.reduce(UInt8(0)) { $0 | $1 }
+        if keys != lastKeys { lastKeys = keys; onKeysChanged?(keys) }
+        if mask != lastMask { lastMask = mask; onMouseChanged?(mask) }
     }
 }
 
 private final class GameControlView: UIView {
-    enum Phase: Equatable { case began, moved, ended }
     var identifier = ""
-    var label = "" { didSet { titleLabel.text = label } }
-    var opacity: Double = 1
     var isStick = false
-    var isEditing = false { didSet { setNeedsDisplay() } }
-    var isPressed = false { didSet { backgroundColor = isPressed ? .systemBlue.withAlphaComponent(0.85) : .secondarySystemBackground.withAlphaComponent(0.78) } }
-    var onTouch: ((String, Phase, CGPoint, ObjectIdentifier) -> Void)?
+    var isEditing = false { didSet { if oldValue != isEditing { refreshStyle() } } }
+    var isPressed = false { didSet { if oldValue != isPressed { refreshStyle() } } }
+    var corner: CGFloat = 16
+    var baseAlpha: CGFloat = 1
+    var stickVector: CGPoint = .zero { didSet { if oldValue != stickVector && isStick { setNeedsDisplay() } } }
+    var onTouch: ((String, GameControlsOverlay.TouchPhase, CGPoint, ObjectIdentifier) -> Void)?
     let titleLabel = UILabel()
-    private var previousPoint: CGPoint?
 
     override init(frame: CGRect) { super.init(frame: frame); configure() }
     required init?(coder: NSCoder) { super.init(coder: coder); configure() }
-    private func configure() { isMultipleTouchEnabled = true; titleLabel.textAlignment = .center; titleLabel.translatesAutoresizingMaskIntoConstraints = false; addSubview(titleLabel); NSLayoutConstraint.activate([titleLabel.centerXAnchor.constraint(equalTo: centerXAnchor), titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor)]) }
-    private var previousPoints: [ObjectIdentifier: CGPoint] = [:]
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { for touch in touches { let point = touch.location(in: self); let owner = ObjectIdentifier(touch); previousPoints[owner] = point; onTouch?(identifier, .began, point, owner) } }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { for touch in touches { let point = touch.location(in: self); let owner = ObjectIdentifier(touch); if isEditing, let previous = previousPoints[owner] { onTouch?(identifier, .moved, CGPoint(x: point.x - previous.x, y: point.y - previous.y), owner) } else if isStick { onTouch?(identifier, .moved, point, owner) }; previousPoints[owner] = point } }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { for touch in touches { let owner = ObjectIdentifier(touch); previousPoints.removeValue(forKey: owner); onTouch?(identifier, .ended, .zero, owner) } }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { touchesEnded(touches, with: event) }
+    private func configure() {
+        isMultipleTouchEnabled = true; isOpaque = false; contentMode = .redraw
+        titleLabel.isUserInteractionEnabled = false
+        titleLabel.textAlignment = .center; titleLabel.textColor = .white
+        titleLabel.adjustsFontSizeToFitWidth = true; titleLabel.minimumScaleFactor = 0.5
+        addSubview(titleLabel)
+        isAccessibilityElement = true; accessibilityTraits = .button
+    }
+    func refreshStyle() {
+        alpha = isEditing ? 1 : baseAlpha
+        backgroundColor = isStick ? .clear : (isPressed ? UIColor.systemBlue.withAlphaComponent(0.9) : UIColor(white: 0.12, alpha: 0.82))
+        layer.borderWidth = isStick ? 0 : (isEditing ? 2 : 1)
+        layer.borderColor = ((isEditing && !isStick) ? UIColor.systemCyan : UIColor.white.withAlphaComponent(0.74)).cgColor
+        layer.cornerRadius = isStick ? 0 : min(corner, bounds.width/2)
+        setNeedsDisplay()
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        layer.cornerRadius = isStick ? 0 : min(corner, min(bounds.width,bounds.height)/2)
+        titleLabel.frame = bounds.insetBy(dx: 4, dy: 2)
+    }
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        if isEditing && isStick { return false }
+        if isStick { return hypot(point.x-bounds.midX, point.y-bounds.midY) <= min(bounds.width,bounds.height)/2 }
+        return super.point(inside: point, with: event)
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard isStick, let ctx = UIGraphicsGetCurrentContext() else { return }
+        let side = min(bounds.width,bounds.height), center = CGPoint(x: bounds.midX, y: bounds.midY)
+        guard side > 0 else { return }
+        ctx.saveGState()
+        ctx.translateBy(x: center.x, y: center.y); ctx.scaleBy(x: side/100, y: side/100)
+        // Recessed dark circular base, cardinal chevrons and independently moving thumb.
+        let disk = CGRect(x: -48.8, y: -48.8, width: 97.6, height: 97.6)
+        ctx.setFillColor(UIColor(white: 0.10, alpha: 0.84).cgColor); ctx.fillEllipse(in: disk)
+        ctx.setStrokeColor(UIColor(white: 0.91, alpha: 0.77).cgColor); ctx.setLineWidth(1.2); ctx.strokeEllipse(in: disk)
+        ctx.setStrokeColor(UIColor(white: 0.87, alpha: 0.72).cgColor); ctx.setLineWidth(1.55)
+        ctx.setLineCap(.round); ctx.setLineJoin(.round)
+        for _ in 0..<4 {
+            ctx.move(to: CGPoint(x: -3.25,y: -37)); ctx.addLine(to: CGPoint(x: 0,y: -40.25))
+            ctx.addLine(to: CGPoint(x: 3.25,y: -37)); ctx.strokePath(); ctx.rotate(by: .pi/2)
+        }
+        let thumb = CGRect(x: stickVector.x*28-15, y: stickVector.y*28-15, width: 30, height: 30)
+        ctx.setFillColor(UIColor(white: isPressed ? 0.78 : 0.56, alpha: 0.98).cgColor)
+        ctx.fillEllipse(in: thumb)
+        ctx.setStrokeColor(UIColor(white: 0.97, alpha: 0.4).cgColor); ctx.setLineWidth(0.65); ctx.strokeEllipse(in: thumb)
+        ctx.restoreGState()
+    }
+    private func forward(_ touches: Set<UITouch>, _ phase: GameControlsOverlay.TouchPhase) {
+        guard let surface = superview else { return }
+        for touch in touches {
+            onTouch?(identifier, phase, touch.location(in: surface), ObjectIdentifier(touch))
+        }
+    }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { forward(touches,.began) }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if isEditing || isStick { forward(touches,.moved) }
+    }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { forward(touches,.ended) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { forward(touches,.cancelled) }
 }

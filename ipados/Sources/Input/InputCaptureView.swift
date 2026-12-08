@@ -36,6 +36,8 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     private lazy var mouseHover = UIHoverGestureRecognizer(target: self, action: #selector(handleMouseHover(_:)))
     private var activeMouseTouches = Set<ObjectIdentifier>()
     private var lastMouseEvent: TxdrMouseEvent?
+    private var virtualMouseMask: UInt8 = 0
+    private var physicalMouseMask: UInt8 = 0
     private var activePencilTouch: ObjectIdentifier?
     private var pendingHover: TxdrPenEvent?
 
@@ -149,12 +151,14 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         mouseInputEnabled = enabled
     }
 
-    /// Sends a mapped game mouse button at the last known pointer position.
-    /// The protocol carries position and buttons together, so center is used until a pointer sample exists.
+    /// Button-only snapshots preserve the host cursor and any held physical buttons.
     func sendVirtualMouseButtons(_ buttons: UInt8) {
         guard mouseInputEnabled else { return }
-        let event = TxdrMouseEvent(x: .nan, y: .nan, buttons: buttons & 0x07)
-        guard event != lastMouseEvent else { return }
+        let mask = buttons & 0x1f
+        guard virtualMouseMask != mask else { return }
+        virtualMouseMask = mask
+        let event = TxdrMouseEvent(x: .nan, y: .nan, buttons: mask | physicalMouseMask)
+        guard lastMouseEvent?.buttons != event.buttons else { return }
         lastMouseEvent = event
         onMouseEvent?(event)
     }
@@ -182,13 +186,16 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                                  y: (point.y * scale).rounded() / scale)
         let x = Float(min(max(pixelPoint.x / bounds.width, 0), 1))
         let y = Float(min(max(pixelPoint.y / bounds.height, 0), 1))
-        let event = TxdrMouseEvent(x: x, y: y, buttons: buttons & 0x07)
+        physicalMouseMask = buttons & 0x1f
+        let event = TxdrMouseEvent(x: x, y: y, buttons: physicalMouseMask | virtualMouseMask)
         guard event != lastMouseEvent else { return }
         lastMouseEvent = event
         onMouseEvent?(event)
     }
 
     private func releaseMouseButtons() {
+        virtualMouseMask = 0
+        physicalMouseMask = 0
         guard let lastMouseEvent, lastMouseEvent.buttons != 0 else {
             activeMouseTouches.removeAll(keepingCapacity: true)
             return

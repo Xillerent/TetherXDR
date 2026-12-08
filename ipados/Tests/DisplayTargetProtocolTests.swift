@@ -6,8 +6,34 @@ struct DisplayTargetProtocolTests {
         let hello = TxdrHelloReq(nativeWidth: 2420, nativeHeight: 1668, maxRefreshHz: 120,
                                  scaleX100: 200, capabilityFlags: 0, edrHeadroomX100: 100, deviceName: "iPad")
         let legacyHello = hello.encode()
+        let defaultsName = "TetherXDR.tests.audio." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        precondition(!PCMAudioPreference.load(from: defaults), "New installations must opt in")
+        defaults.set(true, forKey: PCMAudioPreference.key)
+        precondition(PCMAudioPreference.load(from: defaults))
+        defaults.set(false, forKey: PCMAudioPreference.key)
+        precondition(!PCMAudioPreference.load(from: defaults))
+        precondition(TxdrPacketType.audioPreference.rawValue == 0x21)
+        precondition(PCMAudioPreference.decode(Data()) == nil)
+        precondition(PCMAudioPreference.decode(Data([2])) == nil)
+        precondition(PCMAudioPreference.decode(Data([1, 0])) == nil)
+        for enabled in [false, true] {
+            precondition(PCMAudioPreference.decode(PCMAudioPreference.encode(enabled)) == enabled)
+        }
+        var audioAck = Data(repeating: 0, count: TxdrProtocol.helloAckSize)
+        precondition(TxdrHelloAck(data: audioAck)?.supportsPCMAudioPreference == false)
+        audioAck[11] = 0x40
+        precondition(TxdrHelloAck(data: audioAck)?.supportsPCMAudioPreference == true)
+        precondition(TxdrHelloAck(data: audioAck)?.audioEnabled == false)
+        audioAck[9] = 1
+        precondition(TxdrHelloAck(data: audioAck)?.audioEnabled == true)
         var mouseAck = Data(repeating: 0, count: TxdrProtocol.helloAckSize)
         precondition(TxdrHelloAck(data: mouseAck)?.supportsMouseInput == false)
+        precondition(TxdrHelloAck(data: mouseAck)?.supportsMouseSideButtons == false)
+        mouseAck[11] = 0xB0
+        precondition(TxdrHelloAck(data: mouseAck)?.supportsMouseSideButtons == true)
+        precondition(TxdrHelloAck(data: mouseAck)?.supportsPCMAudioPreference == false)
         mouseAck[11] = 0x10
         precondition(TxdrHelloAck(data: mouseAck)?.supportsMouseInput == true)
         mouseAck[11] |= 0x20

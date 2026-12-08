@@ -257,6 +257,12 @@ private:
 namespace tetherxdr {
 
 TetherEngine::TetherEngine() {
+    DWORD pcmAudio = 1;
+    DWORD pcmSize = sizeof(pcmAudio);
+    if (RegGetValueW(HKEY_CURRENT_USER, kUserDisplaySettings, L"LowLatencyAudio", RRF_RT_REG_DWORD,
+                     nullptr, &pcmAudio, &pcmSize) == ERROR_SUCCESS)
+        config_.audio_enabled = pcmAudio != 0;
+    host_audio_enabled_.store(config_.audio_enabled);
     DWORD wiredAuto = 1;
     DWORD wiredPort = kDefaultTcpPort;
     DWORD size = sizeof(wiredAuto);
@@ -349,10 +355,18 @@ void TetherEngine::UpdateConfig(const AppConfig& newCfg, bool saveWiredPortSetti
         }
         if (prev.width != normalized.width || prev.height != normalized.height || prev.refresh_hz != normalized.refresh_hz ||
             prev.codec != normalized.codec || prev.chroma_mode != normalized.chroma_mode || prev.color_space != normalized.color_space ||
-            prev.bitrate_mbps != normalized.bitrate_mbps || prev.audio_enabled != normalized.audio_enabled ||
+            prev.bitrate_mbps != normalized.bitrate_mbps ||
             prev.mirror_mode != normalized.mirror_mode || prev.auto_vdd_manage != normalized.auto_vdd_manage ||
             prev.display_placement != normalized.display_placement) {
             reconfig_requested_.store(true);
+        }
+        if (prev.audio_enabled != normalized.audio_enabled) {
+            host_audio_enabled_.store(normalized.audio_enabled);
+            pcm_state_dirty_.store(true);
+            const DWORD enabled = normalized.audio_enabled ? 1 : 0;
+            if (RegSetKeyValueW(HKEY_CURRENT_USER, kUserDisplaySettings, L"LowLatencyAudio", REG_DWORD,
+                                &enabled, sizeof(enabled)) != ERROR_SUCCESS)
+                TXDR_LOG_WARN("Could not save the low-latency audio preference.");
         }
         if (prev.display_placement != newCfg.display_placement) {
             const auto placement = static_cast<DWORD>(normalized.display_placement);
@@ -445,6 +459,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         if (!input_target_ready_.load() || !transport_.IsConnected() || suspended_or_locked_.load()) return;
     } else if (type != PacketType::HelloReq && type != PacketType::HostDisconnectReq &&
                type != PacketType::ClientBackground && type != PacketType::WirelessProfile &&
+               type != PacketType::AudioPreference &&
                type != PacketType::DisplayTargetsRequest && type != PacketType::SelectDisplayTarget &&
                !streaming_active_.load()) {
         return;
@@ -648,6 +663,15 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         break;
     }
 
+    case PacketType::AudioPreference:
+        if (hello_received_.load() && transport_.IsConnected() && !transport_.IsWebRtc() &&
+            payload.size() == 1 && payload[0] <= 1) {
+            peer_audio_control_.store(true);
+            peer_audio_opted_in_.store(payload[0] != 0);
+            pcm_state_dirty_.store(true);
+        }
+        break;
+
     case PacketType::ClientBackground:
         if (payload.empty() && hello_received_.load()) {
             input_target_ready_.store(false);
@@ -680,11 +704,11 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         if (config_.touch_input_enabled && payload.size() == sizeof(MouseEventPayload)) {
             MouseEventPayload event{};
             std::memcpy(&event, payload.data(), sizeof(event));
-            if (std::isnan(event.x) && std::isnan(event.y) && event.buttons <= 7) {
+            if (std::isnan(event.x) && std::isnan(event.y) && event.buttons <= kMouseButtonMask) {
                 capture_.NotifyRemoteMouseActivity();
                 input_.InjectMouseButtons(event.buttons);
             } else if (std::isfinite(event.x) && std::isfinite(event.y) && event.x >= 0.0f && event.x <= 1.0f &&
-                event.y >= 0.0f && event.y <= 1.0f && event.buttons <= 7) {
+                event.y >= 0.0f && event.y <= 1.0f && event.buttons <= kMouseButtonMask) {
                 capture_.NotifyRemoteMouseActivity();
                 input_.InjectMouseEvent(event);
             }
@@ -838,6 +862,9 @@ void TetherEngine::PumpVirtualKeyboard(uint64_t nowUs) {
 }
 
 void TetherEngine::HandleClientDisconnected() {
+    peer_audio_opted_in_.store(false);
+    peer_audio_control_.store(false);
+    pcm_state_dirty_.store(false);
     TXDR_LOG_INFO("iPad stream disconnected.");
     input_target_ready_.store(false);
     capture_.ClearRemoteMouseActivity();
@@ -973,14 +1000,6 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
     }
     if (fastWirelessPreset) TXDR_LOG_INFO("High-refresh wireless video uses the NVENC P2 preset.");
 
-    if (cfg.audio_enabled) {
-        audio_.Start([this](const AudioPacketMeta& meta, const uint8_t* pcm, uint32_t bytes) {
-            if (transport_.IsConnected()) {
-                transport_.SendAudioPacket(meta, pcm, bytes);
-            }
-        });
-    }
-
     {
         std::lock_guard<std::mutex> lk(tel_mu_);
         telemetry_.vdd_active = true;
@@ -1056,6 +1075,25 @@ void TetherEngine::ApplyPreferredDisplayPlacement(VirtualDisplayPlacement placem
         vdd_.RefreshVirtualMonitorRect(active_monitor_.device_name, actual)) {
         active_monitor_.desktop_rect = actual;
         if (placement == VirtualDisplayPlacement::Remember) RememberDisplayRect(actual);
+    }
+}
+
+void TetherEngine::ReconcilePcmAudio() {
+    const bool announce = pcm_state_dirty_.exchange(false);
+    const bool enabled = host_audio_enabled_.load() && peer_audio_opted_in_.load() &&
+                         streaming_active_.load() && transport_.IsConnected() && !transport_.IsWebRtc();
+    if (!announce && enabled == audio_.IsRunning()) return;
+    if (!enabled && audio_.IsRunning()) audio_.Stop();
+    if (peer_audio_control_.load() && transport_.IsConnected()) {
+        const uint8_t state = enabled ? 1 : 0;
+        transport_.SendPacket(PacketType::AudioPreference, &state, sizeof(state));
+    }
+    if (enabled && !audio_.IsRunning()) {
+        audio_.Start([this](const AudioPacketMeta& meta, const uint8_t* pcm, uint32_t bytes) {
+            if (host_audio_enabled_.load() && peer_audio_opted_in_.load() &&
+                streaming_active_.load() && transport_.IsConnected())
+                transport_.SendAudioPacket(meta, pcm, bytes);
+        });
     }
 }
 
@@ -1447,7 +1485,7 @@ void TetherEngine::MainLoop() {
             ack.codec = static_cast<uint8_t>(cfg.codec);
             ack.chroma_mode = static_cast<uint8_t>(cfg.chroma_mode);
             ack.color_space = static_cast<uint8_t>(cfg.color_space);
-            ack.audio_enabled = cfg.audio_enabled ? 1 : 0;
+            ack.audio_enabled = !transport_.IsWebRtc() && host_audio_enabled_.load() && peer_audio_opted_in_.load() ? 1 : 0;
             ack.target_bitrate_kbps = streamBitrateKbps;
             ack.host_time_us = MonotonicClock::NowMicros();
             {
@@ -1459,7 +1497,8 @@ void TetherEngine::MainLoop() {
             }
             ack.reserved0 = kHelloAckFlagHostDisconnect | kHelloAckFlagVirtualKeyboard |
                             kHelloAckFlagDisplayTargets | kHelloAckFlagInputText;
-            ack.reserved0 |= kHelloAckFlagMouse | kHelloAckFlagMouseButtonOnly;
+            ack.reserved0 |= kHelloAckFlagMouse | kHelloAckFlagMouseButtonOnly | kHelloAckFlagMouseSideButtons;
+            if (!transport_.IsWebRtc()) ack.reserved0 |= kHelloAckFlagPcmPreference;
             const auto currentDisplay = SnapshotDisplayStatus(displayRequestId);
             if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack))) {
                 transport_.Disconnect();
@@ -1469,6 +1508,7 @@ void TetherEngine::MainLoop() {
             transport_.SendPacket(PacketType::DisplayTargetStatus, &currentDisplay, sizeof(currentDisplay));
         }
 
+        ReconcilePcmAudio();
         uint64_t nowUs = MonotonicClock::NowMicros();
         if (nowUs - lastInputValidationUs >= 50000ULL) {
             lastInputValidationUs = nowUs;

@@ -177,7 +177,7 @@ int main() {
     mouseCalls = mock::inputCalls.size();
     injector.InjectMouseEvent(mouse);
     check(mock::inputCalls.size() == mouseCalls, "invalid mouse coordinates are ignored");
-    mouse.x = .5f; mouse.buttons = 8;
+    mouse.x = .5f; mouse.buttons = 32;
     injector.InjectMouseEvent(mouse);
     check(mock::inputCalls.size() == mouseCalls, "invalid mouse button mask is ignored");
     mouse.buttons = 1;
@@ -199,6 +199,21 @@ int main() {
     check(mock::inputCalls.back().size() == 1 &&
           mock::inputCalls.back()[0].mi.dwFlags == (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_MIDDLEUP),
           "button-only mouse snapshot releases every held button without moving the cursor");
+    injector.InjectMouseButtons(8 | 16);
+    check(mock::inputCalls.back().size() == 2 &&
+          mock::inputCalls.back()[0].mi.dwFlags == MOUSEEVENTF_XDOWN && mock::inputCalls.back()[0].mi.mouseData == XBUTTON1 &&
+          mock::inputCalls.back()[1].mi.dwFlags == MOUSEEVENTF_XDOWN && mock::inputCalls.back()[1].mi.mouseData == XBUTTON2,
+          "X1 and X2 are distinct side-button events without movement");
+    injector.InjectMouseButtons(4 | 16);
+    check(mock::inputCalls.back().size() == 2 &&
+          mock::inputCalls.back()[0].mi.dwFlags == MOUSEEVENTF_MIDDLEDOWN &&
+          mock::inputCalls.back()[1].mi.dwFlags == MOUSEEVENTF_XUP && mock::inputCalls.back()[1].mi.mouseData == XBUTTON1,
+          "middle does not press left/right; held X2 is not pressed twice when releasing X1");
+    injector.InjectMouseButtons(0);
+    check(mock::inputCalls.back().size() == 2 &&
+          mock::inputCalls.back()[0].mi.dwFlags == MOUSEEVENTF_MIDDLEUP &&
+          mock::inputCalls.back()[1].mi.dwFlags == MOUSEEVENTF_XUP && mock::inputCalls.back()[1].mi.mouseData == XBUTTON2,
+          "middle and remaining side button release independently");
 
     PenEventPayload pen{};
     pen.norm_x = .25f; pen.norm_y = .75f; pen.pressure = .625f;

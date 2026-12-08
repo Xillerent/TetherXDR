@@ -10,6 +10,9 @@ final class LowLatencyAudioPlayer {
     private var readIdx: Int = 0
     private var writeIdx: Int = 0
     private let lock = NSLock()
+    // Lifecycle calls can come from the network queue and from UIKit. The
+    // real-time render callback uses only the short-lived ring-buffer lock.
+    private let lifecycleLock = NSLock()
     private var isRunning = false
 
     // Keep latency around ~12ms (~2304 bytes @ 48kHz stereo 16-bit)
@@ -25,7 +28,7 @@ final class LowLatencyAudioPlayer {
         ringBuffer.deallocate()
     }
 
-    func start() {
+    private func start() {
         guard !isRunning else { return }
 
         let session = AVAudioSession.sharedInstance()
@@ -93,6 +96,8 @@ final class LowLatencyAudioPlayer {
     }
 
     func stop() {
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         guard isRunning, let au = audioUnit else { return }
         AudioOutputUnitStop(au)
         AudioUnitUninitialize(au)
@@ -106,8 +111,11 @@ final class LowLatencyAudioPlayer {
     }
 
     func enqueuePCM(_ data: Data) {
-        if !isRunning { start() }
+        lifecycleLock.lock()
+        defer { lifecycleLock.unlock() }
         guard !data.isEmpty else { return }
+        if !isRunning { start() }
+        guard isRunning else { return }
 
         lock.lock()
         defer { lock.unlock() }

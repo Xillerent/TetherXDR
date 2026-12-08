@@ -8,6 +8,7 @@ struct XDRSettingsValues: Equatable {
     var hudVisible: Bool
     var hudMetrics: PerformanceHUDSettings
     var oledProtectEnabled: Bool
+    var lowLatencyPCMAudio: Bool
     var lightweightStreamOverlays: Bool
     var inputCaptureEnabled: Bool
     var palmRejectionEnabled: Bool
@@ -15,17 +16,20 @@ struct XDRSettingsValues: Equatable {
     var zBrushPressurePercent: Int
     var customGestureBindings: CustomGestureBindings
     var virtualKeyboardLayout: VirtualKeyboardLayout
+    var gameControlsEnabled: Bool
+    var gameProfiles: GameMappingProfiles
     var wiredPortSettings: WiredPortSettings
 }
 
 struct XDRSettingsView: View {
     enum Action {
-        case editHudPosition, editKeyboardPosition, requestKeyframe, switchLanguage, close
+        case editHudPosition, editKeyboardPosition, editGamePosition, requestKeyframe, switchLanguage, close
         case editKeyboardButton(UUID?, (VirtualKeyboardLayout) -> Void)
     }
 
     let chinese: Bool
     let keyboardNeedsHostUpdate: Bool
+    let mouseNeedsHostUpdate: Bool
     @State var values: XDRSettingsValues
     @State private var globalPencilPressurePercent = GlobalPencilPressureSettings.load()
     @State private var wiredPortDraft = ""
@@ -152,12 +156,37 @@ struct XDRSettingsView: View {
                             }, arrangeButtons: { onAction(.editKeyboardPosition) }
                         )
                     } label: {
-                        Label(text("虚拟键盘映射", "Virtual Keyboard Mapping"), systemImage: "keyboard")
+                        mappingRow(text("虚拟键盘映射", "Virtual Keyboard Mapping"), icon: "keyboard",
+                                   enabled: values.virtualKeyboardLayout.isEnabled, blocked: values.gameControlsEnabled)
                     }
+                    .disabled(values.gameControlsEnabled)
+                    NavigationLink {
+                        GameMappingSettingsView(profiles: $values.gameProfiles, isEnabled: $values.gameControlsEnabled,
+                                                chinese: chinese, mouseNeedsHostUpdate: mouseNeedsHostUpdate,
+                                                arrange: { onAction(.editGamePosition) })
+                    } label: {
+                        mappingRow(text("游戏按键映射", "Game Control Mapping"), icon: "gamecontroller",
+                                   enabled: values.gameControlsEnabled, blocked: values.virtualKeyboardLayout.isEnabled)
+                    }
+                    .disabled(values.virtualKeyboardLayout.isEnabled)
                 } footer: {
+                    if values.gameControlsEnabled || values.virtualKeyboardLayout.isEnabled {
+                        Text(text("两种映射不能同时启用。进入已开启的一项并关闭后，即可切换。",
+                                  "Only one mapping mode can be enabled. Turn off the active mode to switch."))
+                    }
                     if keyboardNeedsHostUpdate {
                         Text(text("请更新并连接支持虚拟键盘的 Windows 主机。", "Update your Windows host to use the virtual keyboard."))
                     }
+                }
+
+                Section {
+                    option("低延迟音频（48 kHz PCM）", "Low-Latency Audio (48 kHz PCM)",
+                           isOn: $values.lowLatencyPCMAudio)
+                } header: {
+                    Text(text("音频", "Audio"))
+                } footer: {
+                    Text(text("将 Windows 声音传至 iPad。两端都开启才会播放，支持有线和加密 TCP，不适用于 WebRTC。",
+                              "Play Windows audio on iPad when enabled on both devices. Available over wired and encrypted TCP connections, not WebRTC."))
                 }
 
                 Section(text("通用", "General")) {
@@ -223,6 +252,18 @@ struct XDRSettingsView: View {
             }
         }
         .onChange(of: values) { _, latest in onChange(latest) }
+    }
+
+    private func mappingRow(_ title: String, icon: String, enabled: Bool, blocked: Bool) -> some View {
+        HStack {
+            Label(title, systemImage: icon)
+            Spacer()
+            if enabled {
+                Text(text("已开启", "On")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+        }
+        .foregroundStyle(blocked ? Color.secondary : Color.primary)
+        .opacity(blocked ? 0.55 : 1)
     }
 
     private var zBrushPressure: Binding<Double> {

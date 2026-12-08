@@ -37,6 +37,7 @@ enum TxdrPacketType: UInt16 {
     case videoFrame   = 0x0010
     case keyframeReq  = 0x0011
     case audioPacket  = 0x0020
+    case audioPreference = 0x0021 // 0/1: client opt-in, or host effective state.
     case inputPen     = 0x0030
     case inputTouch   = 0x0031
     case inputReset   = 0x0032
@@ -198,6 +199,8 @@ struct TxdrHelloAck {
     var supportsInputText: Bool
     var supportsMouseInput: Bool
     var supportsMouseButtonOnly: Bool
+    var supportsPCMAudioPreference: Bool
+    var supportsMouseSideButtons: Bool
     var targetBitrateKbps: UInt32
     var hostTimeUs: UInt64
 
@@ -218,6 +221,8 @@ struct TxdrHelloAck {
         self.supportsInputText = features & 8 != 0
         self.supportsMouseInput = features & 16 != 0
         self.supportsMouseButtonOnly = features & 32 != 0
+        self.supportsPCMAudioPreference = features & 64 != 0
+        self.supportsMouseSideButtons = features & 128 != 0
         self.targetBitrateKbps = data.readLE(UInt32.self, at: 12)
         self.hostTimeUs = data.readLE(UInt64.self, at: 16)
     }
@@ -316,6 +321,16 @@ struct TxdrVideoFrameMeta {
         self.captureQpcUs = data.readLE(UInt64.self, at: 24)
         self.sendQpcUs = data.readLE(UInt64.self, at: 32)
         self.bitrateKbps = data.readLE(UInt32.self, at: 40)
+    }
+}
+
+enum PCMAudioPreference {
+    static let key = "TetherXDR.lowLatencyPCMAudio"
+    static func load(from defaults: UserDefaults = .standard) -> Bool { defaults.bool(forKey: key) }
+    static func encode(_ enabled: Bool) -> Data { Data([enabled ? 1 : 0]) }
+    static func decode(_ payload: Data) -> Bool? {
+        guard payload.count == 1, let value = payload.first, value <= 1 else { return nil }
+        return value == 1
     }
 }
 

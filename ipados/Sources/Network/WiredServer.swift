@@ -340,10 +340,11 @@ final class WiredStreamServer {
             let value = port.bigEndian
             var response = Data([0x54, 0x58, 0x44, 0x50, 0x01, 0x00]) // TXDP v1, reserved
             withUnsafeBytes(of: value) { response.append(contentsOf: $0) }
-            connection.send(content: response, contentContext: .default, isComplete: true) { [weak self, weak connection] _ in
+            connection.send(content: response, contentContext: .defaultMessage, isComplete: true,
+                            completion: .contentProcessed { [weak self, weak connection] _ in
                 guard let self, let connection else { return }
                 self.finishRendezvousConnection(connection)
-            }
+            })
         }
         queue.asyncAfter(deadline: .now() + 1.25) { [weak self, weak connection] in
             guard let self, let connection, self.rendezvousConnections[id] != nil else { return }

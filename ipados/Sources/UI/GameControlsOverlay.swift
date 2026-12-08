@@ -191,6 +191,7 @@ private final class GameControlView: UIView {
         backgroundColor = isStick ? .clear : (isPressed ? UIColor.systemBlue.withAlphaComponent(0.9) : UIColor(white: 0.12, alpha: 0.82))
         layer.borderWidth = isStick ? 0 : (isEditing ? 2 : 1)
         layer.borderColor = ((isEditing && !isStick) ? UIColor.systemCyan : UIColor.white.withAlphaComponent(0.74)).cgColor
+        layer.masksToBounds = !isStick
         layer.cornerRadius = isStick ? 0 : min(corner, bounds.width/2)
         setNeedsDisplay()
     }
@@ -221,7 +222,7 @@ private final class GameControlView: UIView {
             ctx.move(to: CGPoint(x: -3.25,y: -37)); ctx.addLine(to: CGPoint(x: 0,y: -40.25))
             ctx.addLine(to: CGPoint(x: 3.25,y: -37)); ctx.strokePath(); ctx.rotate(by: .pi/2)
         }
-        let thumb = CGRect(x: stickVector.x*28-15, y: stickVector.y*28-15, width: 30, height: 30)
+        let thumb = CGRect(x: stickVector.x * 20 - 15, y: stickVector.y * 20 - 15, width: 30, height: 30)
         ctx.setFillColor(UIColor(white: isPressed ? 0.78 : 0.56, alpha: 0.98).cgColor)
         ctx.fillEllipse(in: thumb)
         ctx.setStrokeColor(UIColor(white: 0.97, alpha: 0.4).cgColor); ctx.setLineWidth(0.65); ctx.strokeEllipse(in: thumb)

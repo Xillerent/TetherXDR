@@ -20,6 +20,9 @@ final class GameControlsRenderingTests: XCTestCase {
         window.layoutIfNeeded()
 
         let overlay = try XCTUnwrap(controller.view.subviews.compactMap { $0 as? GameControlsOverlay }.first)
+        let idleCard = try XCTUnwrap(Mirror(reflecting: controller).children
+            .first { $0.label == "idleCard" }?.value as? UIView)
+        idleCard.isHidden = true
         var layout = GameMappingLayout.defaults
         layout.movementUsages[0] = 0
         layout.movementUsages[2] = 0
@@ -33,6 +36,7 @@ final class GameControlsRenderingTests: XCTestCase {
         XCTAssertGreaterThan(overlay.bounds.height, 300)
         let stick = try XCTUnwrap(overlay.subviews.first { $0.accessibilityLabel == "移动摇杆" })
         let added = try XCTUnwrap(overlay.subviews.first { $0.accessibilityLabel == "X2" })
+        XCTAssertTrue(added.layer.masksToBounds)
         let action = overlay.subviews[1]
         let stickStart = stick.frame
         let addedStart = added.frame

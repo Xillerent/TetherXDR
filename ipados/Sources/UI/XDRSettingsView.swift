@@ -231,13 +231,6 @@ struct XDRSettingsView: View {
         .onChange(of: values) { _, latest in onChange(latest) }
     }
 
-    private func mappingRow(_ title: String, icon: String) -> some View {
-        HStack {
-            Label(title, systemImage: icon)
-        }
-        .foregroundStyle(Color.primary)
-    }
-
     private var zBrushPressure: Binding<Double> {
         Binding(get: { Double(values.zBrushPressurePercent) },
                 set: { values.zBrushPressurePercent = Int($0.rounded()) })
@@ -257,7 +250,7 @@ struct XDRSettingsView: View {
                     }, arrangeButtons: { onAction(.editKeyboardPosition) }
                 )
             } label: {
-                mappingRow(text("自定义虚拟键盘映射信息", "Customize Virtual Keyboard Mapping"), icon: "keyboard")
+                Label(text("自定义虚拟键盘映射信息", "Customize Virtual Keyboard Mapping"), systemImage: "keyboard")
             }
             Toggle(isOn: gameControlsEnabled) {
                 Text(text("游戏按键映射", "Game Control Mapping"))
@@ -269,11 +262,11 @@ struct XDRSettingsView: View {
                                         chinese: chinese, mouseNeedsHostUpdate: mouseNeedsHostUpdate,
                                         arrange: { onAction(.editGamePosition) })
             } label: {
-                mappingRow(text("自定义游戏按键映射", "Customize Game Control Mapping"), icon: "gamecontroller")
+                Label(text("自定义游戏按键映射", "Customize Game Control Mapping"), systemImage: "gamecontroller")
             }
         } footer: {
             if values.gameControlsEnabled || values.virtualKeyboardLayout.isEnabled {
-                Text(text("两种映射不能同时启用。进入已开启的一项并关闭后，即可切换。",
+                Text(text("两种映射互斥。关闭当前开启的一项即可切换。",
                           "Only one mapping mode can be enabled. Turn off the active mode to switch."))
             }
             if keyboardNeedsHostUpdate {

@@ -51,7 +51,6 @@ struct VirtualKeyboardSettingsView: View {
 
     private var keySettings: some View {
         Section {
-            Toggle(chinese ? "启用虚拟键盘" : "Enable Virtual Keyboard", isOn: $layout.isEnabled)
             if layout.buttons.isEmpty {
                 ContentUnavailableView(chinese ? "还没有浮动按键" : "No Floating Buttons",
                                        systemImage: "keyboard",

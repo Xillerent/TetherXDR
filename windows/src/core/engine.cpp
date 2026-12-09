@@ -3,6 +3,7 @@
 #include "core/usb_link_diagnostic.h"
 #include "core/clock.h"
 #include "core/logger.h"
+#include "core/webrtc_settings_store.h"
 #include "transport/usbmux_client.h"
 #include "transport/wired_port_candidates.h"
 
@@ -31,6 +32,19 @@ constexpr uint32_t kWebRtcHighRateMaxColorDirectKbps = 11000;
 constexpr uint32_t kWebRtcRelayKbps = 450;
 constexpr uint32_t kWebRtcBoundRelayKbps = 2500;
 constexpr uint32_t kH264Level52MacroblocksPerSecond = 2073600;
+
+bool IsAppDesktopActive() {
+    const HDESK input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!input) return false;
+    wchar_t inputName[256]{}, appName[256]{};
+    const bool sameDesktop =
+        GetUserObjectInformationW(input, UOI_NAME, inputName, sizeof(inputName), nullptr) &&
+        GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME,
+                                  appName, sizeof(appName), nullptr) &&
+        CompareStringOrdinal(inputName, -1, appName, -1, TRUE) == CSTR_EQUAL;
+    CloseDesktop(input);
+    return sameDesktop;
+}
 
 tetherxdr::WebRtcQualityPayload ReadWebRtcQuality(const std::vector<uint8_t>& hello,
                                                 const tetherxdr::HelloReqPayload& device) {
@@ -257,6 +271,7 @@ private:
 namespace tetherxdr {
 
 TetherEngine::TetherEngine() {
+    LoadWebRtcSettings(config_.webrtc);
     DWORD pcmAudio = 1;
     DWORD pcmSize = sizeof(pcmAudio);
     if (RegGetValueW(HKEY_CURRENT_USER, kUserDisplaySettings, L"LowLatencyAudio", RRF_RT_REG_DWORD,
@@ -436,7 +451,8 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             return;
         }
         std::lock_guard<std::mutex> lock(keyboard_mu_);
-        if (input_target_ready_.load() && transport_.IsConnected() && !suspended_or_locked_.load())
+        if (input_target_ready_.load() && transport_.IsConnected() &&
+            !suspended_or_locked_.load() && !desktop_input_paused_.load())
             textResult.status = keyboard_.SendText(payload) ? 0 : 1;
         if (transport_.IsConnected()) transport_.SendPacket(PacketType::InputTextResult, &textResult, sizeof(textResult));
         return;
@@ -444,7 +460,8 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     if (type == PacketType::InputKeyboard) {
         if (payload.size() > kVirtualKeyboardKeyCount) return;
         std::lock_guard<std::mutex> lock(keyboard_mu_);
-        if (!input_target_ready_.load() || !transport_.IsConnected() || suspended_or_locked_.load()) return;
+        if (!input_target_ready_.load() || !transport_.IsConnected() ||
+            suspended_or_locked_.load() || desktop_input_paused_.load()) return;
         if (keyboard_.SetPressedKeys(payload)) {
             last_keyboard_packet_us_ = payload.empty() ? 0 : MonotonicClock::NowMicros();
         } else if (last_keyboard_packet_us_ == 0) {
@@ -456,7 +473,8 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     const bool isInput = type == PacketType::InputPen || type == PacketType::InputTouch ||
                          type == PacketType::InputReset || type == PacketType::InputMouse;
     if (isInput) {
-        if (!input_target_ready_.load() || !transport_.IsConnected() || suspended_or_locked_.load()) return;
+        if (!input_target_ready_.load() || !transport_.IsConnected() ||
+            suspended_or_locked_.load() || desktop_input_paused_.load()) return;
     } else if (type != PacketType::HelloReq && type != PacketType::HostDisconnectReq &&
                type != PacketType::ClientBackground && type != PacketType::WirelessProfile &&
                type != PacketType::AudioPreference &&
@@ -868,6 +886,7 @@ void TetherEngine::HandleClientDisconnected() {
     pcm_state_dirty_.store(false);
     TXDR_LOG_INFO("iPad stream disconnected.");
     input_target_ready_.store(false);
+    desktop_input_paused_.store(false);
     capture_.ClearRemoteMouseActivity();
     input_.ResetActivePointers();
     ReleaseVirtualKeyboard();
@@ -1082,7 +1101,8 @@ void TetherEngine::ApplyPreferredDisplayPlacement(VirtualDisplayPlacement placem
 void TetherEngine::ReconcilePcmAudio() {
     const bool announce = pcm_state_dirty_.exchange(false);
     const bool enabled = host_audio_enabled_.load() && peer_audio_opted_in_.load() &&
-                         streaming_active_.load() && transport_.IsConnected() && !transport_.IsWebRtc();
+                         streaming_active_.load() && !desktop_input_paused_.load() &&
+                         transport_.IsConnected() && !transport_.IsWebRtc();
     if (!announce && enabled == audio_.IsRunning()) return;
     if (!enabled && audio_.IsRunning()) audio_.Stop();
     if (peer_audio_control_.load() && transport_.IsConnected()) {
@@ -1092,7 +1112,7 @@ void TetherEngine::ReconcilePcmAudio() {
     if (enabled && !audio_.IsRunning()) {
         audio_.Start([this](const AudioPacketMeta& meta, const uint8_t* pcm, uint32_t bytes) {
             if (host_audio_enabled_.load() && peer_audio_opted_in_.load() &&
-                streaming_active_.load() && transport_.IsConnected())
+                streaming_active_.load() && !desktop_input_paused_.load() && transport_.IsConnected())
                 transport_.SendAudioPacket(meta, pcm, bytes);
         });
     }
@@ -1180,6 +1200,9 @@ void TetherEngine::MainLoop() {
     };
 
     uint64_t nextTouchKeepAliveUs = 0;
+    uint64_t nextDesktopCheckUs = 0;
+    bool appDesktopActive = true;
+    bool desktopPauseSent = false;
     while (running_.load()) {
         const bool hostDisconnect = host_disconnect_requested_.exchange(false);
         const bool forcedReconnect = reconnect_requested_.exchange(false);
@@ -1210,9 +1233,9 @@ void TetherEngine::MainLoop() {
             continue;
         }
         const uint64_t pollTimeUs = MonotonicClock::NowMicros();
-        PumpVirtualKeyboard(pollTimeUs);
+        if (appDesktopActive) PumpVirtualKeyboard(pollTimeUs);
         if (pollTimeUs >= nextTouchKeepAliveUs && transport_.IsWebRtc() && input_target_ready_.load() &&
-            transport_.IsConnected() && !suspended_or_locked_.load()) {
+            transport_.IsConnected() && !suspended_or_locked_.load() && !desktop_input_paused_.load()) {
             nextTouchKeepAliveUs = pollTimeUs + 60'000;
             input_.KeepTouchAlive();
         }
@@ -1220,6 +1243,10 @@ void TetherEngine::MainLoop() {
             releaseDisplay();
         }
         if (forcedReconnect || !transport_.IsConnected() || client_backgrounded_.load()) {
+            nextDesktopCheckUs = 0;
+            appDesktopActive = true;
+            desktopPauseSent = false;
+            desktop_input_paused_.store(false);
             transport_.Disconnect(); // Join the receiver before consuming its last lifecycle packet.
             const bool backgrounded = client_backgrounded_.exchange(false);
             if (!backgrounded) resetDisplaySelection();
@@ -1301,6 +1328,38 @@ void TetherEngine::MainLoop() {
             } else {
                 Sleep(10);
             }
+            continue;
+        }
+
+        if (!suspended_or_locked_.load() && pollTimeUs >= nextDesktopCheckUs) {
+            nextDesktopCheckUs = pollTimeUs + 125'000;
+            const bool wasAppDesktopActive = appDesktopActive;
+            appDesktopActive = IsAppDesktopActive();
+            if (!appDesktopActive && !desktop_input_paused_.exchange(true)) {
+                capture_.ClearRemoteMouseActivity();
+                input_.ResetActivePointers();
+                ReleaseVirtualKeyboard();
+                ReconcilePcmAudio();
+                reconfig_requested_.store(true);
+                TXDR_LOG_INFO("Windows switched away from the app desktop; pausing remote capture and input.");
+            } else if (appDesktopActive && !wasAppDesktopActive) {
+                // Release any OS-side input that could not be cancelled during the switch.
+                input_.ResetActivePointers();
+                ReleaseVirtualKeyboard();
+                reconfig_requested_.store(true);
+            }
+            if (!appDesktopActive && !desktopPauseSent) {
+                const uint8_t paused = 1;
+                desktopPauseSent = transport_.SendPacket(PacketType::DesktopCapturePaused, &paused, sizeof(paused));
+            }
+        }
+        if (!appDesktopActive || suspended_or_locked_.load()) {
+            if (pollTimeUs - lastPingUs >= 500'000) {
+                lastPingUs = pollTimeUs;
+                ping_sent_us_.store(pollTimeUs);
+                transport_.SendPing(pollTimeUs);
+            }
+            Sleep(50);
             continue;
         }
 
@@ -1399,7 +1458,8 @@ void TetherEngine::MainLoop() {
             framePeriod = std::chrono::ceil<SteadyClock::duration>(
                 std::chrono::duration<double>(1.0 / targetFps));
             nextCaptureDeadline = SteadyClock::now();
-            const bool reuseDisplay = (displayHeld && !settingsChanged) ||
+            const bool recoveringDesktop = desktop_input_paused_.load();
+            const bool reuseDisplay = recoveringDesktop || (displayHeld && !settingsChanged) ||
                                       (cfg.wireless_session && streaming_active_.load());
             const auto setup = StartStreamingPipeline(cfg, streamBitrateKbps, reuseDisplay);
             if (setup != SetupResult::Ready) {
@@ -1428,7 +1488,7 @@ void TetherEngine::MainLoop() {
                 }
                 // The iPad is already reachable. Keep its session while the display driver recovers.
                 StopStreamingPipeline();
-                releaseDisplay();
+                if (!recoveringDesktop || setup == SetupResult::Display) releaseDisplay();
                 std::wstring instance;
                 DWORD problem = 0;
                 const bool installed = vdd_.GetDriverDeviceInfo(instance, problem);
@@ -1804,11 +1864,6 @@ void TetherEngine::MainLoop() {
             if (!transport_.SendPing(pingSentUs)) ping_sent_us_.compare_exchange_strong(pingSentUs, 0);
         }
 
-        if (suspended_or_locked_.load()) {
-            Sleep(100);
-            continue;
-        }
-
         frameWaiter.WaitUntil(nextCaptureDeadline);
         // Keep the target cadence through ordinary timer overshoot. After a full
         // missed period, rebase so we never replay a backlog of capture slots.
@@ -1845,7 +1900,7 @@ void TetherEngine::MainLoop() {
         }
         if (capStatus < 0) {
             TXDR_LOG_WARN("DXGI Desktop Duplication lost (resolution/UAC/desktop switch) -> reinitializing capture.");
-            Sleep(150);
+            nextDesktopCheckUs = 0;
             reconfig_requested_.store(true);
             continue;
         }
@@ -1923,6 +1978,14 @@ void TetherEngine::MainLoop() {
             TXDR_LOG_INFO("First video frame sent: id=" + std::to_string(fid) +
                           (dual444 ? ", base + chroma" : ", base only"));
             firstFrameSent = true;
+        }
+        if (desktop_input_paused_.load()) {
+            const uint8_t paused = 0;
+            if (!desktopPauseSent || transport_.SendPacket(PacketType::DesktopCapturePaused, &paused, sizeof(paused))) {
+                desktopPauseSent = false;
+                desktop_input_paused_.store(false);
+                TXDR_LOG_INFO("Windows desktop capture recovered; remote input resumed on the same connection.");
+            }
         }
 
         ++framesWindow;

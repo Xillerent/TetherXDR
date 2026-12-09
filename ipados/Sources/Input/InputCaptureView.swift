@@ -7,6 +7,13 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
 
     var palmRejectionEnabled: Bool = true
+    /// Game-mode direct finger/Pencil contacts become tap clicks and drag-only motion.
+    var gameTouchClickEnabled: Bool = false {
+        didSet { if oldValue != gameTouchClickEnabled { activeGameTouches.removeAll() } }
+    }
+    var gameMappingTouchEnabled: Bool = false {
+        didSet { if !gameMappingTouchEnabled { activeGameTouches.removeAll() } }
+    }
     private var inputCaptureEnabled = false
     /// When enabled, favor the latest Pencil position for the live WebRTC path.
     /// Wired and wireless transports keep the complete coalesced history.
@@ -35,6 +42,17 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     private lazy var pencilHover = UIHoverGestureRecognizer(target: self, action: #selector(handleHover(_:)))
     private lazy var mouseHover = UIHoverGestureRecognizer(target: self, action: #selector(handleMouseHover(_:)))
     private var activeMouseTouches = Set<ObjectIdentifier>()
+    struct GameTouchGesture {
+        let origin: CGPoint
+        var hasDragged = false
+
+        mutating func observe(_ point: CGPoint) {
+            let dx = point.x - origin.x
+            let dy = point.y - origin.y
+            if dx * dx + dy * dy >= 144 { hasDragged = true }
+        }
+    }
+    private var activeGameTouches: [ObjectIdentifier: GameTouchGesture] = [:]
     private var lastMouseEvent: TxdrMouseEvent?
     private var virtualMouseMask: UInt8 = 0
     private var physicalMouseMask: UInt8 = 0
@@ -111,6 +129,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         pencilHover.isEnabled = enabled
         if !enabled {
             releaseMouseButtons()
+            activeGameTouches.removeAll()
             pencilCursorOverlay.reset()
             activePencilTouch = nil
             pendingHover = nil
@@ -184,6 +203,16 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         let y = Float(min(max(pixelPoint.y / bounds.height, 0), 1))
         physicalMouseMask = buttons & 0x1f
         let event = TxdrMouseEvent(x: x, y: y, buttons: physicalMouseMask | virtualMouseMask)
+        guard event != lastMouseEvent else { return }
+        lastMouseEvent = event
+        onMouseEvent?(event)
+    }
+
+    private func sendGameTouchMouseEvent(at point: CGPoint, buttons: UInt8) {
+        guard inputCaptureEnabled, mouseInputEnabled, bounds.width > 0, bounds.height > 0 else { return }
+        let x = Float(min(max(point.x / bounds.width, 0), 1))
+        let y = Float(min(max(point.y / bounds.height, 0), 1))
+        let event = TxdrMouseEvent(x: x, y: y, buttons: (buttons | physicalMouseMask | virtualMouseMask) & 0x1f)
         guard event != lastMouseEvent else { return }
         lastMouseEvent = event
         onMouseEvent?(event)
@@ -441,6 +470,35 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                 case 4:
                     guard activeMouseTouches.remove(id) != nil else { continue }
                     sendMouseEvent(at: point, buttons: 0, fromCapturedTouch: true)
+                default:
+                    break
+                }
+            } else if gameMappingTouchEnabled && (touch.type == .direct || touch.type == .pencil) {
+                let id = ObjectIdentifier(touch)
+                let point = touch.preciseLocation(in: self)
+                switch phaseState {
+                case 1:
+                    activeGameTouches[id] = GameTouchGesture(origin: point)
+                    sendGameTouchMouseEvent(at: point, buttons: 0)
+                case 2:
+                    guard var gesture = activeGameTouches[id] else { continue }
+                    gesture.observe(point)
+                    activeGameTouches[id] = gesture
+                    sendGameTouchMouseEvent(at: point, buttons: 0)
+                case 3:
+                    guard var gesture = activeGameTouches.removeValue(forKey: id) else { continue }
+                    gesture.observe(point)
+                    if gameTouchClickEnabled && !gesture.hasDragged {
+                        // Defer the click until release so a held or dragged contact
+                        // never begins a Windows left-button gesture.
+                        sendGameTouchMouseEvent(at: point, buttons: 1)
+                        sendGameTouchMouseEvent(at: point, buttons: 0)
+                    } else {
+                        sendGameTouchMouseEvent(at: point, buttons: 0)
+                    }
+                case 4:
+                    activeGameTouches.removeValue(forKey: id)
+                    sendGameTouchMouseEvent(at: point, buttons: 0)
                 default:
                     break
                 }

@@ -62,6 +62,7 @@ endif()
 set(TETHERXDR_SOURCES
     src/main.cpp
     src/core/engine.cpp
+    src/core/webrtc_settings_store.cpp
     src/core/usb_link_diagnostic.cpp
     src/vdd/vdd_manager.cpp
     src/capture/dxgi_capture.cpp
@@ -105,6 +106,7 @@ target_link_libraries(TetherXDR PRIVATE
     winmm
     dwmapi
     advapi32
+    crypt32
     cfgmgr32
 )
 if(TETHERXDR_ENABLE_WEBRTC)
@@ -119,6 +121,9 @@ if(TETHERXDR_BUILD_USB_LINK_DIAGNOSTIC)
 endif()
 
 if(TETHERXDR_BUILD_TESTS)
+    add_executable(tetherxdr_webrtc_settings_store_smoke tests/webrtc_settings_store_smoke.cpp src/core/webrtc_settings_store.cpp)
+    target_include_directories(tetherxdr_webrtc_settings_store_smoke PRIVATE src ../protocol)
+    target_link_libraries(tetherxdr_webrtc_settings_store_smoke PRIVATE advapi32 crypt32)
     add_executable(tetherxdr_monitor_layout_query tests/monitor_layout_query.cpp src/vdd/vdd_manager.cpp)
     target_include_directories(tetherxdr_monitor_layout_query PRIVATE src ../protocol)
     target_link_libraries(tetherxdr_monitor_layout_query PRIVATE setupapi user32 advapi32 cfgmgr32)
@@ -146,12 +151,12 @@ if(TETHERXDR_BUILD_TESTS)
     target_include_directories(tetherxdr_usb_device_smoke PRIVATE src)
     target_link_libraries(tetherxdr_usb_device_smoke PRIVATE ws2_32)
     add_executable(tetherxdr_host_stream_smoke tests/host_stream_smoke.cpp
-        src/core/engine.cpp src/core/usb_link_diagnostic.cpp src/vdd/vdd_manager.cpp src/capture/dxgi_capture.cpp src/capture/cursor_compositor.cpp
+        src/core/engine.cpp src/core/webrtc_settings_store.cpp src/core/usb_link_diagnostic.cpp src/vdd/vdd_manager.cpp src/capture/dxgi_capture.cpp src/capture/cursor_compositor.cpp
         src/encode/nvenc_encoder.cpp src/encode/adaptive_rate_control.cpp ${TETHERXDR_TRANSPORT_SOURCES} src/input/input_injector.cpp src/input/virtual_keyboard.cpp
         src/audio/wasapi_capture.cpp)
     target_include_directories(tetherxdr_host_stream_smoke PRIVATE src ../protocol ${NV_HEADER_DIRS})
     target_link_libraries(tetherxdr_host_stream_smoke PRIVATE
-        d3d11 dxgi d3dcompiler ws2_32 iphlpapi bcrypt setupapi user32 gdi32 dwmapi advapi32 avrt mmdevapi winmm ole32 cfgmgr32 windowsapp)
+        d3d11 dxgi d3dcompiler ws2_32 iphlpapi bcrypt crypt32 setupapi user32 gdi32 dwmapi advapi32 avrt mmdevapi winmm ole32 cfgmgr32 windowsapp)
     if(TETHERXDR_ENABLE_WEBRTC)
         target_link_libraries(tetherxdr_host_stream_smoke PRIVATE tetherxdr_webrtc)
     endif()
@@ -169,6 +174,7 @@ if(TETHERXDR_BUILD_TESTS)
     target_link_libraries(tetherxdr_wired_port_rendezvous_loopback PRIVATE ws2_32)
     enable_testing()
     add_test(NAME virtual_keyboard_mock COMMAND tetherxdr_virtual_keyboard_mock)
+    add_test(NAME webrtc_settings_store_smoke COMMAND tetherxdr_webrtc_settings_store_smoke)
     add_test(NAME adaptive_rate_control_smoke COMMAND tetherxdr_adaptive_rate_control_smoke)
     add_test(NAME wired_port_candidates COMMAND tetherxdr_wired_port_candidates)
     add_test(NAME wired_port_rendezvous_loopback COMMAND tetherxdr_wired_port_rendezvous_loopback)

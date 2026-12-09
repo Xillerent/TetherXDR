@@ -44,6 +44,12 @@ struct DisplayTargetProtocolTests {
         precondition(mouseButtonOnly.readLE(UInt32.self, at: 0) == Float.nan.bitPattern &&
                      mouseButtonOnly.readLE(UInt32.self, at: 4) == Float.nan.bitPattern && mouseButtonOnly[8] == 4)
         precondition(TxdrPacketType.inputMouse.rawValue == 0x003A)
+        precondition(TxdrPacketType.desktopCapturePaused.rawValue == 0x0059)
+        precondition(TxdrDesktopCaptureState(payload: Data([1])) == .paused)
+        precondition(TxdrDesktopCaptureState(payload: Data([0])) == .restored)
+        precondition(TxdrDesktopCaptureState(payload: Data([2])) == nil)
+        precondition(TxdrDesktopCaptureState(payload: Data([1, 0])) == nil)
+        precondition(TxdrDesktopCaptureState(payload: Data()) == nil)
         let webRTCHello = hello.encode(webRTCQuality: TxdrWebRTCQuality(width: 1280, height: 720, fps: 30, colorQuality: 1))
         precondition(legacyHello.count == 80 && webRTCHello.prefix(80) == legacyHello && webRTCHello.count == 88)
         precondition(webRTCHello.readLE(UInt16.self, at: 80) == 1280 &&

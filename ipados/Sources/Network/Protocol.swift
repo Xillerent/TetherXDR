@@ -57,8 +57,19 @@ enum TxdrPacketType: UInt16 {
     case wirelessProfile = 0x0056
     case wirelessPairingReq = 0x0057
     case wirelessPairingInfo = 0x0058
+    case desktopCapturePaused = 0x0059
     case displayState = 0x0050
     case linkDiagnostics = 0x0051
+}
+
+enum TxdrDesktopCaptureState: UInt8 {
+    case restored = 0
+    case paused = 1
+
+    init?(payload: Data) {
+        guard payload.count == 1, let state = payload.first else { return nil }
+        self.init(rawValue: state)
+    }
 }
 
 enum TxdrVideoCodec: UInt8 {

@@ -2,6 +2,12 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.55 · Build 57 · 2026-12-10
+
+- Windows 点击「应用 WebRTC 设置」后保存当前信令、STUN、TURN、出口网卡和中继选项，下次启动自动恢复。
+- Windows 切到 UAC 安全桌面时，iPad 显示本机操作提示并暂停远程输入。回到桌面后自动恢复原串流。
+- iPad 设置中的虚拟键盘映射和游戏按键映射各有开关和独立的自定义入口。开启游戏按键映射时自动打开自定义页中的「触控点击」。手指和 Apple Pencil 拖动只移动指针，轻触是否发送单击由该开关控制。
+
 ## v0.1.0-alpha.54 · Build 56 · 2026-12-09
 
 - Apple Pencil 抬笔后等待新的悬浮事件。收不到悬浮时，在最后一个有效位置结束笔指针，避免跳到旧位置或屏幕边缘。

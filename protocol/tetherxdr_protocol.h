@@ -46,6 +46,7 @@ enum class PacketType : uint16_t {
     WirelessProfile = 0x0056, // Paired iPad -> Host, WirelessProfilePayload
     WirelessPairingReq = 0x0057, // USB only, empty
     WirelessPairingInfo = 0x0058, // USB only, WirelessPairingInfoPayload
+    DesktopCapturePaused = 0x0059, // Host -> Client, one byte: 1 paused, 0 restored
     DisplayState  = 0x0050, // Host -> Client active/sleep/idle-OLED state
     LinkDiagnostics = 0x0051, // Optional v1 extension; older peers may ignore
 };

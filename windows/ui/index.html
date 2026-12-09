@@ -765,6 +765,15 @@ window.setWebRtcInterfaces = function(interfaces, savedIpv4) {
   else select.value = '';
 };
 
+window.setWebRtcSettings = function(settings) {
+  document.getElementById('webrtcSignal').value = settings.signaling || '';
+  document.getElementById('webrtcStun').value = settings.stun || '';
+  document.getElementById('webrtcTurn').value = settings.turn || '';
+  document.getElementById('webrtcUser').value = settings.turn_user || '';
+  document.getElementById('webrtcPass').value = settings.turn_password || '';
+  document.getElementById('webrtcForce').checked = !!settings.relay_only;
+};
+
 window.webRtcConfigured = function(error) {
   const zh = lang === 'zh';
   const status = document.getElementById('webrtcStatus');
@@ -774,12 +783,17 @@ window.webRtcConfigured = function(error) {
     return;
   }
   if (error === 'pairing') {
-    status.textContent = zh ? '请先允许已配对的 iPad 连接。' : 'Allow paired iPad connections first.';
+    status.textContent = zh ? '设置已保存。请允许已配对的 iPad 连接以启用 WebRTC。' :
+      'Settings saved. Allow paired iPad connections to enable WebRTC.';
+    return;
+  }
+  if (error === 'storage') {
+    status.textContent = zh ? '无法保存 WebRTC 设置。请重试。' : 'Could not save WebRTC settings. Try again.';
     return;
   }
   status.textContent = document.getElementById('webrtcSignal').value.trim()
-    ? (zh ? '已应用，等待已配对的 iPad。' : 'Settings applied. Waiting for a paired iPad.')
-    : (zh ? 'WebRTC 已关闭。' : 'WebRTC is off.');
+    ? (zh ? '已应用并保存，等待已配对的 iPad。' : 'Settings applied and saved. Waiting for a paired iPad.')
+    : (zh ? '设置已保存。WebRTC 已关闭。' : 'Settings saved. WebRTC is off.');
 };
 
 window.wirelessConfigured = function(error, addresses) {

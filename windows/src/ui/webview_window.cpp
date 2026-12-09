@@ -1,4 +1,5 @@
 #include "ui/webview_window.h"
+#include "core/webrtc_settings_store.h"
 #include "core/logger.h"
 
 #include <dwmapi.h>
@@ -375,8 +376,12 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
     } else if (cmd == "get_webrtc_support") {
         if (webview_) {
 #ifdef TETHERXDR_ENABLE_WEBRTC
-            auto saved = EscapeJson(engine_.GetConfig().webrtc.bind_ipv4);
-            auto script = "window.setWebRtcSupported(true);window.setWebRtcInterfaces(" + WebRtcIpv4InterfacesJson() + ",\"" + saved + "\");";
+            const auto saved = engine_.GetConfig().webrtc;
+            auto script = "window.setWebRtcSupported(true);window.setWebRtcInterfaces(" + WebRtcIpv4InterfacesJson() +
+                ",\"" + EscapeJson(saved.bind_ipv4) + "\");window.setWebRtcSettings({signaling:\"" +
+                EscapeJson(saved.signaling_url) + "\",stun:\"" + EscapeJson(saved.stun_url) + "\",turn:\"" +
+                EscapeJson(saved.turn_url) + "\",turn_user:\"" + EscapeJson(saved.turn_user) + "\",turn_password:\"" +
+                EscapeJson(saved.turn_password) + "\",relay_only:" + (saved.relay_only ? "true" : "false") + "});";
             webview_->ExecuteScript(Utf8ToWide(script).c_str(), nullptr);
 #else
             webview_->ExecuteScript(L"window.setWebRtcSupported(false);", nullptr);
@@ -400,13 +405,13 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
         remote.turn_user = decodeCredential("turn_user");
         remote.turn_password = decodeCredential("turn_password");
         remote.relay_only = getBool("relay_only", false);
-        if (remote.signaling_url.empty()) remote = {};
         const wchar_t* error = L"";
         if (!WebRtcHost::ValidConfig(remote)) {
             error = L"config";
-        } else if (!remote.signaling_url.empty() && cfg.wireless_pairing_key.empty()) {
-            error = L"pairing";
+        } else if (!SaveWebRtcSettings(remote)) {
+            error = L"storage";
         } else {
+            if (!remote.signaling_url.empty() && cfg.wireless_pairing_key.empty()) error = L"pairing";
             cfg.webrtc = std::move(remote);
             engine_.UpdateConfig(cfg);
         }

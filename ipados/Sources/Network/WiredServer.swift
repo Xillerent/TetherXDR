@@ -63,6 +63,7 @@ final class WiredStreamServer {
     var onAudioPacket: ((TxdrAudioMeta, Data) -> Void)?
     var onAudioStopped: (() -> Void)?
     var onDisplayState: ((TxdrDisplayPowerState) -> Void)?
+    var onDesktopCaptureState: ((TxdrDesktopCaptureState) -> Void)?
     var onDisplayTargets: (([TxdrDisplayTarget]) -> Void)?
     var onDisplayTargetStatus: ((TxdrDisplayTargetStatus) -> Void)?
     var onVideoSourceChanged: (() -> Void)?
@@ -913,6 +914,8 @@ final class WiredStreamServer {
             if payload.count >= 1, let state = TxdrDisplayPowerState(rawValue: payload[payload.startIndex]) {
                 onDisplayState?(state)
             }
+        case .desktopCapturePaused:
+            if let state = TxdrDesktopCaptureState(payload: payload) { onDesktopCaptureState?(state) }
 
         default:
             break

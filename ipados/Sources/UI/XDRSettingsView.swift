@@ -17,6 +17,7 @@ struct XDRSettingsValues: Equatable {
     var customGestureBindings: CustomGestureBindings
     var virtualKeyboardLayout: VirtualKeyboardLayout
     var gameControlsEnabled: Bool
+    var gameTouchClickEnabled: Bool
     var gameProfiles: GameMappingProfiles
     var wiredPortSettings: WiredPortSettings
 }
@@ -153,37 +154,7 @@ struct XDRSettingsView: View {
                               "Hold Ctrl before drawing a mask in ZBrush. Mask strokes use mouse compatibility input."))
                 }
 
-                Section {
-                    NavigationLink {
-                        VirtualKeyboardSettingsView(
-                            layout: $values.virtualKeyboardLayout, chinese: chinese,
-                            editButton: { id in
-                                onAction(.editKeyboardButton(id, { revised in values.virtualKeyboardLayout = revised }))
-                            }, arrangeButtons: { onAction(.editKeyboardPosition) }
-                        )
-                    } label: {
-                        mappingRow(text("虚拟键盘映射", "Virtual Keyboard Mapping"), icon: "keyboard",
-                                   enabled: values.virtualKeyboardLayout.isEnabled, blocked: values.gameControlsEnabled)
-                    }
-                    .disabled(values.gameControlsEnabled)
-                    NavigationLink {
-                        GameMappingSettingsView(profiles: $values.gameProfiles, isEnabled: $values.gameControlsEnabled,
-                                                chinese: chinese, mouseNeedsHostUpdate: mouseNeedsHostUpdate,
-                                                arrange: { onAction(.editGamePosition) })
-                    } label: {
-                        mappingRow(text("游戏按键映射", "Game Control Mapping"), icon: "gamecontroller",
-                                   enabled: values.gameControlsEnabled, blocked: values.virtualKeyboardLayout.isEnabled)
-                    }
-                    .disabled(values.virtualKeyboardLayout.isEnabled)
-                } footer: {
-                    if values.gameControlsEnabled || values.virtualKeyboardLayout.isEnabled {
-                        Text(text("两种映射不能同时启用。进入已开启的一项并关闭后，即可切换。",
-                                  "Only one mapping mode can be enabled. Turn off the active mode to switch."))
-                    }
-                    if keyboardNeedsHostUpdate {
-                        Text(text("请更新并连接支持虚拟键盘的 Windows 主机。", "Update your Windows host to use the virtual keyboard."))
-                    }
-                }
+                mappingSettings
 
                 Section {
                     option("低延迟音频（48 kHz PCM）", "Low-Latency Audio (48 kHz PCM)",
@@ -260,21 +231,70 @@ struct XDRSettingsView: View {
         .onChange(of: values) { _, latest in onChange(latest) }
     }
 
-    private func mappingRow(_ title: String, icon: String, enabled: Bool, blocked: Bool) -> some View {
+    private func mappingRow(_ title: String, icon: String) -> some View {
         HStack {
             Label(title, systemImage: icon)
-            Spacer()
-            if enabled {
-                Text(text("已开启", "On")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            }
         }
-        .foregroundStyle(blocked ? Color.secondary : Color.primary)
-        .opacity(blocked ? 0.55 : 1)
+        .foregroundStyle(Color.primary)
     }
 
     private var zBrushPressure: Binding<Double> {
         Binding(get: { Double(values.zBrushPressurePercent) },
                 set: { values.zBrushPressurePercent = Int($0.rounded()) })
+    }
+
+    var mappingSettings: some View {
+        Section {
+            Toggle(isOn: virtualKeyboardEnabled) {
+                Text(text("虚拟键盘映射", "Virtual Keyboard Mapping"))
+            }
+            .disabled(values.gameControlsEnabled)
+            NavigationLink {
+                VirtualKeyboardSettingsView(
+                    layout: $values.virtualKeyboardLayout, chinese: chinese,
+                    editButton: { id in
+                        onAction(.editKeyboardButton(id, { revised in values.virtualKeyboardLayout = revised }))
+                    }, arrangeButtons: { onAction(.editKeyboardPosition) }
+                )
+            } label: {
+                mappingRow(text("自定义虚拟键盘映射信息", "Customize Virtual Keyboard Mapping"), icon: "keyboard")
+            }
+            Toggle(isOn: gameControlsEnabled) {
+                Text(text("游戏按键映射", "Game Control Mapping"))
+            }
+            .disabled(values.virtualKeyboardLayout.isEnabled)
+            NavigationLink {
+                GameMappingSettingsView(profiles: $values.gameProfiles, isEnabled: $values.gameControlsEnabled,
+                                        touchClickEnabled: $values.gameTouchClickEnabled,
+                                        chinese: chinese, mouseNeedsHostUpdate: mouseNeedsHostUpdate,
+                                        arrange: { onAction(.editGamePosition) })
+            } label: {
+                mappingRow(text("自定义游戏按键映射", "Customize Game Control Mapping"), icon: "gamecontroller")
+            }
+        } footer: {
+            if values.gameControlsEnabled || values.virtualKeyboardLayout.isEnabled {
+                Text(text("两种映射不能同时启用。进入已开启的一项并关闭后，即可切换。",
+                          "Only one mapping mode can be enabled. Turn off the active mode to switch."))
+            }
+            if keyboardNeedsHostUpdate {
+                Text(text("请更新并连接支持虚拟键盘的 Windows 主机。", "Update your Windows host to use the virtual keyboard."))
+            }
+        }
+    }
+
+    private var virtualKeyboardEnabled: Binding<Bool> {
+        Binding(get: { values.virtualKeyboardLayout.isEnabled }, set: { enabled in
+            guard !enabled || !values.gameControlsEnabled else { return }
+            values.virtualKeyboardLayout.isEnabled = enabled
+        })
+    }
+
+    private var gameControlsEnabled: Binding<Bool> {
+        Binding(get: { values.gameControlsEnabled }, set: { enabled in
+            guard !enabled || !values.virtualKeyboardLayout.isEnabled else { return }
+            if enabled && !values.gameControlsEnabled { values.gameTouchClickEnabled = true }
+            values.gameControlsEnabled = enabled
+        })
     }
 
     private func gestureEnabled(_ gesture: CustomGestureID) -> Binding<Bool> {

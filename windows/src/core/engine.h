@@ -108,6 +108,7 @@ private:
     std::atomic<bool> reconfig_requested_{false};
     std::atomic<bool> idr_requested_{false};
     std::atomic<bool> suspended_or_locked_{false};
+    std::atomic<bool> desktop_input_paused_{false};
     std::atomic<bool> streaming_active_{false};
     std::atomic<bool> input_target_ready_{false};
     std::atomic<bool> display_topology_changed_{false};

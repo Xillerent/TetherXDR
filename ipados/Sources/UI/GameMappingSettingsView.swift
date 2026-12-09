@@ -3,6 +3,7 @@ import SwiftUI
 struct GameMappingSettingsView: View {
     @Binding var profiles: GameMappingProfiles
     @Binding var isEnabled: Bool
+    @Binding var touchClickEnabled: Bool
     let chinese: Bool
     let mouseNeedsHostUpdate: Bool
     let arrange: () -> Void
@@ -38,10 +39,10 @@ struct GameMappingSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle(chinese ? "启用游戏按键映射" : "Enable Game Controls", isOn: $isEnabled)
+                Toggle(chinese ? "触控点击" : "Touch Click", isOn: $touchClickEnabled)
             } footer: {
-                Text(chinese ? "游戏按键映射和虚拟键盘映射不能同时开启。关闭当前模式后，即可切换。" :
-                     "Game controls and the virtual keyboard are mutually exclusive. Turn the active mode off before switching.")
+                Text(chinese ? "开启时，静止轻触可在游戏中单击；拖动只移动指针，不会按住鼠标左键。关闭后仍会移动指针，但不会发送屏幕触控单击。需使用支持鼠标输入的 Windows 主机。" :
+                     "When on, a stationary finger or Apple Pencil tap clicks in games. Dragging moves the pointer without holding the left mouse button. When off, contacts still move the pointer but never click. Requires a Windows host with mouse input support.")
                 if mouseNeedsHostUpdate {
                     Text(chinese ? "请更新 Windows 主机以使用完整的五键鼠标映射。" :
                          "Update the Windows host to use all five mouse mappings.")

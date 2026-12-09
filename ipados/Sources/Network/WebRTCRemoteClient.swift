@@ -44,6 +44,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     var onDisplayTargets: (([TxdrDisplayTarget]) -> Void)?
     var onDisplayTargetStatus: ((TxdrDisplayTargetStatus) -> Void)?
     var onDisplayState: ((TxdrDisplayPowerState) -> Void)?
+    var onDesktopCaptureState: ((TxdrDesktopCaptureState) -> Void)?
     var onLinkDiagnostics: ((TxdrLinkDiagnostics) -> Void)?
     var onDisconnectAck: ((Bool) -> Void)?
 
@@ -556,6 +557,8 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             if supportsDisplayTargets, let status = TxdrDisplayTargetStatus(data: payload) { onDisplayTargetStatus?(status) }
         case .displayState:
             if let first = payload.first, let state = TxdrDisplayPowerState(rawValue: first) { onDisplayState?(state) }
+        case .desktopCapturePaused:
+            if let state = TxdrDesktopCaptureState(payload: payload) { onDesktopCaptureState?(state) }
         case .linkDiagnostics:
             if let diagnostics = TxdrLinkDiagnostics(data: payload) { onLinkDiagnostics?(diagnostics) }
         case .inputTextResult:

@@ -5,6 +5,54 @@ import CoreFoundation
 
 @MainActor
 final class PencilCursorRenderingTests: XCTestCase {
+    func testPencilLiftUsesFreshHoverAndStableLeavePosition() async throws {
+        let surface = DisplayMetalTouchView(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        var events: [TxdrPenEvent] = []
+        surface.onPenEvent = { events.append($0) }
+        surface.setInputCaptureEnabled(true)
+
+        func hover(_ state: UIGestureRecognizer.State, _ point: CGPoint) {
+            surface.processPencilHover(state: state, point: point, altitude: .pi / 2,
+                                       azimuth: .zero, roll: 0, height: 0.2)
+        }
+        func contact(_ state: UInt16, x: Float) {
+            surface.sendPencilContact(TxdrPenEvent(normX: x, normY: 0.6, pressure: 0,
+                tiltXDeg: 0, tiltYDeg: 0, rollDeg: 0, hoverZ: 0, state: state, buttons: 0, actionCode: 0))
+        }
+
+        hover(.began, CGPoint(x: 20, y: 30))
+        contact(1, x: 0.4)
+        contact(3, x: 0.8)
+        XCTAssertEqual(events.map(\.state), [0, 1, 3])
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(events.map(\.state), [0, 1, 3, 5])
+        XCTAssertEqual(events.last?.normX, 0.8, "Without fresh hover, leave at the stroke endpoint")
+        XCTAssertEqual(events.last?.normY, 0.6)
+
+        contact(1, x: 0.4)
+        contact(3, x: 0.8)
+        hover(.changed, CGPoint(x: 140, y: 130))
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(Array(events.suffix(3)).map(\.state), [1, 3, 0])
+        hover(.ended, .zero)
+        XCTAssertEqual(events.last?.state, 5)
+        XCTAssertEqual(events.last?.normX, 0.7, "Ended recognizer coordinates must not move the cursor")
+        XCTAssertEqual(events.last?.normY, 0.65)
+
+        contact(1, x: 0.4)
+        contact(3, x: 0.8)
+        surface.setInputCaptureEnabled(false)
+        XCTAssertEqual(events.last?.state, 5)
+        let resetCount = events.count
+        surface.setInputCaptureEnabled(true)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(events.count, resetCount, "Recovery clears both cached hover and delayed leave")
+        hover(.began, CGPoint(x: 100, y: 150))
+        XCTAssertEqual(events.last?.state, 0)
+        XCTAssertEqual(events.last?.normX, 0.5)
+        XCTAssertEqual(events.last?.normY, 0.75)
+    }
+
     func testDisplayControllerPencilCursorSettingsAndRecovery() throws {
         let scene = try XCTUnwrap(
             UIApplication.shared.connectedScenes

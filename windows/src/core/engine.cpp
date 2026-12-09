@@ -693,9 +693,10 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     case PacketType::InputReset:
         if (payload.empty()) {
             capture_.ClearRemoteMouseActivity();
-            input_.RecreateDevices();
+            const bool ready = input_.RecreateDevices();
             ReleaseVirtualKeyboard();
-            TXDR_LOG_INFO("Reset Windows pen and touch devices at iPad request.");
+            if (ready) TXDR_LOG_INFO("Reset Windows pen and touch devices at iPad request.");
+            else TXDR_LOG_WARN("iPad input reset did not reinitialize both Windows pointer devices.");
         }
         break;
 

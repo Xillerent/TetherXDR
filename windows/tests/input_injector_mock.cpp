@@ -251,15 +251,36 @@ int main() {
     auto flags = mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags;
     check((flags & (POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE)) == (POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE), "pen hover is in range update");
     auto callCount = mock::calls.size();
+    const auto hoverPosition = mock::calls.back().points[0].penInfo.pointerInfo.ptPixelLocation;
+    auto gesture = pen;
+    gesture.norm_x = -1.0f; gesture.norm_y = -1.0f; gesture.buttons = kPenFlagDoubleTap;
+    injector.InjectPenEvent(gesture);
+    check(mock::calls.size() == callCount, "an unmapped Pencil gesture never moves the pen to the display origin");
     pen.state = static_cast<uint16_t>(PenEventState::Move);
     injector.InjectPenEvent(pen);
     check(mock::calls.size() == callCount, "hover-only pen move cannot become a contact stroke");
     pen.state = static_cast<uint16_t>(PenEventState::Leave);
+    pen.norm_x = 0; pen.norm_y = 1;
     injector.InjectPenEvent(pen);
     check((mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags & POINTER_FLAG_INRANGE) == 0, "pen leave exits range");
+    const auto leavePosition = mock::calls.back().points[0].penInfo.pointerInfo.ptPixelLocation;
+    check(leavePosition.x == hoverPosition.x && leavePosition.y == hoverPosition.y,
+          "pen leave uses last in-range position even if an old client supplies edge coordinates");
     callCount = mock::calls.size();
     injector.InjectPenEvent(pen);
     check(mock::calls.size() == callCount, "duplicate leave outside range ignored");
+    pen.norm_x = .25f; pen.norm_y = .75f;
+
+    pen.state = static_cast<uint16_t>(PenEventState::Hover);
+    injector.InjectPenEvent(pen);
+    const auto penBeforeReset = mock::calls.back().device;
+    check(injector.RecreateDevices(), "manual recovery reinitializes pen and touch");
+    injector.InjectPenEvent(pen);
+    check(mock::calls.back().device != penBeforeReset &&
+          (mock::calls.back().points[0].penInfo.pointerInfo.pointerFlags & POINTER_FLAG_NEW) != 0,
+          "first hover after manual recovery starts a new Windows Ink pointer");
+    pen.state = static_cast<uint16_t>(PenEventState::Leave);
+    injector.InjectPenEvent(pen);
 
     // A failed Down is not committed locally: the retry must still be a new
     // Down, and only its successful API call can start later Move events.

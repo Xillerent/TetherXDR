@@ -2,6 +2,11 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v0.1.0-alpha.54 · Build 56 · 2026-12-09
+
+- Apple Pencil 抬笔后等待新的悬浮事件。收不到悬浮时，在最后一个有效位置结束笔指针，避免跳到旧位置或屏幕边缘。
+- iPad 的 XDR 菜单和 Apple Pencil 设置可「重置笔光标与触控」。重置重新启用本地悬浮识别并重建 Windows 笔和触控设备，视频保持连接。
+
 ## v0.1.0-alpha.53 · Build 55 · 2026-12-09
 
 - 修正 Windows「连接概览」卡片的闪烁。保留主题和 Acrylic，避免定时状态刷新重复重绘卡片，页面切换时卡片背景保持稳定。

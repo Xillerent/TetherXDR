@@ -292,6 +292,8 @@ void InputInjector::ResetActivePointers() {
     }
     pen_in_contact_ = false;
     pen_in_range_ = false;
+    pen_recovery_contact_pending_ = false;
+    last_pen_info_ = {};
 
     if (touch_device_ && !active_touch_pointers_.empty()) {
         std::vector<POINTER_TYPE_INFO> cancel;
@@ -317,7 +319,7 @@ void InputInjector::ResetActivePointers() {
     zbrush_mask_mode_enabled_ = false;
 }
 
-void InputInjector::RecreateDevices() {
+bool InputInjector::RecreateDevices() {
     std::lock_guard<std::mutex> lk(state_mu_);
     ReleaseMouseButtons();
     CancelZBrushMaskStroke();
@@ -325,10 +327,11 @@ void InputInjector::RecreateDevices() {
     if (zbrush_cleanup_pending_) {
         TXDR_LOG_WARN("Deferring PT_PEN recreation until ZBrush mouse/Control cleanup succeeds.");
         RecoverTouchDevice();
-        return;
+        return false;
     }
     RecoverPenDevice();
     RecoverTouchDevice();
+    return pen_device_ && touch_device_;
 }
 
 // Destroying a synthetic device discards its OS-side pointer lifecycle. Rebuild
@@ -449,8 +452,10 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
             cy = target_rect_.top + static_cast<LONG>(ev.norm_y * (target_rect_.bottom - target_rect_.top));
         }
         ExecuteCustomPenAction(static_cast<PenActionCode>(ev.action_code), cx, cy);
-        if (ev.norm_x < 0.0f) return;
     }
+    // Squeeze and double-tap carry sentinel coordinates even when mapped to
+    // None. They must not place a hovering pen at the display origin.
+    if (ev.norm_x < 0.0f || ev.norm_y < 0.0f) return;
 
     if (!pen_device_) pen_device_ = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
     if (!pen_device_) return;
@@ -627,6 +632,9 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
     }
     if (newPointer) flags |= POINTER_FLAG_NEW;
     pen.pointerInfo.pointerFlags = flags;
+    if (state == PenEventState::Leave || state == PenEventState::Cancel) {
+        pen.pointerInfo.ptPixelLocation = last_pen_info_.penInfo.pointerInfo.ptPixelLocation;
+    }
 
     pen.penFlags = PEN_FLAG_NONE;
     if (ev.buttons & kPenFlagEraser) {
@@ -654,7 +662,8 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
             std::ostringstream detail;
             detail << "InjectSyntheticPointerInput(PT_PEN) failed err=" << error
                    << " state=" << static_cast<unsigned>(state) << " flags=0x" << std::hex << flags << std::dec
-                   << " xy=" << position.x << "," << position.y << " pressure=" << pen.pressure
+                   << " xy=" << pen.pointerInfo.ptPixelLocation.x << "," << pen.pointerInfo.ptPixelLocation.y
+                   << " pressure=" << pen.pressure
                    << " contact=" << pen_in_contact_ << " range=" << pen_in_range_;
             TXDR_LOG_WARN(detail.str());
         }

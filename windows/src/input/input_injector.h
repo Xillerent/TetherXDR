@@ -30,7 +30,7 @@ public:
     bool IsPenDeviceReady() const { return pen_device_ != nullptr; }
     bool IsTouchDeviceReady() const { return touch_device_ != nullptr; }
     void ResetActivePointers();
-    void RecreateDevices();
+    bool RecreateDevices();
 
 private:
     HWND ForegroundZBrushWindow() const;

@@ -23,13 +23,14 @@ struct XDRSettingsValues: Equatable {
 
 struct XDRSettingsView: View {
     enum Action {
-        case editHudPosition, editKeyboardPosition, editGamePosition, requestKeyframe, switchLanguage, close
+        case editHudPosition, editKeyboardPosition, editGamePosition, requestKeyframe, resetPencil, switchLanguage, close
         case editKeyboardButton(UUID?, (VirtualKeyboardLayout) -> Void)
     }
 
     let chinese: Bool
     let keyboardNeedsHostUpdate: Bool
     let mouseNeedsHostUpdate: Bool
+    let canResetPencil: Bool
     @State var values: XDRSettingsValues
     @State private var globalPencilPressurePercent = GlobalPencilPressureSettings.load()
     @State private var wiredPortDraft = ""
@@ -81,6 +82,9 @@ struct XDRSettingsView: View {
                     } label: {
                         Label(text("高级光标设置", "Advanced Cursor Settings"), systemImage: "cursorarrow")
                     }
+                    rowButton("重置笔光标与触控", "Reset Pencil Cursor and Touch",
+                              icon: "arrow.counterclockwise", action: .resetPencil)
+                        .disabled(!canResetPencil)
                     VStack(alignment: .leading, spacing: 12) {
                         LabeledContent(text("ZBrush 笔压强度", "ZBrush Pressure")) {
                             Text((Double(values.zBrushPressurePercent) / 100)
@@ -101,6 +105,8 @@ struct XDRSettingsView: View {
                 } footer: {
                     Text(text("应用于 Windows 版 ZBrush 的普通笔画。100% 为原始笔压。",
                               "Applies to regular strokes in ZBrush for Windows. 100% keeps the original pressure."))
+                    Text(text("悬浮消失或光标跳点时可重置，视频保持连接。",
+                              "Reset if hover disappears or the cursor jumps. Video stays connected."))
                 }
 
                 GlobalPencilPressureSettingsView(percent: $globalPencilPressurePercent, chinese: chinese)

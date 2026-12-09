@@ -824,6 +824,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func resetInputForwarding() {
+        guard telemetry.connected, !manuallyDisconnected else { return }
+        keyboardOverlay.releaseAll()
+        gameControlsOverlay.releaseAll()
         metalTouchView.setInputCaptureEnabled(false)
         sendInputReset()
         updateInputForwarding()
@@ -882,6 +885,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let form = XDRSettingsView(chinese: isChinese,
                                    keyboardNeedsHostUpdate: telemetry.connected && !hostSupportsVirtualKeyboard,
                                    mouseNeedsHostUpdate: telemetry.connected && !hostSupportsMouseSideButtons,
+                                   canResetPencil: telemetry.connected && !manuallyDisconnected,
                                    values: values, onChange: { [weak self] latest in
             self?.applySettings(latest)
         }, onAction: { [weak self] action in
@@ -897,6 +901,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.showKeyboardButtonEditor(id, updateSettings: updateSettings)
             case .requestKeyframe:
                 self.sendKeyframeRequest()
+            case .resetPencil:
+                self.dismiss(animated: true) { [weak self] in self?.resetInputForwarding() }
             case .switchLanguage:
                 self.isChinese.toggle()
                 UserDefaults.standard.set(self.isChinese, forKey: "TetherXDR.isChinese")
@@ -1064,7 +1070,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             icon: "speedometer", enabled: connectionPreferences.webRTC) { [weak self] in
                 self?.setWebRTCLowLatencyMode(!(self?.webRTCLowLatencyMode ?? false))
             }
-        let recoverInput = Item(title: isChinese ? "恢复笔和触控" : "Recover Pen and Touch", icon: "pencil") { [weak self] in
+        let recoverInput = Item(title: isChinese ? "重置笔光标与触控" : "Reset Pencil Cursor and Touch", icon: "pencil",
+                                enabled: telemetry.connected && !manuallyDisconnected) { [weak self] in
             self?.resetInputForwarding()
         }
         let nativeKeyboard = Item(title: isChinese ? "唤起设备键盘" : "Show Device Keyboard", icon: "keyboard",

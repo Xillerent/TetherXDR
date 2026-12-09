@@ -40,6 +40,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     private var physicalMouseMask: UInt8 = 0
     private var activePencilTouch: ObjectIdentifier?
     private var pendingHover: TxdrPenEvent?
+    private var pendingPencilLeave: DispatchWorkItem?
 
     private var activeFingerMap: [ObjectIdentifier: UInt32] = [:]
     private var activeFingerPoints: [UInt32: TxdrTouchPoint] = [:]
@@ -75,6 +76,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
         // Apple Pencil Pro Hover (altitude, azimuth, rollAngle, zOffset)
         pencilHover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        pencilHover.isEnabled = inputCaptureEnabled
         addGestureRecognizer(pencilHover)
         mouseHover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
         mouseHover.cancelsTouchesInView = false
@@ -106,24 +108,18 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     func setInputCaptureEnabled(_ enabled: Bool) {
         guard inputCaptureEnabled != enabled else { return }
         inputCaptureEnabled = enabled
-        if enabled {
-            // UIKit may still be tracking a hover from before a display source change.
-            if pencilHover.state == .began || pencilHover.state == .changed {
-                handleHover(pencilHover)
-            }
-        } else {
+        pencilHover.isEnabled = enabled
+        if !enabled {
             releaseMouseButtons()
             pencilCursorOverlay.reset()
             activePencilTouch = nil
             pendingHover = nil
+            cancelPendingPencilLeave()
             discardQueuedPressure()
             if forwardedPenInContact {
                 cancelForwardedPencil()
-            } else if let lastPenEvent, lastPenEvent.state == 0 || lastPenEvent.state == 3 {
-                var leave = lastPenEvent
-                leave.state = 5 // Leave
-                leave.pressure = 0
-                onPenEvent?(leave)
+            } else {
+                finishPencilRange()
             }
             let cancelledPoints = activeFingerPoints.values.map { point -> TxdrTouchPoint in
                 var cancelled = point
@@ -215,17 +211,20 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
     // MARK: - Apple Pencil Pro Hover
     @objc private func handleHover(_ recognizer: UIHoverGestureRecognizer) {
+        processPencilHover(state: recognizer.state, point: recognizer.location(in: self),
+                           altitude: recognizer.altitudeAngle, azimuth: recognizer.azimuthUnitVector(in: self),
+                           roll: recognizer.rollAngle, height: recognizer.zOffset)
+    }
+
+    func processPencilHover(state: UIGestureRecognizer.State, point: CGPoint,
+                            altitude: CGFloat, azimuth: CGVector, roll: CGFloat, height: CGFloat) {
         // UIKit can deliver a hover transition at the same time as a contact.
         // The touch stream owns the stroke until its actual end/cancel.
         guard inputCaptureEnabled, activePencilTouch == nil else { return }
-        let loc = recognizer.location(in: self)
-        let hovering = updatePencilHoverCursor(state: recognizer.state, point: loc)
-        let norm = normalize(point: loc)
-        let alt = Float(recognizer.altitudeAngle)
-        let azVec = recognizer.azimuthUnitVector(in: self)
-        let (tiltX, tiltY) = computeTiltDegrees(altitude: alt, azVec: azVec)
-        let rollDeg = normalizedDegrees(Float(recognizer.rollAngle) * 180.0 / .pi)
-        let zVal = Float(recognizer.zOffset)
+        let hovering = updatePencilHoverCursor(state: state, point: point)
+        let norm = normalize(point: point)
+        let (tiltX, tiltY) = computeTiltDegrees(altitude: Float(altitude), azVec: azimuth)
+        let rollDeg = normalizedDegrees(Float(roll) * 180.0 / .pi)
 
         let ev = TxdrPenEvent(
             normX: norm.x,
@@ -234,7 +233,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             tiltXDeg: tiltX,
             tiltYDeg: tiltY,
             rollDeg: rollDeg,
-            hoverZ: zVal,
+            hoverZ: Float(height),
             state: hovering ? 0 : 5,
             buttons: isEraserToggled ? (1 << 1) : 0,
             actionCode: 0,
@@ -260,8 +259,41 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     private func forwardPendingHover() {
         guard pressureBuffer.isEmpty, activePencilTouch == nil, let event = pendingHover else { return }
         pendingHover = nil
+        cancelPendingPencilLeave()
+        if event.state == 5 {
+            finishPencilRange()
+            return
+        }
         lastPenEvent = event
         onPenEvent?(event)
+    }
+
+    private func cancelPendingPencilLeave() {
+        pendingPencilLeave?.cancel()
+        pendingPencilLeave = nil
+    }
+
+    private func finishPencilRange() {
+        guard var event = lastPenEvent, event.state == 0 || event.state == 3 else { return }
+        // An ended hover recognizer can report a default or out-of-bounds location.
+        // Leave where the last hover or stroke was actually sent.
+        event.state = 5
+        event.pressure = 0
+        lastPenEvent = event
+        onPenEvent?(event)
+    }
+
+    private func waitForHoverAfterLift() {
+        cancelPendingPencilLeave()
+        let leave = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingPencilLeave = nil
+            self.finishPencilRange()
+        }
+        pendingPencilLeave = leave
+        // UIKit delivers contact and hover separately. Give a fresh hover time
+        // to arrive, without reading the recognizer's cached location after Up.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(75), execute: leave)
     }
 
     // MARK: - Apple Pencil Pro Squeeze & Double-Tap
@@ -339,12 +371,13 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         }
     }
 
-    private func sendPencilContact(_ event: TxdrPenEvent) {
+    func sendPencilContact(_ event: TxdrPenEvent) {
         lastPenEvent = event
         forwardedPenInContact = event.state == 1 || event.state == 2
         onPenEvent?(event)
-        if tracePencilPressure && event.state == 3 {
-            logPencilPressure()
+        if event.state == 3 {
+            waitForHoverAfterLift()
+            if tracePencilPressure { logPencilPressure() }
         }
     }
 
@@ -414,6 +447,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
             } else if touch.type == .pencil {
                 let touchID = ObjectIdentifier(touch)
                 if phaseState == 1 {
+                    cancelPendingPencilLeave()
                     pendingHover = nil
                     activePencilTouch = touchID
                 }
@@ -499,9 +533,6 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                     }
                 }
                 forwardQueuedPressure(now: now)
-                if phaseState == 3 && (pencilHover.state == .began || pencilHover.state == .changed) {
-                    handleHover(pencilHover)
-                }
             } else if touch.type == .direct || touch.type == .indirectPointer {
                 // Palm rejection while pencil is active or within 250ms grace window
                 // A missing hover leave must not block direct touches indefinitely.

@@ -5,18 +5,70 @@ import XCTest
 
 @MainActor
 final class GameControlsRenderingTests: XCTestCase {
-    func testGameTouchMovementChangesTapEligibility() {
-        var contact = DisplayMetalTouchView.GameTouchGesture(origin: .zero)
-        contact.observe(CGPoint(x: 2, y: 2))
-        XCTAssertFalse(contact.hasDragged)
-        contact.observe(CGPoint(x: 12, y: 0))
-        XCTAssertTrue(contact.hasDragged)
-        contact.observe(.zero)
-        XCTAssertTrue(contact.hasDragged)
+    func testGameTouchWithClicksOffIgnoresTapsAndOnlySendsRelativeDrag() {
+        let surface = DisplayMetalTouchView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        surface.setInputCaptureEnabled(true)
+        surface.setMouseInputEnabled(true)
+        surface.gameMappingTouchEnabled = true
+        surface.gameRelativeMouseEnabled = true
+        let finger = NSObject()
+        let otherFinger = NSObject()
+        let owner = ObjectIdentifier(finger)
+        var mouse: [TxdrMouseEvent] = []
+        var deltas: [TxdrMouseDelta] = []
+        surface.onMouseEvent = { mouse.append($0) }
+        surface.onMouseRelative = { deltas.append($0) }
 
-        var releasedWithoutMove = DisplayMetalTouchView.GameTouchGesture(origin: .zero)
-        releasedWithoutMove.observe(CGPoint(x: 30, y: 30))
-        XCTAssertTrue(releasedWithoutMove.hasDragged)
+        for tap in [CGPoint(x: 100, y: 500), CGPoint(x: 700, y: 50)] {
+            surface.handleGameTouch(owner, at: tap, phase: 1)
+            surface.handleGameTouch(owner, at: CGPoint(x: tap.x + 2, y: tap.y + 2), phase: 3)
+        }
+        XCTAssertTrue(mouse.isEmpty)
+        XCTAssertTrue(deltas.isEmpty)
+
+        surface.handleGameTouch(owner, at: CGPoint(x: 500, y: 350), phase: 1)
+        surface.handleGameTouch(ObjectIdentifier(otherFinger), at: .zero, phase: 1)
+        surface.handleGameTouch(ObjectIdentifier(otherFinger), at: CGPoint(x: 700, y: 50), phase: 2)
+        surface.handleGameTouch(owner, at: CGPoint(x: 503, y: 350), phase: 2)
+        XCTAssertTrue(deltas.isEmpty)
+        surface.handleGameTouch(owner, at: CGPoint(x: 514, y: 350), phase: 2)
+        surface.handleGameTouch(owner, at: CGPoint(x: 518, y: 332), phase: 2)
+        surface.handleGameTouch(owner, at: CGPoint(x: 518, y: 332), phase: 3)
+        XCTAssertEqual(deltas, [TxdrMouseDelta(dx: 14, dy: 0), TxdrMouseDelta(dx: 4, dy: -18)])
+        XCTAssertTrue(mouse.isEmpty)
+    }
+
+    func testGameTouchWithClicksOnClicksOnlyOnTapRelease() {
+        let surface = DisplayMetalTouchView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        surface.setInputCaptureEnabled(true)
+        surface.setMouseInputEnabled(true)
+        surface.gameMappingTouchEnabled = true
+        surface.gameRelativeMouseEnabled = true
+        surface.gameTouchClickEnabled = true
+        let finger = NSObject()
+        let owner = ObjectIdentifier(finger)
+        var mouse: [TxdrMouseEvent] = []
+        var deltas: [TxdrMouseDelta] = []
+        surface.onMouseEvent = { mouse.append($0) }
+        surface.onMouseRelative = { deltas.append($0) }
+
+        let tap = CGPoint(x: 200, y: 300)
+        surface.handleGameTouch(owner, at: tap, phase: 1)
+        XCTAssertTrue(mouse.isEmpty)
+        surface.handleGameTouch(owner, at: tap, phase: 3)
+        XCTAssertEqual(mouse.map(\.buttons), [1, 0])
+        XCTAssertEqual(mouse.first?.x, 0.25)
+        XCTAssertTrue(mouse.last?.x.isNaN == true)
+        XCTAssertTrue(deltas.isEmpty)
+        mouse.removeAll()
+
+        surface.handleGameTouch(owner, at: tap, phase: 1)
+        surface.handleGameTouch(owner, at: CGPoint(x: 200, y: 330), phase: 3)
+        XCTAssertEqual(deltas, [TxdrMouseDelta(dx: 0, dy: 30)])
+        surface.handleGameTouch(owner, at: tap, phase: 1)
+        surface.handleGameTouch(owner, at: CGPoint(x: 770, y: 565), phase: 4)
+        XCTAssertEqual(deltas.count, 1)
+        XCTAssertTrue(mouse.isEmpty)
     }
 
     func testMappingSettingsAndTouchClickRendering() throws {

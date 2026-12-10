@@ -49,6 +49,7 @@ enum TxdrPacketType: UInt16 {
     case inputText = 0x0038
     case inputTextResult = 0x0039
     case inputMouse = 0x003A
+    case inputMouseRelative = 0x003B
     case clientStats  = 0x0040
     case setupStatus = 0x0052
     case clientBackground = 0x0053
@@ -212,10 +213,11 @@ struct TxdrHelloAck {
     var supportsMouseButtonOnly: Bool
     var supportsPCMAudioPreference: Bool
     var supportsMouseSideButtons: Bool
+    var supportsMouseRelative: Bool
     var targetBitrateKbps: UInt32
     var hostTimeUs: UInt64
 
-    init?(data: Data) {
+    init?(data: Data, headerFlags: UInt32 = 0) {
         guard data.count >= TxdrProtocol.helloAckSize else { return nil }
         self.streamWidth = data.readLE(UInt16.self, at: 0)
         self.streamHeight = data.readLE(UInt16.self, at: 2)
@@ -234,6 +236,7 @@ struct TxdrHelloAck {
         self.supportsMouseButtonOnly = features & 32 != 0
         self.supportsPCMAudioPreference = features & 64 != 0
         self.supportsMouseSideButtons = features & 128 != 0
+        self.supportsMouseRelative = headerFlags & 1 != 0
         self.targetBitrateKbps = data.readLE(UInt32.self, at: 12)
         self.hostTimeUs = data.readLE(UInt64.self, at: 16)
     }
@@ -432,6 +435,18 @@ struct TxdrMouseEvent: Equatable {
         data.appendLE(x.bitPattern)
         data.appendLE(y.bitPattern)
         data.append(buttons)
+        return data
+    }
+}
+
+struct TxdrMouseDelta: Equatable {
+    let dx: Int16
+    let dy: Int16
+
+    func encode() -> Data {
+        var data = Data(capacity: 4)
+        data.appendLE(dx)
+        data.appendLE(dy)
         return data
     }
 }

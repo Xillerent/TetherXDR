@@ -471,7 +471,8 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         return;
     }
     const bool isInput = type == PacketType::InputPen || type == PacketType::InputTouch ||
-                         type == PacketType::InputReset || type == PacketType::InputMouse;
+                         type == PacketType::InputReset || type == PacketType::InputMouse ||
+                         type == PacketType::InputMouseRelative;
     if (isInput) {
         if (!input_target_ready_.load() || !transport_.IsConnected() ||
             suspended_or_locked_.load() || desktop_input_paused_.load()) return;
@@ -731,6 +732,16 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
                 capture_.NotifyRemoteMouseActivity();
                 input_.InjectMouseEvent(event);
             }
+        }
+        break;
+    }
+
+    case PacketType::InputMouseRelative: {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        if (config_.touch_input_enabled && payload.size() == sizeof(MouseRelativePayload)) {
+            MouseRelativePayload movement{};
+            std::memcpy(&movement, payload.data(), sizeof(movement));
+            if (input_.InjectMouseRelative(movement)) capture_.NotifyRemoteMouseActivity();
         }
         break;
     }
@@ -1561,7 +1572,7 @@ void TetherEngine::MainLoop() {
             ack.reserved0 |= kHelloAckFlagMouse | kHelloAckFlagMouseButtonOnly | kHelloAckFlagMouseSideButtons;
             if (!transport_.IsWebRtc()) ack.reserved0 |= kHelloAckFlagPcmPreference;
             const auto currentDisplay = SnapshotDisplayStatus(displayRequestId);
-            if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack))) {
+            if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack), kHelloAckHeaderFlagMouseRelative)) {
                 transport_.Disconnect();
                 HandleClientDisconnected();
                 continue;

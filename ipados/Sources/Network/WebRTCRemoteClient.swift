@@ -197,6 +197,12 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         if send(type: .inputMouse, payload: event.encode()) { sentMouseButtons = event.buttons }
     }
     func requestDisplayTargets() { send(type: .displayTargetsRequest, payload: Data()) }
+    func sendMouseRelative(_ movement: TxdrMouseDelta) {
+        // Keep live movement bounded when the ordered control channel backs up.
+        // Each event represents only the current step, so recovery never warps the pointer.
+        if hasInputQueueHeadroom { send(type: .inputMouseRelative, payload: movement.encode()) }
+    }
+
     func selectDisplayTarget(_ selection: TxdrDisplaySelection, requestID: UInt32) {
         send(type: .selectDisplayTarget, payload: selection.encode(requestID: requestID))
     }
@@ -536,7 +542,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         guard let type = TxdrPacketType(rawValue: header.type) else { return }
         switch type {
         case .helloAck:
-            guard let ack = TxdrHelloAck(data: payload) else { return }
+            guard let ack = TxdrHelloAck(data: payload, headerFlags: header.flags) else { return }
             helloAcknowledged = true
             if selectedPath == nil {
                 if ack.transportActive == 5 { selectedPath = .direct }

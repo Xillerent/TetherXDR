@@ -141,6 +141,17 @@ void InputInjector::InjectMouseButtons(uint8_t buttons) {
     ApplyMouseButtons(mouse_buttons_, buttons);
 }
 
+bool InputInjector::InjectMouseRelative(const MouseRelativePayload& movement) {
+    if (movement.dx == 0 && movement.dy == 0) return false;
+    std::lock_guard<std::mutex> lock(state_mu_);
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = movement.dx;
+    input.mi.dy = movement.dy;
+    input.mi.dwFlags = MOUSEEVENTF_MOVE;
+    return SendInput(1, &input, sizeof(INPUT)) == 1;
+}
+
 void InputInjector::ReleaseMouseButtons() {
     ApplyMouseButtons(mouse_buttons_, 0);
 }

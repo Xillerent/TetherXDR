@@ -37,6 +37,7 @@ enum class PacketType : uint16_t {
     InputText = 0x0038,
     InputTextResult = 0x0039,
     InputMouse = 0x003A, // Client -> Host normalized absolute position and held mouse buttons
+    InputMouseRelative = 0x003B, // Client -> Host signed relative movement, no button change
 
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
     SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
@@ -104,6 +105,7 @@ static constexpr uint8_t kHelloAckFlagMouse = 1u << 4;
 static constexpr uint8_t kHelloAckFlagMouseButtonOnly = 1u << 5; // InputMouse accepts NaN/NaN coordinates to preserve cursor position
 static constexpr uint8_t kHelloAckFlagPcmPreference = 1u << 6; // Host accepts live audio opt-in. Legacy clients never opt in.
 static constexpr uint8_t kHelloAckFlagMouseSideButtons = 1u << 7;
+static constexpr uint32_t kHelloAckHeaderFlagMouseRelative = 1u << 0;
 static constexpr size_t kMaxDisplayTargets = 32;
 static constexpr size_t kMaxInputTextBytes = 4096;
 static constexpr size_t kVirtualKeyboardKeyCount = 87;
@@ -383,6 +385,12 @@ struct MouseEventPayload {
     uint8_t buttons; // held snapshot: bits 0...4 = left, right, middle, X1, X2
 };
 static_assert(sizeof(MouseEventPayload) == 9);
+
+struct MouseRelativePayload {
+    int16_t dx;
+    int16_t dy;
+};
+static_assert(sizeof(MouseRelativePayload) == 4);
 
 struct TouchPoint {
     uint32_t pointer_id;

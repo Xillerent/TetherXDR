@@ -168,6 +168,15 @@ int main() {
     check(mock::inputCalls.size() == mouseCalls + 1 && mock::inputCalls.back().size() == 1 &&
           (mock::inputCalls.back()[0].mi.dwFlags & MOUSEEVENTF_MOVE) != 0,
           "held mouse movement sends no duplicate button transition");
+    mouseCalls = mock::inputCalls.size();
+    check(injector.InjectMouseRelative({18, -11}) && mock::inputCalls.size() == mouseCalls + 1 &&
+          mock::inputCalls.back().size() == 1 && mock::inputCalls.back()[0].type == INPUT_MOUSE &&
+          mock::inputCalls.back()[0].mi.dwFlags == MOUSEEVENTF_MOVE &&
+          mock::inputCalls.back()[0].mi.dx == 18 && mock::inputCalls.back()[0].mi.dy == -11 &&
+          mock::injectedMouseLeftDown,
+          "relative drag sends signed movement without repositioning or changing held buttons");
+    check(!injector.InjectMouseRelative({0, 0}) && mock::inputCalls.size() == mouseCalls + 1,
+          "stationary relative samples do not inject input");
     mouse.buttons = 3;
     injector.InjectMouseEvent(mouse);
     check(mock::inputCalls.back().size() == 2 &&

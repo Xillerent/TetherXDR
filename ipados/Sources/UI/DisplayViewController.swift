@@ -250,6 +250,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var hostSupportsMouseInput = false
     private var hostSupportsMouseButtonOnly = false
     private var hostSupportsMouseSideButtons = false
+    private var hostSupportsMouseRelative = false
     private var keyboardHostLocked = false
     private var desktopCapturePaused = false
     private var hostInputPaused: Bool { keyboardHostLocked || desktopCapturePaused }
@@ -505,10 +506,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func updateGameControls() {
-        // Older hosts without the mouse input feature keep their established
-        // touch/Ink path; game-mode pointer routing needs mouse transport support.
         metalTouchView.gameTouchClickEnabled = gameControlsEnabled && gameTouchClickEnabled
-        metalTouchView.gameMappingTouchEnabled = gameControlsEnabled && hostSupportsMouseInput
+        metalTouchView.gameMappingTouchEnabled = gameControlsEnabled
+        metalTouchView.gameRelativeMouseEnabled = hostSupportsMouseRelative
         let canSend = gameControlsEnabled && virtualKeyboardSceneActive && hostSupportsVirtualKeyboard &&
             !hostInputPaused && deviceKeyboard.isHidden && pendingDisplayRequest == nil &&
             !waitingForDisplaySnapshot && telemetry.connected && inputCaptureEnabled && !manuallyDisconnected &&
@@ -899,7 +899,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                                        wiredPortSettings: wiredPortSettings)
         let form = XDRSettingsView(chinese: isChinese,
                                    keyboardNeedsHostUpdate: telemetry.connected && !hostSupportsVirtualKeyboard,
-                                   mouseNeedsHostUpdate: telemetry.connected && !hostSupportsMouseSideButtons,
+                                   mouseNeedsHostUpdate: telemetry.connected &&
+                                       (!hostSupportsMouseSideButtons || !hostSupportsMouseRelative),
                                    canResetPencil: telemetry.connected && !manuallyDisconnected,
                                    values: values, onChange: { [weak self] latest in
             self?.applySettings(latest)
@@ -1421,6 +1422,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         hostSupportsMouseInput = false
         hostSupportsMouseButtonOnly = false
         hostSupportsMouseSideButtons = false
+        hostSupportsMouseRelative = false
         keyboardHostLocked = false
         desktopCapturePaused = false
         closeDeviceKeyboard()
@@ -1476,6 +1478,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             if !self.hostSupportsMouseSideButtons { compatibleEvent.buttons &= 0x07 }
             if self.connectionPreferences.webRTC { self.webRTC.sendMouseEvent(compatibleEvent) }
             else { self.server.sendMouseEvent(compatibleEvent) }
+        }
+        metalTouchView.onMouseRelative = { [weak self] movement in
+            guard let self, self.hostSupportsMouseRelative else { return }
+            self.wakeFromOledBlack()
+            if self.connectionPreferences.webRTC { self.webRTC.sendMouseRelative(movement) }
+            else { self.server.sendMouseRelative(movement) }
         }
 
         renderer?.onFramePresented = { [weak self] renderUs, outputFlags, outputWidth, outputHeight in
@@ -1566,6 +1574,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.hostSupportsMouseInput = ack.supportsMouseInput
                 self.hostSupportsMouseButtonOnly = ack.supportsMouseButtonOnly
                 self.hostSupportsMouseSideButtons = ack.supportsMouseSideButtons
+                self.hostSupportsMouseRelative = ack.supportsMouseRelative
                 self.updateInputForwarding()
                 if ack.transportActive >= 3 && ack.streamWidth > 0 && ack.streamHeight > 0 {
                     self.wirelessContentSize = CGSize(width: CGFloat(ack.streamWidth), height: CGFloat(ack.streamHeight))

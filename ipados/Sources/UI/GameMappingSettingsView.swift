@@ -41,11 +41,11 @@ struct GameMappingSettingsView: View {
             Section {
                 Toggle(chinese ? "触控点击" : "Touch Click", isOn: $touchClickEnabled)
             } footer: {
-                Text(chinese ? "开启时，静止轻触可在游戏中单击；拖动只移动指针，不会按住鼠标左键。关闭后仍会移动指针，但不会发送屏幕触控单击。需使用支持鼠标输入的 Windows 主机。" :
-                     "When on, a stationary finger or Apple Pencil tap clicks in games. Dragging moves the pointer without holding the left mouse button. When off, contacts still move the pointer but never click. Requires a Windows host with mouse input support.")
+                Text(chinese ? "开启后，轻点画面会单击。关闭后，轻点不会移动指针或单击。滑动始终按手指或 Apple Pencil 的移动距离控制视角。" :
+                     "When enabled, tapping the game view clicks. When disabled, taps leave the pointer in place. Drag with a finger or Apple Pencil to move the camera using relative mouse input.")
                 if mouseNeedsHostUpdate {
-                    Text(chinese ? "请更新 Windows 主机以使用完整的五键鼠标映射。" :
-                         "Update the Windows host to use all five mouse mappings.")
+                    Text(chinese ? "请更新 Windows 主机以使用相对滑动和完整的五键鼠标映射。" :
+                         "Update the Windows host to use relative swipes and all five mouse mappings.")
                 }
             }
             presetsSection

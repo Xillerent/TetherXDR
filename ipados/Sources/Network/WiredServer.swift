@@ -668,6 +668,10 @@ final class WiredStreamServer {
         sendPacket(type: .inputMouse, payload: event.encode())
     }
 
+    func sendMouseRelative(_ movement: TxdrMouseDelta) {
+        sendPacket(type: .inputMouseRelative, payload: movement.encode())
+    }
+
     func sendTouchBatch(_ points: [TxdrTouchPoint], palmRejected: Bool) {
         var payload = Data(capacity: 4 + points.count * TxdrProtocol.touchPointSize)
         payload.append(UInt8(min(points.count, 10)))
@@ -802,7 +806,7 @@ final class WiredStreamServer {
             }
 
         case .helloAck:
-            if let ack = TxdrHelloAck(data: payload) {
+            if let ack = TxdrHelloAck(data: payload, headerFlags: header.flags) {
                 isUsbSession = ack.transportActive == 1 && wirelessCrypto == nil
                 hostSupportsPCMAudioPreference = ack.supportsPCMAudioPreference
                 hostAllowsPCMAudio = ack.audioEnabled

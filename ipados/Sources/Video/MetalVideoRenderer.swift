@@ -274,7 +274,7 @@ final class MetalVideoRenderer {
                 }
             }
             #endif
-            if displayLinkDrawable == nil { cmdBuf.present(drawable) }
+            cmdBuf.present(drawable)
             cmdBuf.addCompletedHandler { [weak self, cvMetalTextures] completedBuffer in
                 _ = cvMetalTextures // Retain CoreVideo wrappers until GPU work completes.
                 guard let self else { return }
@@ -327,8 +327,6 @@ final class MetalVideoRenderer {
             } else {
                 cmdBuf.commit()
             }
-            // CAMetalDisplayLink requires a direct present after queue submission.
-            if displayLinkDrawable != nil { drawable.present() }
             if !isBlack, generation != nil {
                 let elapsed = snapshot.map { max(0, (renderStart - $0.decodeReadyTime) * 1_000_000) } ?? 0
                 onFrameSubmitted?(UInt32(clamping: Int(elapsed)))

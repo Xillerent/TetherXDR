@@ -1986,7 +1986,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             let wired = CAMetalDisplayLink(metalLayer: metalTouchView.metalLayer)
             wired.delegate = self
             wired.preferredFrameRateRange = link.preferredFrameRateRange
-            wired.preferredFrameLatency = 1
+            wired.preferredFrameLatency = 2
             wired.isPaused = true
             wired.add(to: .main, forMode: .common)
             wiredDisplayLink = wired

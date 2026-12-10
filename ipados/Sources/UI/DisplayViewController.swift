@@ -255,6 +255,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var mouseModeEnabled = UserDefaults.standard.bool(forKey: "TetherXDR.mouseModeEnabled")
     private var lastMouseModeSent: Bool?
     private var mouseModeRequested: Bool { mouseModeEnabled && hostSupportsMouseMode }
+    private var editingMouseButtons = false
     private var keyboardHostLocked = false
     private var desktopCapturePaused = false
     private var hostInputPaused: Bool { keyboardHostLocked || desktopCapturePaused }
@@ -576,7 +577,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func setupMouseMode() {
-        mouseModeOverlay.translatesAutoresizingMaskIntoConstraints = false
+        mouseModeOverlay.frame = view.bounds
+        mouseModeOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         mouseModeOverlay.localize(chinese: isChinese)
         mouseModeOverlay.onButtonsChanged = { [weak self] buttons in
             guard let self else { return }
@@ -589,20 +591,37 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             if self.connectionPreferences.webRTC { self.webRTC.sendMouseWheel(delta) }
             else { self.server.sendMouseWheel(delta) }
         }
+        mouseModeOverlay.onFinishEditing = { [weak self] in self?.finishMouseButtonEditing() }
         view.insertSubview(mouseModeOverlay, aboveSubview: gameControlsOverlay)
-        let guide = view.safeAreaLayoutGuide
-        NSLayoutConstraint.activate([
-            mouseModeOverlay.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -10),
-            mouseModeOverlay.centerYAnchor.constraint(equalTo: guide.centerYAnchor),
-            mouseModeOverlay.widthAnchor.constraint(equalToConstant: 71)
-        ])
+    }
+
+    private func startMouseButtonEditing() {
+        guard !mouseModeOverlay.isHidden, !editingMouseButtons else { return }
+        editingMouseButtons = true
+        mouseModeOverlay.setEditing(true)
+        view.bringSubviewToFront(mouseModeOverlay)
+        updateInputForwarding()
+    }
+
+    private func finishMouseButtonEditing() {
+        editingMouseButtons = false
+        mouseModeOverlay.setEditing(false)
+        view.insertSubview(mouseModeOverlay, aboveSubview: gameControlsOverlay)
+        updateInputForwarding()
     }
 
     private func updateMouseMode() {
         let canSend = hostSupportsMouseMode && hostSupportsMouseButtonOnly && hostSupportsMouseRelative &&
             metalTouchView.mouseInputEnabled && virtualKeyboardSceneActive && !awaitingDisconnect
         let active = mouseModeRequested && canSend
-        if !active { mouseModeOverlay.releaseAll() }
+        if !active {
+            mouseModeOverlay.releaseAll()
+            if editingMouseButtons {
+                editingMouseButtons = false
+                mouseModeOverlay.setEditing(false)
+                view.insertSubview(mouseModeOverlay, aboveSubview: gameControlsOverlay)
+            }
+        }
         mouseModeOverlay.isHidden = !active
         metalTouchView.mouseTrackpadEnabled = active
         guard canSend else {
@@ -886,7 +905,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                                             !hostInputPaused && !manuallyDisconnected && !editingHudPosition &&
                                             !editingKeyboardPosition && !editingGameControls && pendingDisplayRequest == nil &&
                                             !waitingForDisplaySnapshot)
-        metalTouchView.setInputCaptureEnabled(inputCaptureEnabled && telemetry.connected &&
+        metalTouchView.setInputCaptureEnabled(inputCaptureEnabled && telemetry.connected && !editingMouseButtons &&
                                              !hostInputPaused && !manuallyDisconnected && !editingHudPosition && !editingKeyboardPosition && !editingGameControls &&
                                              pendingDisplayRequest == nil && !waitingForDisplaySnapshot)
         updateVirtualKeyboard()
@@ -1129,7 +1148,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     @objc private func showXDRMenu() {
-        guard !editingHudPosition, !editingKeyboardPosition, !editingGameControls, presentedViewController == nil else { return }
+        guard !editingHudPosition, !editingKeyboardPosition, !editingGameControls,
+              !editingMouseButtons, presentedViewController == nil else { return }
         closeDeviceKeyboard()
         keyboardOverlay.releaseAll()
         mouseModeOverlay.releaseAll()
@@ -1165,12 +1185,17 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             icon: "computermouse", enabled: mouseModeEnabled || (telemetry.connected && hostSupportsMouseMode)) { [weak self] in
                 self?.toggleMouseMode()
             }
+        let mouseButtons = Item(title: isChinese ? "调整鼠标按键位置" : "Arrange Mouse Buttons",
+                                icon: "arrow.up.and.down.and.arrow.left.and.right",
+                                enabled: !mouseModeOverlay.isHidden) { [weak self] in
+            self?.startMouseButtonEditing()
+        }
         let screen = Item(title: isChinese ? "切换操控屏幕" : "Switch Controlled Display",
                           icon: "rectangle.on.rectangle",
                           enabled: !awaitingDisconnect, opensPage: true) { [weak self] in
             self?.showDisplayTargetPicker()
         }
-        let menu = XDRMenuController(items: [mouseMode, nativeKeyboard, screen, connection, presentationMode, settings, recoverInput,
+        let menu = XDRMenuController(items: [mouseMode, mouseButtons, nativeKeyboard, screen, connection, presentationMode, settings, recoverInput,
                                              appInfo, connectionAction()])
         menu.popoverPresentationController?.sourceView = pillButton
         menu.popoverPresentationController?.sourceRect = pillButton.bounds

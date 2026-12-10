@@ -128,7 +128,7 @@ final class GameControlsRenderingTests: XCTestCase {
         XCTAssertTrue(mouse.isEmpty)
     }
 
-    func testMouseModePanelShowsButtonsAndVerticalWheel() throws {
+    func testMouseModePanelButtonsWheelAndSavedLayout() throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive })
         let previousWindow = scene.windows.first { $0.isKeyWindow }
@@ -141,21 +141,21 @@ final class GameControlsRenderingTests: XCTestCase {
         }
         let controller = UIViewController()
         controller.view.backgroundColor = .systemBackground
-        let panel = MouseModeOverlay(frame: .zero)
+        let panel = MouseModeOverlay(frame: controller.view.bounds)
         panel.isHidden = false
-        panel.translatesAutoresizingMaskIntoConstraints = false
+        panel.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         panel.applyAppearance(transparency: 0.55, liveMaterial: false)
         controller.view.addSubview(panel)
-        NSLayoutConstraint.activate([
-            panel.centerYAnchor.constraint(equalTo: controller.view.centerYAnchor),
-            panel.trailingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.trailingAnchor, constant: -10),
-            panel.widthAnchor.constraint(equalToConstant: 71)
-        ])
         window.rootViewController = controller
         window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+        panel.resetButtonPositions()
+        defer { panel.resetButtonPositions() }
 
-        let stack = try XCTUnwrap(panel.subviews.compactMap { $0 as? UIStackView }.first)
-        let buttons = stack.arrangedSubviews.compactMap { $0 as? UIButton }
+        let identifiers = ["mouseModeButton.left", "mouseModeButton.right", "mouseModeButton.middle"]
+        let buttons = try identifiers.map { id in
+            try XCTUnwrap(panel.subviews.first { $0.accessibilityIdentifier == id } as? UIButton)
+        }
         XCTAssertEqual(buttons.map(\.accessibilityLabel), ["鼠标左键", "鼠标右键", "鼠标中键"])
         var masks: [UInt8] = []
         panel.onButtonsChanged = { masks.append($0) }
@@ -166,11 +166,44 @@ final class GameControlsRenderingTests: XCTestCase {
         XCTAssertEqual(masks, [1, 0, 2, 0, 4, 0])
         var scrolling: [Int16] = []
         panel.onWheel = { scrolling.append($0) }
-        let slider = try XCTUnwrap(stack.arrangedSubviews.last as? UIControl)
+        let slider = try XCTUnwrap(panel.subviews.first { $0.accessibilityIdentifier == "mouseModeWheel" } as? UIControl)
         slider.accessibilityIncrement()
         slider.accessibilityDecrement()
         XCTAssertEqual(scrolling, [120, -120])
+
+        let initial = buttons.map(\.frame)
+        let initialWheel = slider.frame
+        XCTAssertNil(panel.hitTest(CGPoint(x: 20, y: panel.bounds.midY), with: nil))
+        panel.setEditing(true)
+        panel.moveButton(at: 0, by: CGPoint(x: -150, y: -60))
+        panel.moveButton(at: 2, by: CGPoint(x: -260, y: 80))
+        panel.layoutIfNeeded()
+        XCTAssertNotEqual(buttons[0].frame, initial[0])
+        XCTAssertEqual(buttons[1].frame, initial[1])
+        XCTAssertNotEqual(buttons[2].frame, initial[2])
+        XCTAssertEqual(slider.frame, initialWheel)
+        let moved = buttons.map(\.frame)
+        panel.moveButton(at: 1, by: CGPoint(x: -100, y: 45))
+        XCTAssertEqual(buttons[0].frame, moved[0])
+        XCTAssertNotEqual(buttons[1].frame, moved[1])
+        XCTAssertEqual(buttons[2].frame, moved[2])
+        buttons[0].sendActions(for: .touchDown)
+        slider.accessibilityIncrement()
+        XCTAssertEqual(masks, [1, 0, 2, 0, 4, 0])
+        XCTAssertEqual(scrolling, [120, -120])
+
+        let restored = MouseModeOverlay(frame: panel.frame)
+        restored.isHidden = false
+        controller.view.addSubview(restored)
+        restored.layoutIfNeeded()
+        let restoredFrames = try identifiers.map { id in
+            try XCTUnwrap(restored.subviews.first { $0.accessibilityIdentifier == id }?.frame)
+        }
+        XCTAssertEqual(restoredFrames, buttons.map(\.frame))
+        restored.removeFromSuperview()
         try saveScreenshot(window, file: "MouseMode.png")
+        panel.resetButtonPositions()
+        XCTAssertEqual(buttons.map(\.frame), initial)
     }
 
     func testMappingSettingsAndTouchClickRendering() throws {

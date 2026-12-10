@@ -439,7 +439,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        guard !editingKeyboardPosition, !editingGameControls else { return false }
+        guard !editingKeyboardPosition, !editingGameControls, !metalTouchView.mouseTrackpadEnabled else { return false }
         guard let hitView = touch.view else { return true }
         return hitView !== keyboardOverlay && !hitView.isDescendant(of: keyboardOverlay) &&
                hitView !== gameControlsOverlay && !hitView.isDescendant(of: gameControlsOverlay) &&
@@ -609,7 +609,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             lastMouseModeSent = nil
             return
         }
-        guard active != (lastMouseModeSent ?? false) else { return }
+        // The host may have kept its mode while display selection or a desktop switch paused input.
+        guard lastMouseModeSent != active else { return }
         if connectionPreferences.webRTC { webRTC.sendMouseMode(active) }
         else { server.sendMouseMode(active) }
         lastMouseModeSent = active

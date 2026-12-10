@@ -12,14 +12,13 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         didSet { if oldValue != gameTouchClickEnabled { gameTouch = nil } }
     }
     var gameMappingTouchEnabled: Bool = false {
-        didSet {
-            guard oldValue != gameMappingTouchEnabled else { return }
-            gameTouch = nil
-            if gameMappingTouchEnabled { resetDirectInput() }
-            pencilHover.isEnabled = inputCaptureEnabled && !gameMappingTouchEnabled
-        }
+        didSet { if oldValue != gameMappingTouchEnabled { updateDirectMouseRouting() } }
     }
     var gameRelativeMouseEnabled = false
+    var mouseTrackpadEnabled = false {
+        didSet { if oldValue != mouseTrackpadEnabled { updateDirectMouseRouting() } }
+    }
+    private var routesDirectTouchToMouse: Bool { mouseTrackpadEnabled || gameMappingTouchEnabled }
     private var inputCaptureEnabled = false
     /// When enabled, favor the latest Pencil position for the live WebRTC path.
     /// Wired and wireless transports keep the complete coalesced history.
@@ -51,23 +50,30 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     private var activeMouseTouches = Set<ObjectIdentifier>()
     struct GameTouchGesture {
         let origin: CGPoint
+        let threshold: CGFloat
+        let gain: CGFloat
         private var lastPoint: CGPoint?
         var hasDragged: Bool { lastPoint != nil }
 
-        init(origin: CGPoint) {
+        init(origin: CGPoint, threshold: CGFloat, gain: CGFloat) {
             self.origin = origin
+            self.threshold = threshold
+            self.gain = gain
         }
 
         mutating func move(to point: CGPoint) -> TxdrMouseDelta? {
             if !hasDragged {
                 let dx = point.x - origin.x
                 let dy = point.y - origin.y
-                guard dx * dx + dy * dy >= 144 else { return nil }
+                guard dx * dx + dy * dy >= threshold * threshold else { return nil }
             }
             let previous = lastPoint ?? origin
             lastPoint = point
-            let dx = Int16(clamping: Int(point.x.rounded() - previous.x.rounded()))
-            let dy = Int16(clamping: Int(point.y.rounded() - previous.y.rounded()))
+            // Round accumulated travel so fractional sensitivity survives small successive samples.
+            let x = ((point.x - origin.x) * gain).rounded() - ((previous.x - origin.x) * gain).rounded()
+            let y = ((point.y - origin.y) * gain).rounded() - ((previous.y - origin.y) * gain).rounded()
+            let dx = Int16(clamping: Int(x))
+            let dy = Int16(clamping: Int(y))
             return dx == 0 && dy == 0 ? nil : TxdrMouseDelta(dx: dx, dy: dy)
         }
     }
@@ -146,13 +152,19 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     func setInputCaptureEnabled(_ enabled: Bool) {
         guard inputCaptureEnabled != enabled else { return }
         inputCaptureEnabled = enabled
-        pencilHover.isEnabled = enabled && !gameMappingTouchEnabled
+        pencilHover.isEnabled = enabled && !routesDirectTouchToMouse
         if !enabled {
             releaseMouseButtons()
             gameTouch = nil
             gameTouchContacts.removeAll()
             resetDirectInput()
         }
+    }
+
+    private func updateDirectMouseRouting() {
+        gameTouch = nil
+        if routesDirectTouchToMouse { resetDirectInput() }
+        pencilHover.isEnabled = inputCaptureEnabled && !routesDirectTouchToMouse
     }
 
     private func resetDirectInput() {
@@ -239,9 +251,12 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         } else {
             gameTouchContacts.insert(id)
         }
-        guard gameMappingTouchEnabled, inputCaptureEnabled, mouseInputEnabled else { return }
+        guard routesDirectTouchToMouse, inputCaptureEnabled, mouseInputEnabled else { return }
         if phase == 1 {
-            if gameTouch == nil { gameTouch = (id, GameTouchGesture(origin: point)) }
+            if gameTouch == nil {
+                let gain = mouseTrackpadEnabled ? 1 : CGFloat(GameSwipeSensitivity.load()) / 100
+                gameTouch = (id, GameTouchGesture(origin: point, threshold: mouseTrackpadEnabled ? 4 : 12, gain: gain))
+            }
             return
         }
         guard var contact = gameTouch, contact.id == id else { return }
@@ -251,18 +266,18 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         }
         let movement = contact.gesture.move(to: point)
         gameTouch = phase == 3 ? nil : contact
-        if let movement, gameRelativeMouseEnabled {
+        if let movement, mouseTrackpadEnabled || gameRelativeMouseEnabled {
             onMouseRelative?(movement)
         }
-        guard phase == 3, gameTouchClickEnabled, !contact.gesture.hasDragged,
+        guard phase == 3, mouseTrackpadEnabled || gameTouchClickEnabled, !contact.gesture.hasDragged,
               bounds.width > 0, bounds.height > 0 else { return }
 
         let buttons = (physicalMouseMask | virtualMouseMask) & 0x1f
         guard buttons & 1 == 0 else { return }
-        let (x, y) = normalize(point: point)
+        let (x, y): (Float, Float) = mouseTrackpadEnabled ? (.nan, .nan) : normalize(point: point)
         onMouseEvent?(TxdrMouseEvent(x: x, y: y, buttons: buttons | 1))
         // Current hosts support a button-only release so the tap moves at most once.
-        let release = gameRelativeMouseEnabled
+        let release = mouseTrackpadEnabled || gameRelativeMouseEnabled
             ? TxdrMouseEvent(x: .nan, y: .nan, buttons: buttons)
             : TxdrMouseEvent(x: x, y: y, buttons: buttons)
         lastMouseEvent = release
@@ -300,7 +315,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                             altitude: CGFloat, azimuth: CGVector, roll: CGFloat, height: CGFloat) {
         // UIKit can deliver a hover transition at the same time as a contact.
         // The touch stream owns the stroke until its actual end/cancel.
-        guard inputCaptureEnabled, !gameMappingTouchEnabled, activePencilTouch == nil else { return }
+        guard inputCaptureEnabled, !routesDirectTouchToMouse, activePencilTouch == nil else { return }
         let hovering = updatePencilHoverCursor(state: state, point: point)
         let norm = normalize(point: point)
         let (tiltX, tiltY) = computeTiltDegrees(altitude: Float(altitude), azVec: azimuth)
@@ -378,7 +393,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
 
     // MARK: - Apple Pencil Pro Squeeze & Double-Tap
     func pencilInteractionDidTap(_ interaction: UIPencilInteraction) {
-        guard inputCaptureEnabled, !gameMappingTouchEnabled else { return }
+        guard inputCaptureEnabled, !routesDirectTouchToMouse else { return }
         if doubleTapAction == 1 {
             isEraserToggled.toggle()
         }
@@ -394,7 +409,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     }
 
     func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
-        guard inputCaptureEnabled, !gameMappingTouchEnabled else { return }
+        guard inputCaptureEnabled, !routesDirectTouchToMouse else { return }
         guard squeeze.phase == .ended else { return }
         if squeezeAction == 1 {
             isEraserToggled.toggle()
@@ -525,7 +540,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                     break
                 }
             } else if (touch.type == .direct || touch.type == .pencil) &&
-                        (gameMappingTouchEnabled || gameTouchContacts.contains(ObjectIdentifier(touch))) {
+                        (routesDirectTouchToMouse || gameTouchContacts.contains(ObjectIdentifier(touch))) {
                 handleGameTouch(ObjectIdentifier(touch), at: touch.preciseLocation(in: self), phase: phaseState)
             } else if touch.type == .pencil {
                 let touchID = ObjectIdentifier(touch)

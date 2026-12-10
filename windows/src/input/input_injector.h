@@ -23,6 +23,8 @@ public:
     void InjectPenEvent(const PenEventPayload& ev);
     void InjectMouseEvent(const MouseEventPayload& event);
     bool InjectMouseRelative(const MouseRelativePayload& movement);
+    bool SetMouseMode(bool enabled);
+    bool InjectMouseWheel(const MouseWheelPayload& wheel);
     void InjectMouseButtons(uint8_t buttons);
     void ValidateActiveInputTarget();
     void InjectTouchBatch(const std::vector<TouchPoint>& points);
@@ -55,6 +57,7 @@ private:
     HSYNTHETICPOINTERDEVICE pen_device_ = nullptr;
     HSYNTHETICPOINTERDEVICE touch_device_ = nullptr;
     RECT target_rect_{0, 0, 2420, 1668};
+    bool mouse_mode_active_ = false;
     uint8_t mouse_buttons_ = 0;
     bool pen_in_contact_ = false;
     bool pen_in_range_ = false;

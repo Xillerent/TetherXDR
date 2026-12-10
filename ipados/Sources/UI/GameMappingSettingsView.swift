@@ -25,6 +25,8 @@ struct GameMappingSettingsView: View {
     @State private var editor: Editor?
     @State private var nameAction: NameAction?
     @State private var confirmReset = false
+    @AppStorage(GameSwipeSensitivity.storageKey)
+    private var swipeSensitivityPercentage = GameSwipeSensitivity.defaultPercentage
 
     private var current: GameMappingLayout { profiles.activeLayout }
     private var actions: [GameMappingControl] {
@@ -48,6 +50,7 @@ struct GameMappingSettingsView: View {
                          "Update the Windows host to use relative swipes and all five mouse mappings.")
                 }
             }
+            swipeSensitivitySection
             presetsSection
             Section {
                 Button(action: arrange) {
@@ -76,6 +79,30 @@ struct GameMappingSettingsView: View {
             Button(chinese ? "重置" : "Reset", role: .destructive) { profiles.activeLayout = .defaults }
         } message: {
             Text(chinese ? "此方案中的按键和位置会恢复默认值，其他方案不受影响。" : "This preset’s buttons and positions will be reset. Other presets will not change.")
+        }
+    }
+
+    private var swipeSensitivitySection: some View {
+        Section {
+            Stepper(value: Binding(
+                get: { GameSwipeSensitivity.clamped(swipeSensitivityPercentage) },
+                set: { swipeSensitivityPercentage = GameSwipeSensitivity.clamped($0) }
+            ), in: GameSwipeSensitivity.percentageRange) {
+                LabeledContent(chinese ? "滑动灵敏度" : "Swipe Sensitivity",
+                               value: "\(GameSwipeSensitivity.clamped(swipeSensitivityPercentage))%")
+            }
+            .accessibilityValue("\(GameSwipeSensitivity.clamped(swipeSensitivityPercentage))%")
+            Slider(value: Binding(
+                get: { Double(GameSwipeSensitivity.clamped(swipeSensitivityPercentage)) },
+                set: { swipeSensitivityPercentage = GameSwipeSensitivity.clamped(Int($0.rounded())) }
+            ), in: Double(GameSwipeSensitivity.percentageRange.lowerBound)...Double(GameSwipeSensitivity.percentageRange.upperBound), step: 1)
+            .accessibilityLabel(chinese ? "游戏滑动灵敏度" : "Game Swipe Sensitivity")
+            .accessibilityValue("\(GameSwipeSensitivity.clamped(swipeSensitivityPercentage))%")
+        } header: {
+            Text(chinese ? "视角滑动" : "Camera Swipe")
+        } footer: {
+            Text(chinese ? "调整手指或 Apple Pencil 滑动时的视角移动幅度。100% 为默认值；可在 25%–400% 间按 1% 微调。" :
+                 "Adjust camera movement while dragging with a finger or Apple Pencil. 100% is the default; fine tune from 25% to 400% in 1% steps.")
         }
     }
 

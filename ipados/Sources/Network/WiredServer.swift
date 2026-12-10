@@ -672,6 +672,14 @@ final class WiredStreamServer {
         sendPacket(type: .inputMouseRelative, payload: movement.encode())
     }
 
+    func sendMouseMode(_ enabled: Bool) {
+        sendPacket(type: .inputMouseMode, payload: TxdrMouseMode(enabled: enabled).encode())
+    }
+
+    func sendMouseWheel(_ delta: Int16) {
+        sendPacket(type: .inputMouseWheel, payload: TxdrMouseWheel(delta: delta).encode())
+    }
+
     func sendTouchBatch(_ points: [TxdrTouchPoint], palmRejected: Bool) {
         var payload = Data(capacity: 4 + points.count * TxdrProtocol.touchPointSize)
         payload.append(UInt8(min(points.count, 10)))

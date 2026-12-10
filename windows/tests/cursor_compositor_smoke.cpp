@@ -140,6 +140,10 @@ bool RunChecks() {
     bool ok = true;
 
     RemoteCursorActivity activity;
+    activity.SetPersistent(true);
+    ok &= activity.IsPersistent() && activity.IsActive(1);
+    activity.SetPersistent(false);
+    ok &= !activity.IsActive(1);
     ok &= !activity.IsActive(1'000'000);
     activity.Notify(1'000'000);
     ok &= activity.IsActive(1'000'000) && activity.IsActive(1'999'999);

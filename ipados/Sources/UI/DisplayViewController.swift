@@ -251,6 +251,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var hostSupportsMouseButtonOnly = false
     private var hostSupportsMouseSideButtons = false
     private var hostSupportsMouseRelative = false
+    private var hostSupportsMouseMode = false
+    private var mouseModeEnabled = UserDefaults.standard.bool(forKey: "TetherXDR.mouseModeEnabled")
+    private var lastMouseModeSent: Bool?
+    private var mouseModeRequested: Bool { mouseModeEnabled && hostSupportsMouseMode }
     private var keyboardHostLocked = false
     private var desktopCapturePaused = false
     private var hostInputPaused: Bool { keyboardHostLocked || desktopCapturePaused }
@@ -279,6 +283,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     // Overlay Views
     private let keyboardOverlay = VirtualKeyboardOverlay(frame: .zero)
     private let gameControlsOverlay = GameControlsOverlay(frame: .zero)
+    private let mouseModeOverlay = MouseModeOverlay(frame: .zero)
     private let deviceKeyboard = DeviceKeyboardBar(frame: .zero)
     private let keyboardEditDone = UIButton(type: .system)
     private let gameEditDone = UIButton(type: .system)
@@ -323,6 +328,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         setupOverlays()
         setupVirtualKeyboard()
         setupGameControls()
+        setupMouseMode()
         setupDeviceKeyboard()
         setupBindings()
         startDisplayLink()
@@ -509,7 +515,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         metalTouchView.gameTouchClickEnabled = gameControlsEnabled && gameTouchClickEnabled
         metalTouchView.gameMappingTouchEnabled = gameControlsEnabled
         metalTouchView.gameRelativeMouseEnabled = hostSupportsMouseRelative
-        let canSend = gameControlsEnabled && virtualKeyboardSceneActive && hostSupportsVirtualKeyboard &&
+        let canSend = gameControlsEnabled && !mouseModeRequested && virtualKeyboardSceneActive && hostSupportsVirtualKeyboard &&
             !hostInputPaused && deviceKeyboard.isHidden && pendingDisplayRequest == nil &&
             !waitingForDisplaySnapshot && telemetry.connected && inputCaptureEnabled && !manuallyDisconnected &&
             !editingHudPosition && !editingKeyboardPosition && !editingGameControls
@@ -558,13 +564,62 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func updateVirtualKeyboard() {
-        let canSend = !gameControlsEnabled && virtualKeyboardLayout.isEnabled && virtualKeyboardSceneActive && hostSupportsVirtualKeyboard && !hostInputPaused &&
+        let canSend = !gameControlsEnabled && !mouseModeRequested && virtualKeyboardLayout.isEnabled &&
+            virtualKeyboardSceneActive && hostSupportsVirtualKeyboard && !hostInputPaused &&
             deviceKeyboard.isHidden && pendingDisplayRequest == nil && !waitingForDisplaySnapshot &&
             telemetry.connected && inputCaptureEnabled && !manuallyDisconnected &&
             !editingHudPosition && !editingKeyboardPosition
         keyboardOverlay.setInputEnabled(canSend)
         keyboardOverlay.isHidden = gameControlsEnabled || !virtualKeyboardLayout.isEnabled || (!canSend && !editingKeyboardPosition)
         updateGameControls()
+        updateMouseMode()
+    }
+
+    private func setupMouseMode() {
+        mouseModeOverlay.translatesAutoresizingMaskIntoConstraints = false
+        mouseModeOverlay.localize(chinese: isChinese)
+        mouseModeOverlay.onButtonsChanged = { [weak self] buttons in
+            guard let self else { return }
+            self.metalTouchView.sendVirtualMouseButtons(buttons)
+            if buttons != 0 { self.wakeFromOledBlack() }
+        }
+        mouseModeOverlay.onWheel = { [weak self] delta in
+            guard let self, self.metalTouchView.mouseTrackpadEnabled else { return }
+            self.wakeFromOledBlack()
+            if self.connectionPreferences.webRTC { self.webRTC.sendMouseWheel(delta) }
+            else { self.server.sendMouseWheel(delta) }
+        }
+        view.insertSubview(mouseModeOverlay, aboveSubview: gameControlsOverlay)
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            mouseModeOverlay.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -10),
+            mouseModeOverlay.centerYAnchor.constraint(equalTo: guide.centerYAnchor),
+            mouseModeOverlay.widthAnchor.constraint(equalToConstant: 71)
+        ])
+    }
+
+    private func updateMouseMode() {
+        let canSend = hostSupportsMouseMode && hostSupportsMouseButtonOnly && hostSupportsMouseRelative &&
+            metalTouchView.mouseInputEnabled && virtualKeyboardSceneActive && !awaitingDisconnect
+        let active = mouseModeRequested && canSend
+        if !active { mouseModeOverlay.releaseAll() }
+        mouseModeOverlay.isHidden = !active
+        metalTouchView.mouseTrackpadEnabled = active
+        guard canSend else {
+            lastMouseModeSent = nil
+            return
+        }
+        guard active != (lastMouseModeSent ?? false) else { return }
+        if connectionPreferences.webRTC { webRTC.sendMouseMode(active) }
+        else { server.sendMouseMode(active) }
+        lastMouseModeSent = active
+    }
+
+    private func toggleMouseMode() {
+        mouseModeEnabled.toggle()
+        UserDefaults.standard.set(mouseModeEnabled, forKey: "TetherXDR.mouseModeEnabled")
+        if mouseModeEnabled { wakeFromOledBlack() }
+        updateInputForwarding()
     }
 
     private var canUseDeviceKeyboard: Bool {
@@ -841,6 +896,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         guard telemetry.connected, !manuallyDisconnected else { return }
         keyboardOverlay.releaseAll()
         gameControlsOverlay.releaseAll()
+        mouseModeOverlay.releaseAll()
+        lastMouseModeSent = nil
         metalTouchView.setInputCaptureEnabled(false)
         sendInputReset()
         updateInputForwarding()
@@ -870,6 +927,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         for surface in [pillSurface, hudContainer] {
             surface.applyAppearance(transparency: transparency, liveMaterial: liveStreamGlass)
         }
+        mouseModeOverlay.applyAppearance(transparency: transparency, liveMaterial: liveStreamGlass)
         for surface in [idleCard, hudPositionEditor] {
             surface.applyAppearance(transparency: transparency)
         }
@@ -1073,6 +1131,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         guard !editingHudPosition, !editingKeyboardPosition, !editingGameControls, presentedViewController == nil else { return }
         closeDeviceKeyboard()
         keyboardOverlay.releaseAll()
+        mouseModeOverlay.releaseAll()
         typealias Item = XDRMenuController.Item
         let appInfo = Item(title: isChinese ? "软件信息" : "About TetherXDR", icon: "info.circle") { [weak self] in
             self?.showAppInformation()
@@ -1099,12 +1158,18 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                                   enabled: canUseDeviceKeyboard) { [weak self] in
             self?.showDeviceKeyboard()
         }
+        let mouseMode = Item(title: mouseModeEnabled
+            ? (isChinese ? "关闭鼠标模式" : "Turn Off Mouse Mode")
+            : (isChinese ? "开启鼠标模式" : "Turn On Mouse Mode"),
+            icon: "computermouse", enabled: mouseModeEnabled || (telemetry.connected && hostSupportsMouseMode)) { [weak self] in
+                self?.toggleMouseMode()
+            }
         let screen = Item(title: isChinese ? "切换操控屏幕" : "Switch Controlled Display",
                           icon: "rectangle.on.rectangle",
                           enabled: !awaitingDisconnect, opensPage: true) { [weak self] in
             self?.showDisplayTargetPicker()
         }
-        let menu = XDRMenuController(items: [nativeKeyboard, screen, connection, presentationMode, settings, recoverInput,
+        let menu = XDRMenuController(items: [mouseMode, nativeKeyboard, screen, connection, presentationMode, settings, recoverInput,
                                              appInfo, connectionAction()])
         menu.popoverPresentationController?.sourceView = pillButton
         menu.popoverPresentationController?.sourceRect = pillButton.bounds
@@ -1423,6 +1488,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         hostSupportsMouseButtonOnly = false
         hostSupportsMouseSideButtons = false
         hostSupportsMouseRelative = false
+        hostSupportsMouseMode = false
         keyboardHostLocked = false
         desktopCapturePaused = false
         closeDeviceKeyboard()
@@ -1575,6 +1641,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.hostSupportsMouseButtonOnly = ack.supportsMouseButtonOnly
                 self.hostSupportsMouseSideButtons = ack.supportsMouseSideButtons
                 self.hostSupportsMouseRelative = ack.supportsMouseRelative
+                self.hostSupportsMouseMode = ack.supportsMouseMode
                 self.updateInputForwarding()
                 if ack.transportActive >= 3 && ack.streamWidth > 0 && ack.streamHeight > 0 {
                     self.wirelessContentSize = CGSize(width: CGFloat(ack.streamWidth), height: CGFloat(ack.streamHeight))
@@ -2038,6 +2105,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             """
         }
         refreshOverlayLabels()
+        mouseModeOverlay.localize(chinese: isChinese)
         updateGlassAppearance()
         updateHudLabel()
     }

@@ -472,7 +472,8 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     }
     const bool isInput = type == PacketType::InputPen || type == PacketType::InputTouch ||
                          type == PacketType::InputReset || type == PacketType::InputMouse ||
-                         type == PacketType::InputMouseRelative;
+                         type == PacketType::InputMouseRelative || type == PacketType::InputMouseMode ||
+                         type == PacketType::InputMouseWheel;
     if (isInput) {
         if (!input_target_ready_.load() || !transport_.IsConnected() ||
             suspended_or_locked_.load() || desktop_input_paused_.load()) return;
@@ -712,6 +713,8 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     case PacketType::InputReset:
         if (payload.empty()) {
             capture_.ClearRemoteMouseActivity();
+            capture_.SetRemoteMouseMode(false);
+            input_.SetMouseMode(false);
             const bool ready = input_.RecreateDevices();
             ReleaseVirtualKeyboard();
             if (ready) TXDR_LOG_INFO("Reset Windows pen and touch devices at iPad request.");
@@ -742,6 +745,25 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             MouseRelativePayload movement{};
             std::memcpy(&movement, payload.data(), sizeof(movement));
             if (input_.InjectMouseRelative(movement)) capture_.NotifyRemoteMouseActivity();
+        }
+        break;
+    }
+
+    case PacketType::InputMouseMode: {
+        if (payload.size() == sizeof(MouseModePayload) && payload[0] <= 1) {
+            const bool enabled = payload[0] != 0;
+            const bool active = input_.SetMouseMode(enabled);
+            capture_.SetRemoteMouseMode(enabled && active);
+        }
+        break;
+    }
+
+    case PacketType::InputMouseWheel: {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        if (config_.touch_input_enabled && payload.size() == sizeof(MouseWheelPayload)) {
+            MouseWheelPayload wheel{};
+            std::memcpy(&wheel, payload.data(), sizeof(wheel));
+            input_.InjectMouseWheel(wheel);
         }
         break;
     }
@@ -899,6 +921,8 @@ void TetherEngine::HandleClientDisconnected() {
     input_target_ready_.store(false);
     desktop_input_paused_.store(false);
     capture_.ClearRemoteMouseActivity();
+    capture_.SetRemoteMouseMode(false);
+    input_.SetMouseMode(false);
     input_.ResetActivePointers();
     ReleaseVirtualKeyboard();
     std::lock_guard<std::mutex> lk(tel_mu_);
@@ -1572,7 +1596,7 @@ void TetherEngine::MainLoop() {
             ack.reserved0 |= kHelloAckFlagMouse | kHelloAckFlagMouseButtonOnly | kHelloAckFlagMouseSideButtons;
             if (!transport_.IsWebRtc()) ack.reserved0 |= kHelloAckFlagPcmPreference;
             const auto currentDisplay = SnapshotDisplayStatus(displayRequestId);
-            if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack), kHelloAckHeaderFlagMouseRelative)) {
+            if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack), kHelloAckHeaderFlagMouseRelative | kHelloAckHeaderFlagMouseMode)) {
                 transport_.Disconnect();
                 HandleClientDisconnected();
                 continue;

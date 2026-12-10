@@ -50,6 +50,8 @@ enum TxdrPacketType: UInt16 {
     case inputTextResult = 0x0039
     case inputMouse = 0x003A
     case inputMouseRelative = 0x003B
+    case inputMouseMode = 0x003C
+    case inputMouseWheel = 0x003D
     case clientStats  = 0x0040
     case setupStatus = 0x0052
     case clientBackground = 0x0053
@@ -214,6 +216,7 @@ struct TxdrHelloAck {
     var supportsPCMAudioPreference: Bool
     var supportsMouseSideButtons: Bool
     var supportsMouseRelative: Bool
+    var supportsMouseMode: Bool
     var targetBitrateKbps: UInt32
     var hostTimeUs: UInt64
 
@@ -237,6 +240,7 @@ struct TxdrHelloAck {
         self.supportsPCMAudioPreference = features & 64 != 0
         self.supportsMouseSideButtons = features & 128 != 0
         self.supportsMouseRelative = headerFlags & 1 != 0
+        self.supportsMouseMode = headerFlags & 2 != 0
         self.targetBitrateKbps = data.readLE(UInt32.self, at: 12)
         self.hostTimeUs = data.readLE(UInt64.self, at: 16)
     }
@@ -447,6 +451,20 @@ struct TxdrMouseDelta: Equatable {
         var data = Data(capacity: 4)
         data.appendLE(dx)
         data.appendLE(dy)
+        return data
+    }
+}
+
+struct TxdrMouseMode {
+    let enabled: Bool
+    func encode() -> Data { Data([enabled ? 1 : 0]) }
+}
+
+struct TxdrMouseWheel {
+    let delta: Int16
+    func encode() -> Data {
+        var data = Data(capacity: 2)
+        data.appendLE(delta)
         return data
     }
 }

@@ -30,6 +30,8 @@ inline bool injectedMouseLeftDown = false;
 inline bool failNextMouseUp = false;
 inline std::vector<std::vector<INPUT>> inputCalls;
 inline int clientWidth = 2420;
+inline POINT systemCursor{500, 500};
+inline int cursorSetCalls = 0;
 inline int injectedControlDowns = 0;
 inline int injectedControlUps = 0;
 inline HSYNTHETICPOINTERDEVICE WINAPI Create(POINTER_INPUT_TYPE type, ULONG, POINTER_FEEDBACK_MODE) {
@@ -53,7 +55,8 @@ inline int WINAPI SystemMetric(int metric) {
     assert(false && "unexpected system metric query");
     return 0;
 }
-inline BOOL WINAPI Cursor(LONG, LONG) { assert(false && "cursor movement must remain mocked"); return FALSE; }
+inline BOOL WINAPI GetCursor(LPPOINT point) { *point = systemCursor; return TRUE; }
+inline BOOL WINAPI Cursor(LONG x, LONG y) { ++cursorSetCalls; systemCursor = POINT{x, y}; return TRUE; }
 inline UINT WINAPI Send(UINT count, LPINPUT inputs, int) {
     if (failNextMouseUp) {
         for (UINT i = 0; i < count; ++i) {
@@ -116,6 +119,7 @@ inline BOOL WINAPI ClientPoint(HWND, LPPOINT point) { point->x -= -2420; return 
 #define QueryFullProcessImageNameW mock::QueryImage
 #define CloseHandle mock::Close
 #define GetAsyncKeyState mock::AsyncKeyState
+#define GetCursorPos mock::GetCursor
 #define GetClientRect mock::ClientRect
 #define ScreenToClient mock::ClientPoint
 #define SetCursorPos mock::Cursor
@@ -175,6 +179,11 @@ int main() {
           mock::inputCalls.back()[0].mi.dx == 18 && mock::inputCalls.back()[0].mi.dy == -11 &&
           mock::injectedMouseLeftDown,
           "relative drag sends signed movement without repositioning or changing held buttons");
+    mouseCalls = mock::inputCalls.size();
+    check(injector.InjectMouseWheel({120}) && mock::inputCalls.size() == mouseCalls + 1 &&
+          mock::inputCalls.back().size() == 1 && mock::inputCalls.back()[0].mi.dwFlags == MOUSEEVENTF_WHEEL &&
+          mock::inputCalls.back()[0].mi.mouseData == 120,
+          "mouse wheel sends signed 120-unit notch without pointer positioning");
     check(!injector.InjectMouseRelative({0, 0}) && mock::inputCalls.size() == mouseCalls + 1,
           "stationary relative samples do not inject input");
     mouse.buttons = 3;
@@ -223,6 +232,27 @@ int main() {
           mock::inputCalls.back()[0].mi.dwFlags == MOUSEEVENTF_MIDDLEUP &&
           mock::inputCalls.back()[1].mi.dwFlags == MOUSEEVENTF_XUP && mock::inputCalls.back()[1].mi.mouseData == XBUTTON2,
           "middle and remaining side button release independently");
+
+    mock::systemCursor = POINT{500, 500};
+    int cursorSetsBefore = mock::cursorSetCalls;
+    check(injector.SetMouseMode(true) && mock::cursorSetCalls == cursorSetsBefore &&
+          mock::systemCursor.x == 500 && mock::systemCursor.y == 500,
+          "enabling mouse mode preserves a cursor already on the selected monitor");
+    mouseCalls = mock::inputCalls.size();
+    check(injector.InjectMouseRelative({900, -900}) && mock::systemCursor.x == 1099 &&
+          mock::systemCursor.y == 200 && mock::inputCalls.size() == mouseCalls,
+          "mouse mode clamps relative cursor travel to controlled monitor using system position APIs");
+    check(injector.SetMouseMode(false), "mouse mode disables cleanly");
+    mock::systemCursor = POINT{1500, 1500};
+    cursorSetsBefore = mock::cursorSetCalls;
+    check(injector.SetMouseMode(true) && mock::cursorSetCalls == cursorSetsBefore + 1 &&
+          mock::systemCursor.x == 600 && mock::systemCursor.y == 600,
+          "first enable centers the cursor only when it is outside the controlled monitor");
+    injector.SetTargetMonitorRect(RECT{1000, 200, 2000, 1000});
+    check(mock::systemCursor.x == 1000 && mock::systemCursor.y == 600,
+          "active mouse mode clamps cursor onto a newly selected monitor");
+    check(injector.SetMouseMode(false), "mouse mode can be disabled after centering");
+    injector.SetTargetMonitorRect(RECT{100, 200, 1100, 1000});
 
     PenEventPayload pen{};
     pen.norm_x = .25f; pen.norm_y = .75f; pen.pressure = .625f;

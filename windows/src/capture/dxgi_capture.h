@@ -43,6 +43,7 @@ public:
     void Shutdown();
     void NotifyRemoteMouseActivity();
     void ClearRemoteMouseActivity();
+    void SetRemoteMouseMode(bool enabled);
 
     // Acquires the latest desktop frame and converts it to P010 or NV12 on the encoding GPU.
     // Returns: 1 = new frame ready, 0 = timeout (no screen change), -1 = access lost (need reinit)

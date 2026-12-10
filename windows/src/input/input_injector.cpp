@@ -38,6 +38,7 @@ bool InputInjector::Initialize() {
 void InputInjector::Shutdown() {
     ResetActivePointers();
     std::lock_guard<std::mutex> lk(state_mu_);
+    mouse_mode_active_ = false;
     if (zbrush_cleanup_pending_) CancelZBrushMaskStroke();
     if (zbrush_cleanup_pending_) {
         TXDR_LOG_WARN("Shutting down with ZBrush input cleanup still pending after retry.");
@@ -144,11 +145,49 @@ void InputInjector::InjectMouseButtons(uint8_t buttons) {
 bool InputInjector::InjectMouseRelative(const MouseRelativePayload& movement) {
     if (movement.dx == 0 && movement.dy == 0) return false;
     std::lock_guard<std::mutex> lock(state_mu_);
+    if (mouse_mode_active_) {
+        POINT current{};
+        if (!GetCursorPos(&current)) return false;
+        const LONG x = static_cast<LONG>(std::clamp<int64_t>(static_cast<int64_t>(current.x) + movement.dx,
+            target_rect_.left, static_cast<int64_t>(target_rect_.right) - 1));
+        const LONG y = static_cast<LONG>(std::clamp<int64_t>(static_cast<int64_t>(current.y) + movement.dy,
+            target_rect_.top, static_cast<int64_t>(target_rect_.bottom) - 1));
+        return SetCursorPos(x, y) != FALSE;
+    }
     INPUT input{};
     input.type = INPUT_MOUSE;
     input.mi.dx = movement.dx;
     input.mi.dy = movement.dy;
     input.mi.dwFlags = MOUSEEVENTF_MOVE;
+    return SendInput(1, &input, sizeof(INPUT)) == 1;
+}
+
+bool InputInjector::SetMouseMode(bool enabled) {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    if (!enabled) {
+        mouse_mode_active_ = false;
+        return true;
+    }
+    if (mouse_mode_active_) return true;
+    POINT current{};
+    if (!GetCursorPos(&current)) return false;
+    if (current.x < target_rect_.left || current.x >= target_rect_.right ||
+        current.y < target_rect_.top || current.y >= target_rect_.bottom) {
+        const LONG centerX = target_rect_.left + (target_rect_.right - target_rect_.left) / 2;
+        const LONG centerY = target_rect_.top + (target_rect_.bottom - target_rect_.top) / 2;
+        if (!SetCursorPos(centerX, centerY)) return false;
+    }
+    mouse_mode_active_ = true;
+    return true;
+}
+
+bool InputInjector::InjectMouseWheel(const MouseWheelPayload& wheel) {
+    if (wheel.delta == 0) return false;
+    std::lock_guard<std::mutex> lock(state_mu_);
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.mouseData = static_cast<DWORD>(static_cast<int32_t>(wheel.delta));
+    input.mi.dwFlags = MOUSEEVENTF_WHEEL;
     return SendInput(1, &input, sizeof(INPUT)) == 1;
 }
 
@@ -372,6 +411,7 @@ void InputInjector::SetTargetMonitorRect(const RECT& monitorRect) {
     std::lock_guard<std::mutex> lk(state_mu_);
     if (monitorRect.right <= monitorRect.left || monitorRect.bottom <= monitorRect.top ||
         EqualRect(&target_rect_, &monitorRect)) return;
+    const bool keepMouseMode = mouse_mode_active_;
     // An in-flight pointer was created on the old rectangle. End that lifecycle
     // before any Windows events can use coordinates from the new rectangle.
     ReleaseMouseButtons();
@@ -381,6 +421,14 @@ void InputInjector::SetTargetMonitorRect(const RECT& monitorRect) {
     if (!active_touch_pointers_.empty()) RecoverTouchDevice();
     touch_recovery_pointers_.clear();
     target_rect_ = monitorRect;
+    if (keepMouseMode) {
+        POINT current{};
+        if (GetCursorPos(&current)) {
+            const LONG x = std::clamp(current.x, target_rect_.left, target_rect_.right - 1);
+            const LONG y = std::clamp(current.y, target_rect_.top, target_rect_.bottom - 1);
+            if (x != current.x || y != current.y) SetCursorPos(x, y);
+        }
+    }
 }
 
 POINT InputInjector::SyntheticPointerPosition(float x, float y, POINT virtualOrigin) const {

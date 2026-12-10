@@ -38,6 +38,8 @@ enum class PacketType : uint16_t {
     InputTextResult = 0x0039,
     InputMouse = 0x003A, // Client -> Host normalized absolute position and held mouse buttons
     InputMouseRelative = 0x003B, // Client -> Host signed relative movement, no button change
+    InputMouseMode = 0x003C, // Client -> Host, one byte: persistent captured cursor mode
+    InputMouseWheel = 0x003D, // Client -> Host signed wheel delta (120 per notch)
 
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
     SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
@@ -106,6 +108,7 @@ static constexpr uint8_t kHelloAckFlagMouseButtonOnly = 1u << 5; // InputMouse a
 static constexpr uint8_t kHelloAckFlagPcmPreference = 1u << 6; // Host accepts live audio opt-in. Legacy clients never opt in.
 static constexpr uint8_t kHelloAckFlagMouseSideButtons = 1u << 7;
 static constexpr uint32_t kHelloAckHeaderFlagMouseRelative = 1u << 0;
+static constexpr uint32_t kHelloAckHeaderFlagMouseMode = 1u << 1;
 static constexpr size_t kMaxDisplayTargets = 32;
 static constexpr size_t kMaxInputTextBytes = 4096;
 static constexpr size_t kVirtualKeyboardKeyCount = 87;
@@ -391,6 +394,11 @@ struct MouseRelativePayload {
     int16_t dy;
 };
 static_assert(sizeof(MouseRelativePayload) == 4);
+
+struct MouseModePayload { uint8_t enabled; };
+static_assert(sizeof(MouseModePayload) == 1);
+struct MouseWheelPayload { int16_t delta; };
+static_assert(sizeof(MouseWheelPayload) == 2);
 
 struct TouchPoint {
     uint32_t pointer_id;

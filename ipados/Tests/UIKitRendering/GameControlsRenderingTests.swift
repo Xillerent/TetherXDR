@@ -71,6 +71,108 @@ final class GameControlsRenderingTests: XCTestCase {
         XCTAssertTrue(mouse.isEmpty)
     }
 
+    func testGameSwipeSensitivityPreservesFractionalMovement() {
+        let key = GameSwipeSensitivity.storageKey
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: key)
+        defer {
+            if let previous { defaults.set(previous, forKey: key) }
+            else { defaults.removeObject(forKey: key) }
+        }
+        defaults.removeObject(forKey: key)
+        XCTAssertEqual(GameSwipeSensitivity.load(), 100)
+        defaults.set(401, forKey: key)
+        XCTAssertEqual(GameSwipeSensitivity.load(), 400)
+        defaults.set(24, forKey: key)
+        XCTAssertEqual(GameSwipeSensitivity.load(), 25)
+        defaults.set(150, forKey: key)
+
+        let surface = DisplayMetalTouchView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        surface.setInputCaptureEnabled(true)
+        surface.setMouseInputEnabled(true)
+        surface.gameMappingTouchEnabled = true
+        surface.gameRelativeMouseEnabled = true
+        let finger = NSObject()
+        let owner = ObjectIdentifier(finger)
+        var deltas: [TxdrMouseDelta] = []
+        surface.onMouseRelative = { deltas.append($0) }
+        surface.handleGameTouch(owner, at: CGPoint(x: 200, y: 200), phase: 1)
+        surface.handleGameTouch(owner, at: CGPoint(x: 212, y: 200), phase: 2)
+        surface.handleGameTouch(owner, at: CGPoint(x: 213, y: 200), phase: 2)
+        surface.handleGameTouch(owner, at: CGPoint(x: 214, y: 200), phase: 3)
+        XCTAssertEqual(deltas.map(\.dx), [18, 2, 1])
+    }
+
+    func testMouseModeMovesRelativelyAndTapsAtExistingPointer() {
+        let surface = DisplayMetalTouchView(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        surface.setInputCaptureEnabled(true)
+        surface.setMouseInputEnabled(true)
+        surface.mouseTrackpadEnabled = true
+        let finger = NSObject()
+        let owner = ObjectIdentifier(finger)
+        var mouse: [TxdrMouseEvent] = []
+        var deltas: [TxdrMouseDelta] = []
+        surface.onMouseEvent = { mouse.append($0) }
+        surface.onMouseRelative = { deltas.append($0) }
+        let origin = CGPoint(x: 700, y: 440)
+        surface.handleGameTouch(owner, at: origin, phase: 1)
+        surface.handleGameTouch(owner, at: origin, phase: 3)
+        XCTAssertEqual(mouse.map(\.buttons), [1, 0])
+        XCTAssertTrue(mouse.allSatisfy { $0.x.isNaN && $0.y.isNaN })
+        mouse.removeAll()
+
+        surface.handleGameTouch(owner, at: origin, phase: 1)
+        surface.handleGameTouch(owner, at: CGPoint(x: 708, y: 430), phase: 2)
+        surface.handleGameTouch(owner, at: CGPoint(x: 708, y: 430), phase: 3)
+        XCTAssertEqual(deltas, [TxdrMouseDelta(dx: 8, dy: -10)])
+        XCTAssertTrue(mouse.isEmpty)
+    }
+
+    func testMouseModePanelShowsButtonsAndVerticalWheel() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let previousWindow = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        window.overrideUserInterfaceStyle = .dark
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKey()
+        }
+        let controller = UIViewController()
+        controller.view.backgroundColor = .systemBackground
+        let panel = MouseModeOverlay(frame: .zero)
+        panel.isHidden = false
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        panel.applyAppearance(transparency: 0.55, liveMaterial: false)
+        controller.view.addSubview(panel)
+        NSLayoutConstraint.activate([
+            panel.centerYAnchor.constraint(equalTo: controller.view.centerYAnchor),
+            panel.trailingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.trailingAnchor, constant: -10),
+            panel.widthAnchor.constraint(equalToConstant: 71)
+        ])
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+
+        let stack = try XCTUnwrap(panel.subviews.compactMap { $0 as? UIStackView }.first)
+        let buttons = stack.arrangedSubviews.compactMap { $0 as? UIButton }
+        XCTAssertEqual(buttons.map(\.accessibilityLabel), ["鼠标左键", "鼠标右键", "鼠标中键"])
+        var masks: [UInt8] = []
+        panel.onButtonsChanged = { masks.append($0) }
+        for button in buttons {
+            button.sendActions(for: .touchDown)
+            button.sendActions(for: .touchUpInside)
+        }
+        XCTAssertEqual(masks, [1, 0, 2, 0, 4, 0])
+        var scrolling: [Int16] = []
+        panel.onWheel = { scrolling.append($0) }
+        let slider = try XCTUnwrap(stack.arrangedSubviews.last as? UIControl)
+        slider.accessibilityIncrement()
+        slider.accessibilityDecrement()
+        XCTAssertEqual(scrolling, [120, -120])
+        try saveScreenshot(window, file: "MouseMode.png")
+    }
+
     func testMappingSettingsAndTouchClickRendering() throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive })

@@ -203,6 +203,14 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         if hasInputQueueHeadroom { send(type: .inputMouseRelative, payload: movement.encode()) }
     }
 
+    func sendMouseMode(_ enabled: Bool) {
+        send(type: .inputMouseMode, payload: TxdrMouseMode(enabled: enabled).encode())
+    }
+
+    func sendMouseWheel(_ delta: Int16) {
+        send(type: .inputMouseWheel, payload: TxdrMouseWheel(delta: delta).encode())
+    }
+
     func selectDisplayTarget(_ selection: TxdrDisplaySelection, requestID: UInt32) {
         send(type: .selectDisplayTarget, payload: selection.encode(requestID: requestID))
     }

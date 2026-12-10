@@ -394,6 +394,10 @@ void DxgiCapture::ClearRemoteMouseActivity() {
     remote_mouse_activity_.Clear();
 }
 
+void DxgiCapture::SetRemoteMouseMode(bool enabled) {
+    remote_mouse_activity_.SetPersistent(enabled);
+}
+
 bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
                              uint16_t outWidth,
                              uint16_t outHeight,
@@ -748,7 +752,7 @@ bool DxgiCapture::UpdateDuplicationPointer(const DXGI_OUTDUPL_FRAME_INFO& frameI
 int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& outFrame) {
     outFrame = {};
     const uint64_t t0 = MonotonicClock::NowMicros();
-    const bool hideCursor = remote_mouse_activity_.IsActive(t0);
+    const bool hideCursor = remote_mouse_activity_.IsActive(t0) && !remote_mouse_activity_.IsPersistent();
     if (hideCursor != remote_cursor_hidden_) {
         const bool wgcApplied = !graphics_capture_ || graphics_capture_->SetCursorCaptureEnabled(!hideCursor);
         cursor_.SetEnabled(!hideCursor);

@@ -18,6 +18,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     var mouseTrackpadEnabled = false {
         didSet { if oldValue != mouseTrackpadEnabled { updateDirectMouseRouting() } }
     }
+    var mouseTrackpadSensitivity = MouseModeSettings.defaultSensitivity
     private var routesDirectTouchToMouse: Bool { mouseTrackpadEnabled || gameMappingTouchEnabled }
     private var inputCaptureEnabled = false
     /// When enabled, favor the latest Pencil position for the live WebRTC path.
@@ -254,7 +255,8 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         guard routesDirectTouchToMouse, inputCaptureEnabled, mouseInputEnabled else { return }
         if phase == 1 {
             if gameTouch == nil {
-                let gain = mouseTrackpadEnabled ? 1 : CGFloat(GameSwipeSensitivity.load()) / 100
+                let percentage = mouseTrackpadEnabled ? mouseTrackpadSensitivity : Double(GameSwipeSensitivity.load())
+                let gain = CGFloat(percentage / 100)
                 gameTouch = (id, GameTouchGesture(origin: point, threshold: mouseTrackpadEnabled ? 4 : 12, gain: gain))
             }
             return

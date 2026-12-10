@@ -170,7 +170,7 @@ jobs:
           container=$(xcrun simctl get_app_container "$device" com.tetherxdr.ipad data)
           cp "$container/Documents/Build49-Pencil.png" "$RUNNER_TEMP/PencilCursor.png"
           cp "$container/Documents/GameControls.png" "$RUNNER_TEMP/GameControls.png"
-          for screenshot in MappingSettings GameMappingSettings ProtectedDesktop MouseMode; do
+          for screenshot in MappingSettings GameMappingSettings ProtectedDesktop MouseMode MouseModeSettings; do
             cp "$container/Documents/$screenshot.png" "$RUNNER_TEMP/$screenshot.png"
           done
 
@@ -185,6 +185,7 @@ jobs:
             ${{ runner.temp }}/GameMappingSettings.png
             ${{ runner.temp }}/ProtectedDesktop.png
             ${{ runner.temp }}/MouseMode.png
+            ${{ runner.temp }}/MouseModeSettings.png
           if-no-files-found: error
           retention-days: 7
 

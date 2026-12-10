@@ -19,18 +19,22 @@ struct XDRSettingsValues: Equatable {
     var gameControlsEnabled: Bool
     var gameTouchClickEnabled: Bool
     var gameProfiles: GameMappingProfiles
+    var mouseMode: MouseModeSettings
     var wiredPortSettings: WiredPortSettings
 }
 
 struct XDRSettingsView: View {
     enum Action {
-        case editHudPosition, editKeyboardPosition, editGamePosition, requestKeyframe, resetPencil, switchLanguage, close
+        case editHudPosition, editKeyboardPosition, editGamePosition, editMouseButtonPositions
+        case requestKeyframe, resetPencil, switchLanguage, close
         case editKeyboardButton(UUID?, (VirtualKeyboardLayout) -> Void)
     }
 
     let chinese: Bool
     let keyboardNeedsHostUpdate: Bool
     let mouseNeedsHostUpdate: Bool
+    let mouseModeNeedsHostUpdate: Bool
+    let canArrangeMouseButtons: Bool
     let canResetPencil: Bool
     @State var values: XDRSettingsValues
     @State private var globalPencilPressurePercent = GlobalPencilPressureSettings.load()
@@ -155,6 +159,7 @@ struct XDRSettingsView: View {
                 }
 
                 mappingSettings
+                mouseModeSection
 
                 Section {
                     option("低延迟音频（48 kHz PCM）", "Low-Latency Audio (48 kHz PCM)",
@@ -280,6 +285,57 @@ struct XDRSettingsView: View {
             guard !enabled || !values.gameControlsEnabled else { return }
             values.virtualKeyboardLayout.isEnabled = enabled
         })
+    }
+
+    private var mouseModeSection: some View {
+        Section {
+            option("鼠标模式", "Mouse Mode", isOn: $values.mouseMode.isEnabled)
+                .accessibilityIdentifier("mouseMode.enabled")
+            NavigationLink {
+                mouseModeCustomization
+            } label: {
+                Label(text("自定义鼠标模式", "Customize Mouse Mode"), systemImage: "computermouse")
+            }
+            .accessibilityIdentifier("mouseMode.customize")
+        } footer: {
+            if mouseModeNeedsHostUpdate {
+                Text(text("请更新 Windows 主机以使用鼠标模式。", "Update the Windows host to use Mouse Mode."))
+            }
+        }
+    }
+
+    var mouseModeCustomization: some View {
+        Form {
+            Section(text("指针", "Pointer")) {
+                mouseModeSlider(text("鼠标灵敏度", "Mouse Sensitivity"), value: $values.mouseMode.sensitivity,
+                                range: MouseModeSettings.sensitivityRange, step: 1, percentDivisor: 100)
+            }
+            Section(text("浮动按键", "Floating Buttons")) {
+                ForEach(MouseModeSettings.Button.allCases, id: \.rawValue) { button in
+                    mouseModeSlider(button.title(chinese: chinese), value: Binding(
+                        get: { values.mouseMode[button] },
+                        set: { values.mouseMode[button] = $0 }),
+                        range: MouseModeSettings.buttonScaleRange, step: 0.01)
+                }
+                mouseModeSlider(text("按键不透明度", "Button Opacity"), value: $values.mouseMode.buttonOpacity,
+                                range: VirtualKeyboardLayout.buttonOpacityRange, step: 0.01)
+                rowButton("调整鼠标按键位置", "Arrange Mouse Buttons",
+                          icon: "arrow.up.and.down.and.arrow.left.and.right", action: .editMouseButtonPositions)
+                    .disabled(!values.mouseMode.isEnabled || !values.inputCaptureEnabled || !canArrangeMouseButtons)
+            }
+        }
+        .navigationTitle(text("鼠标模式", "Mouse Mode"))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func mouseModeSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>,
+                                 step: Double, percentDivisor: Double = 1) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LabeledContent(title, value: (value.wrappedValue / percentDivisor)
+                .formatted(.percent.precision(.fractionLength(0))))
+            Slider(value: value, in: range, step: step) { Text(title) }
+        }
+        .padding(.vertical, 5)
     }
 
     private var gameControlsEnabled: Binding<Bool> {

@@ -17,6 +17,7 @@ final class MouseModeOverlay: UIView {
     private var held: UInt8 = 0
     private var editing = false
     private var chinese = true
+    private var settings = MouseModeSettings()
     private let buttonMasks: [UInt8] = [1, 2, 4]
     private let buttonKeys = ["mouseButtonLeftPosition", "mouseButtonRightPosition", "mouseButtonMiddlePosition"]
     private let defaults: [FloatingOverlayPosition] = [
@@ -109,27 +110,29 @@ final class MouseModeOverlay: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let safeArea = safeAreaLayoutGuide.layoutFrame
-        let insetX = min(10, max(0, safeArea.width / 2))
-        let insetY = min(10, max(0, safeArea.height / 2))
-        let area = safeArea.insetBy(dx: insetX, dy: insetY)
-        let buttonSize = CGSize(width: min(76, area.width), height: min(42, area.height))
+        let area = usableArea
+        let buttonSizes = MouseModeSettings.Button.allCases.map { button in
+            let scale = CGFloat(settings[button])
+            return CGSize(width: min(76 * scale, area.width), height: min(42 * scale, area.height))
+        }
         let wheelSize = CGSize(width: min(54, area.width), height: min(88, area.height))
         let buttonGap: CGFloat = 6
         let wheelLabelAndGap: CGFloat = 22
-        let totalHeight = buttonSize.height * 3 + buttonGap * 2 + wheelLabelAndGap + wheelSize.height
-        let startY = max(area.minY, area.midY - totalHeight / 2)
-        for (index, button) in buttons.enumerated() where dragStarts[index] == nil {
-            if !hasSavedPosition[index] {
-                let y = startY + CGFloat(index) * (buttonSize.height + buttonGap)
-                positions[index] = position(x: area.maxX - buttonSize.width, y: y,
-                                            size: buttonSize, in: area)
+        let totalHeight = buttonSizes.reduce(0) { $0 + $1.height } +
+            buttonGap * CGFloat(buttonSizes.count - 1) + wheelLabelAndGap + wheelSize.height
+        var y = max(area.minY, area.midY - totalHeight / 2)
+        for (index, button) in buttons.enumerated() {
+            let buttonSize = buttonSizes[index]
+            if dragStarts[index] == nil {
+                if !hasSavedPosition[index] {
+                    positions[index] = position(x: area.maxX - buttonSize.width, y: y, size: buttonSize, in: area)
+                }
+                button.frame = positions[index].frame(size: buttonSize, in: area)
             }
-            button.frame = positions[index].frame(size: buttonSize, in: area)
+            y += buttonSize.height + buttonGap
         }
 
-        let wheelY = min(area.maxY - wheelSize.height,
-                         startY + buttonSize.height * 3 + buttonGap * 2 + wheelLabelAndGap)
+        let wheelY = min(area.maxY - wheelSize.height, y - buttonGap + wheelLabelAndGap)
         wheel.frame = CGRect(x: area.maxX - wheelSize.width, y: wheelY,
                              width: wheelSize.width, height: wheelSize.height)
         wheelLabel.frame = CGRect(x: wheel.frame.minX, y: wheel.frame.minY - 19,
@@ -174,6 +177,12 @@ final class MouseModeOverlay: UIView {
 
     func applyAppearance(transparency: Float?, liveMaterial: Bool) {
         panel.applyAppearance(transparency: transparency, liveMaterial: liveMaterial)
+    }
+
+    func applySettings(_ settings: MouseModeSettings) {
+        self.settings = settings
+        for control in buttons { control.alpha = CGFloat(settings.buttonOpacity) }
+        setNeedsLayout()
     }
 
     func setEditing(_ enabled: Bool) {

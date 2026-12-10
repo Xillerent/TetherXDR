@@ -126,6 +126,13 @@ final class GameControlsRenderingTests: XCTestCase {
         surface.handleGameTouch(owner, at: CGPoint(x: 708, y: 430), phase: 3)
         XCTAssertEqual(deltas, [TxdrMouseDelta(dx: 8, dy: -10)])
         XCTAssertTrue(mouse.isEmpty)
+
+        deltas.removeAll()
+        surface.mouseTrackpadSensitivity = 175
+        surface.handleGameTouch(owner, at: origin, phase: 1)
+        surface.mouseTrackpadSensitivity = 25
+        surface.handleGameTouch(owner, at: CGPoint(x: 708, y: 424), phase: 3)
+        XCTAssertEqual(deltas, [TxdrMouseDelta(dx: 14, dy: -28)])
     }
 
     func testMouseModePanelButtonsWheelAndSavedLayout() throws {
@@ -204,6 +211,27 @@ final class GameControlsRenderingTests: XCTestCase {
         try saveScreenshot(window, file: "MouseMode.png")
         panel.resetButtonPositions()
         XCTAssertEqual(buttons.map(\.frame), initial)
+
+        let suite = "MouseModeSettingsTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "TetherXDR.mouseModeEnabled")
+        var settings = MouseModeSettings.load(from: defaults)
+        XCTAssertTrue(settings.isEnabled)
+        settings[.left] = 1.5
+        settings[.right] = 0.8
+        settings.sensitivity = 175
+        settings.buttonOpacity = 0.42
+        settings.save(to: defaults)
+        let saved = MouseModeSettings.load(from: defaults)
+        XCTAssertEqual(saved, settings)
+        panel.applySettings(saved)
+        panel.layoutIfNeeded()
+        XCTAssertEqual(buttons[0].bounds.width, initial[0].width * 1.5, accuracy: 0.01)
+        XCTAssertEqual(buttons[1].bounds.width, initial[1].width * 0.8, accuracy: 0.01)
+        XCTAssertEqual(buttons[2].bounds.width, initial[2].width, accuracy: 0.01)
+        XCTAssertEqual(buttons[0].alpha, 0.42, accuracy: 0.01)
+        XCTAssertTrue(panel.hitTest(CGPoint(x: buttons[0].frame.midX, y: buttons[0].frame.midY), with: nil) === buttons[0])
     }
 
     func testMappingSettingsAndTouchClickRendering() throws {
@@ -218,14 +246,17 @@ final class GameControlsRenderingTests: XCTestCase {
             previousWindow?.makeKey()
         }
         let profiles = GameMappingProfiles.load()
+        var mouseMode = MouseModeSettings()
+        mouseMode.isEnabled = true
         let settings = XDRSettingsView(chinese: true, keyboardNeedsHostUpdate: false, mouseNeedsHostUpdate: false,
+            mouseModeNeedsHostUpdate: false, canArrangeMouseButtons: true,
             canResetPencil: true,
             values: .init(appearance: .dark, pencilCursor: .load(), followsSystemGlass: true, glassTransparency: 0.5,
                           hudVisible: true, hudMetrics: .load(), oledProtectEnabled: false, lowLatencyPCMAudio: false,
                           lightweightStreamOverlays: true, inputCaptureEnabled: true, palmRejectionEnabled: true,
                           zbrushMaskEnabled: false, zBrushPressurePercent: 100, customGestureBindings: .load(),
                           virtualKeyboardLayout: .defaults, gameControlsEnabled: true, gameTouchClickEnabled: true,
-                          gameProfiles: profiles, wiredPortSettings: .load()),
+                          gameProfiles: profiles, mouseMode: mouseMode, wiredPortSettings: .load()),
             onChange: { _ in }, onAction: { _ in })
         window.rootViewController = UIHostingController(rootView: NavigationStack {
             Form { settings.mappingSettings }.navigationTitle("设置")
@@ -239,6 +270,8 @@ final class GameControlsRenderingTests: XCTestCase {
                                     mouseNeedsHostUpdate: false, arrange: {})
         })
         try saveScreenshot(window, file: "GameMappingSettings.png")
+        window.rootViewController = UIHostingController(rootView: NavigationStack { settings.mouseModeCustomization })
+        try saveScreenshot(window, file: "MouseModeSettings.png")
     }
 
     func testProtectedDesktopShowsLocalActionCard() throws {

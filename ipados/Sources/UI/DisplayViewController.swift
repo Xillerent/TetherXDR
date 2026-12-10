@@ -178,7 +178,7 @@ final class TelemetryState {
     var hasCanonicalVerdict = false
 }
 
-final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate {
+final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate, CAMetalDisplayLinkDelegate {
     private let metalTouchView = DisplayMetalTouchView()
     private let renderer = MetalVideoRenderer()
     private let decoder = DualVideoDecoderCoordinator()
@@ -199,6 +199,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private let decodeQueue = DispatchQueue(label: "com.tetherxdr.decode", qos: .userInteractive)
 
     private var displayLink: CADisplayLink?
+    private var wiredDisplayLink: CAMetalDisplayLink?
+    private var displayLinksSuspended = false
     private var hudTimer: Timer?
     private var backgroundTransition: UIBackgroundTaskIdentifier = .invalid
     private var backgroundGeneration: UInt64 = 0
@@ -345,7 +347,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     func resumeListener() {
         finishBackgroundTransition(generation: backgroundGeneration)
         updateInputForwarding()
-        displayLink?.isPaused = false
+        displayLinksSuspended = false
+        updateDisplayLinks()
         lastHudSampleTime = CACurrentMediaTime()
         if !manuallyDisconnected { startSelectedConnection() }
     }
@@ -353,7 +356,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     func suspendListener() {
         setVirtualKeyboardSceneActive(false)
         metalTouchView.setInputCaptureEnabled(false)
-        displayLink?.isPaused = true
+        displayLinksSuspended = true
+        updateDisplayLinks()
         guard !manuallyDisconnected || awaitingDisconnect else { return }
         finishBackgroundTransition(generation: backgroundGeneration)
         backgroundGeneration &+= 1
@@ -405,6 +409,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     deinit {
         displayLink?.invalidate()
+        wiredDisplayLink?.invalidate()
         hudTimer?.invalidate()
         server.stop()
         webRTC.disconnect()
@@ -1491,6 +1496,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func endStream() {
         telemetry.connected = false
+        updateDisplayLinks()
         statsLock.lock()
         presentedFramesInWindow = 0
         webRTCFramesInWindow = 0
@@ -1607,6 +1613,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             DispatchQueue.main.async {
                 guard let self, !self.manuallyDisconnected else { return }
                 self.telemetry.connected = connected
+                self.updateDisplayLinks()
                 self.telemetry.statusText = msg
                 self.displayPickerState?.isConnected = connected
                 self.displayPickerState?.connectionStatus = msg
@@ -1628,6 +1635,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 let name = names.indices.contains(Int(stage)) ? names[Int(stage)] : "Windows"
                 let detail = code == 0 ? "" : " · Code \(code)"
                 self.telemetry.connected = false
+                self.updateDisplayLinks()
                 self.telemetry.statusText = self.isChinese ? "已连上 Windows · 等待\(name)\(detail)" : "Windows connected · waiting for \(name)\(detail)"
                 self.displayPickerState?.isConnected = false
                 self.displayPickerState?.connectionStatus = self.telemetry.statusText
@@ -1972,12 +1980,41 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         displayLink = link
+
+        #if !targetEnvironment(simulator)
+        if renderer != nil {
+            let wired = CAMetalDisplayLink(metalLayer: metalTouchView.metalLayer)
+            wired.delegate = self
+            wired.preferredFrameRateRange = link.preferredFrameRateRange
+            wired.preferredFrameLatency = 1
+            wired.isPaused = true
+            wired.add(to: .main, forMode: .common)
+            wiredDisplayLink = wired
+        }
+        #endif
+        updateDisplayLinks()
     }
 
-    @objc private func onVSync() {
+    private func updateDisplayLinks() {
+        let usesWiredLink = wiredDisplayLink != nil && telemetry.connected &&
+            !connectionPreferences.wireless && !connectionPreferences.webRTC
+        displayLink?.isPaused = displayLinksSuspended || usesWiredLink
+        wiredDisplayLink?.isPaused = displayLinksSuspended || !usesWiredLink
+    }
+
+    func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
+        countDisplayTick()
+        renderer?.renderOnVSync(screen: view.window?.screen ?? UIScreen.main, drawable: update.drawable)
+    }
+
+    private func countDisplayTick() {
         statsLock.lock()
         vsyncCallbacksInWindow += 1
         statsLock.unlock()
+    }
+
+    @objc private func onVSync() {
+        countDisplayTick()
         if !webRTCLowLatencyMode, connectionPreferences.webRTC, let webRTCMetalView, webRTCDrawableProxy != nil,
            !webRTCVideoView.isHidden {
             webRTCMetalView.draw()

@@ -157,7 +157,7 @@ final class MetalVideoRenderer {
         frameLock.unlock()
     }
 
-    func renderOnVSync(screen: UIScreen?) {
+    func renderOnVSync(screen: UIScreen?, drawable displayLinkDrawable: CAMetalDrawable? = nil) {
         guard let layer = metalLayer, let cache = textureCache else { return }
 
         frameLock.lock()
@@ -182,7 +182,9 @@ final class MetalVideoRenderer {
         let renderStart = CACurrentMediaTime()
 
         autoreleasepool {
-            guard let drawable = layer.nextDrawable(),
+            // The wired Metal display link supplies a drawable with its update.
+            // Acquiring it here can otherwise block a display-link callback.
+            guard let drawable = displayLinkDrawable ?? layer.nextDrawable(),
                   let cmdBuf = commandQueue.makeCommandBuffer() else { return }
 
             var cvMetalTextures: [CVMetalTexture] = []
@@ -272,7 +274,7 @@ final class MetalVideoRenderer {
                 }
             }
             #endif
-            cmdBuf.present(drawable)
+            if displayLinkDrawable == nil { cmdBuf.present(drawable) }
             cmdBuf.addCompletedHandler { [weak self, cvMetalTextures] completedBuffer in
                 _ = cvMetalTextures // Retain CoreVideo wrappers until GPU work completes.
                 guard let self else { return }
@@ -325,6 +327,8 @@ final class MetalVideoRenderer {
             } else {
                 cmdBuf.commit()
             }
+            // CAMetalDisplayLink requires a direct present after queue submission.
+            if displayLinkDrawable != nil { drawable.present() }
             if !isBlack, generation != nil {
                 let elapsed = snapshot.map { max(0, (renderStart - $0.decodeReadyTime) * 1_000_000) } ?? 0
                 onFrameSubmitted?(UInt32(clamping: Int(elapsed)))

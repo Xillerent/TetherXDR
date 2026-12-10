@@ -33,7 +33,7 @@ if (!(Test-Path -LiteralPath $runtime) -and (Test-Path -LiteralPath $previous)) 
 $packageHash = (Get-FileHash -LiteralPath $Package -Algorithm SHA256).Hash
 $manifest = Join-Path (Split-Path -Parent (Split-Path -Parent $Package)) "artifacts.json"
 if (Test-Path -LiteralPath $manifest -PathType Leaf) {
-    $details = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    $details = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
     $expected = $details.artifacts | Where-Object file -eq ([IO.Path]::GetFileName($Package)) | Select-Object -First 1
     if (!$expected -or $expected.sha256 -ne $packageHash) {
         throw "The Windows archive does not match its release manifest: $Package"
@@ -46,7 +46,7 @@ if (Test-Path -LiteralPath $runtime) {
         throw "The fixed Windows directory already contains an unmanaged runtime: $runtime"
     }
     try {
-        $installed = Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json
+        $installed = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
     } catch {
         $installed = $null
     }

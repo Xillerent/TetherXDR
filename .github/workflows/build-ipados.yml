@@ -20,19 +20,33 @@ on:
         description: "Release version label (e.g. v0.1.0-alpha)"
         required: false
         default: "v0.1.0-alpha"
+      source_sha:
+        description: "Exact source commit"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   build-ipados-ipa:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_sha }}
+
+      - name: Select Xcode and verify application source
+        env:
+          TETHER_EXPECTED_SHA: ${{ inputs.source_sha }}
+        run: |
+          sudo xcode-select --switch /Applications/Xcode_26.0.1.app/Contents/Developer
+          actual="$(git rev-parse HEAD)"
+          test "$actual" = "$TETHER_EXPECTED_SHA"
+          echo "TETHER_SOURCE_SHA=$actual"
 
       - name: Show Xcode version
         run: |

@@ -17,9 +17,9 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: "Release version label (e.g. v0.1.0-alpha)"
+        description: "Release version label (e.g. v1.0)"
         required: false
-        default: "v0.1.0-alpha"
+        default: "v1.0"
 
 permissions:
   contents: read
@@ -38,6 +38,16 @@ jobs:
         run: |
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Read release metadata
+        id: release
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          version = json.loads(Path("release-version.json").read_text())
+          print(f"version_tag={version['versionTag']}")
+          PY
 
       - name: Test ANSI keyboard mapping and persistence
         working-directory: ipados
@@ -223,8 +233,8 @@ jobs:
 
           version = json.loads(Path("../release-version.json").read_text())
           plist = plistlib.loads(Path(sys.argv[1]).read_bytes())
-          expected = (version["version"], str(version["buildNumber"]))
-          actual = (plist["TetherXDRReleaseVersion"], plist["CFBundleVersion"])
+          expected = (version["version"], version["displayVersion"], str(version["buildNumber"]))
+          actual = (plist["CFBundleShortVersionString"], plist["TetherXDRReleaseVersion"], plist["CFBundleVersion"])
           if actual != expected:
               sys.exit(f"iPadOS release version/build {actual} does not match {expected}")
           PY
@@ -236,6 +246,6 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: TetherXDR-iPad-unsigned-${{ github.event.inputs.version_tag || 'latest' }}
+          name: TetherXDR-iPad-unsigned-${{ steps.release.outputs.version_tag }}
           path: ipados/TetherXDR-iPad-unsigned.ipa
           retention-days: 30

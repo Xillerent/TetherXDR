@@ -1,4 +1,5 @@
 #include "capture/dxgi_capture.h"
+#include "capture/frame_wait.h"
 #include "core/clock.h"
 #include "core/logger.h"
 
@@ -24,7 +25,6 @@ namespace directx = winrt::Windows::Graphics::DirectX;
 class DxgiCapture::GraphicsCapture {
 public:
     ~GraphicsCapture() {
-        frame_ = nullptr;
         try {
             if (session_) session_.Close();
             if (pool_) pool_.Close();
@@ -87,27 +87,35 @@ public:
         }
     }
 
-    int Acquire(uint32_t timeoutMs, ID3D11Texture2D** texture, uint32_t* sourceFrameAgeUs,
+    int Acquire(uint32_t timeoutMs, wgc::Direct3D11CaptureFrame& frame,
+                ID3D11Texture2D** texture, uint32_t* sourceFrameAgeUs,
                 bool* sourceFrameAgeValid) {
         try {
             if (sourceFrameAgeUs) *sourceFrameAgeUs = 0;
             if (sourceFrameAgeValid) *sourceFrameAgeValid = false;
-            frame_ = nullptr;
-            auto next = pool_.TryGetNextFrame();
-            if (!next && WaitForSingleObject(signal_->event.get(), timeoutMs) == WAIT_OBJECT_0)
-                next = pool_.TryGetNextFrame();
-            if (signal_->closed.load()) return -1;
-            if (!next) return 0;
-            frame_ = next;
+            wgc::Direct3D11CaptureFrame next{nullptr};
+            const int status = WaitForCaptureFrame(timeoutMs,
+                [&] {
+                    if (signal_->closed.load()) return -1;
+                    next = pool_.TryGetNextFrame();
+                    return signal_->closed.load() ? -1 : (next ? 1 : 0);
+                },
+                [&](uint32_t remainingMs) {
+                    const DWORD wake = WaitForSingleObject(signal_->event.get(), remainingMs);
+                    if (wake == WAIT_FAILED) return -1;
+                    return wake == WAIT_OBJECT_0 ? 1 : 0;
+                });
+            if (status <= 0) return status;
+            frame = next;
             for (int index = 1; index < kBuffers; ++index) {
                 next = pool_.TryGetNextFrame();
                 if (!next) break;
-                frame_ = next;
+                frame = next;
             }
             if (sourceFrameAgeUs) {
                 // SystemRelativeTime is the compositor's QPC timestamp, represented
                 // as a WinRT TimeSpan in 100 ns ticks. MonotonicClock uses QPC too.
-                const auto timestamp = frame_.SystemRelativeTime().count();
+                const auto timestamp = frame.SystemRelativeTime().count();
                 if (timestamp > 0) {
                     const uint64_t frameQpcUs = static_cast<uint64_t>(timestamp) / 10;
                     const uint64_t nowUs = MonotonicClock::NowMicros();
@@ -117,9 +125,9 @@ public:
                     }
                 }
             }
-            const auto content = frame_.ContentSize();
+            const auto content = frame.ContentSize();
             if (content.Width != size_.Width || content.Height != size_.Height) return -1;
-            const auto access = frame_.Surface().as<
+            const auto access = frame.Surface().as<
                 ::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
             winrt::check_hresult(access->GetInterface(IID_PPV_ARGS(texture)));
             return 1;
@@ -130,7 +138,9 @@ public:
     }
 
 private:
-    static constexpr int kBuffers = 2;
+    // Leave the compositor a free surface while an arrival races the current
+    // GPU submission. Acquire always drains to the newest available frame.
+    static constexpr int kBuffers = 3;
     struct FrameSignal {
         winrt::handle event{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
         std::atomic<bool> closed{false};
@@ -138,7 +148,6 @@ private:
     std::shared_ptr<FrameSignal> signal_ = std::make_shared<FrameSignal>();
     CO_MTA_USAGE_COOKIE mta_ = nullptr;
     winrt::Windows::Graphics::SizeInt32 size_{};
-    wgc::Direct3D11CaptureFrame frame_{nullptr};
     wgc::Direct3D11CaptureFramePool pool_{nullptr};
     wgc::GraphicsCaptureSession session_{nullptr};
     bool cursor_capture_setting_available_ = false;
@@ -766,13 +775,16 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
         }
     }
     DXGI_OUTDUPL_FRAME_INFO frameInfo{};
+    // The copy and conversion below are submitted before returning. Release the
+    // capture pool slot here, before NVENC and USB delivery, even on errors.
+    wgc::Direct3D11CaptureFrame sourceFrame{nullptr};
     ComPtr<ID3D11Texture2D> srcTex;
     HRESULT hr = S_OK;
     bool pointerChanged = false;
     uint32_t sourceFrameAgeUs = 0;
     bool sourceFrameAgeValid = false;
     if (graphics_capture_) {
-        const int status = graphics_capture_->Acquire(timeoutMs, &srcTex, &sourceFrameAgeUs,
+        const int status = graphics_capture_->Acquire(timeoutMs, sourceFrame, &srcTex, &sourceFrameAgeUs,
                                                       &sourceFrameAgeValid);
         if (status <= 0) return status;
     } else {
@@ -800,7 +812,14 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
         duplication_->ReleaseFrame();
         return 0;
     }
-    if (!cached) {
+    // WGC can expose the frame as a shader input on the encoding adapter.
+    // Keep the view local to this frame. DXGI pointer-only updates and WGC
+    // surfaces without shader binding still need the cached desktop copy.
+    ComPtr<ID3D11ShaderResourceView> directView;
+    if (graphics_capture_ && (srcDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE)) {
+        device_->CreateShaderResourceView(srcTex.Get(), nullptr, &directView);
+    }
+    if (!directView && !cached) {
         acquired_copy_.Reset();
         acquired_srv_.Reset();
         cross_adapter_readback_.Reset();
@@ -848,7 +867,7 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
         }
         context_->UpdateSubresource(acquired_copy_.Get(), 0, &box, pixels.pData, pixels.RowPitch, 0);
         capture_context_->Unmap(cross_adapter_readback_.Get(), 0);
-    } else if (!pointerOnly) {
+    } else if (!pointerOnly && !directView) {
         context_->CopyResource(acquired_copy_.Get(), srcTex.Get());
     }
     if (duplication_) duplication_->ReleaseFrame();
@@ -865,7 +884,7 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
     cb->outW = out_width_;
     cb->outH = out_height_;
     cb->colorSpace = static_cast<uint32_t>(color_space_);
-    cb->isScRgbFp16 = (acquired_format_ == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1u : 0u;
+    cb->isScRgbFp16 = (srcDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1u : 0u;
     cb->dual444 = dual_444_ ? 1u : 0u;
     cb->rotation = static_cast<uint32_t>(output_rotation_);
     cb->enableNv12Dither = sdr_h264_ ? 1u : 0u;
@@ -877,7 +896,8 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
         return -1;
     }
 
-    ID3D11ShaderResourceView* srvs[] = { acquired_srv_.Get(), cursor_.GetShapeView() };
+    ID3D11ShaderResourceView* srvs[] = {
+        directView ? directView.Get() : acquired_srv_.Get(), cursor_.GetShapeView() };
     ID3D11SamplerState* samplers[] = { linear_sampler_.Get() };
     ID3D11Buffer* cbs[] = { cb_params_.Get(), cursor_.GetConstantBuffer() };
     context_->CSSetShaderResources(0, ARRAYSIZE(srvs), srvs);
@@ -908,7 +928,7 @@ int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& ou
     outFrame.chroma_p010 = dual_444_ ? chroma_p010_.Get() : nullptr;
     outFrame.width = out_width_;
     outFrame.height = out_height_;
-    outFrame.is_hdr_scrgb = !sdr_h264_ && (acquired_format_ == DXGI_FORMAT_R16G16B16A16_FLOAT);
+    outFrame.is_hdr_scrgb = !sdr_h264_ && (srcDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
     outFrame.capture_us = static_cast<uint32_t>(t1 - t0);
     outFrame.convert_us = static_cast<uint32_t>(t2 - t1);
     outFrame.capture_qpc_us = t0;

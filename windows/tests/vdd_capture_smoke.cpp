@@ -235,20 +235,67 @@ bool VerifyDesktopPattern(HWND window, int frameIndex, int attempts = 1) {
     }
     bool valid = false;
     if (g_scrollMode) {
-        const int x = 2;
+        // Both 24 px margins are clear of text, shapes and horizontal strokes.
+        // Avoid the vertical grid at multiples of 32. A capture outline can
+        // cover the old x=2 probe, so compare both stripes in BOTH margins.
+        if (width < 512 || !g_scrollDc || g_scrollHeight != height || g_scrollBlitFailed) {
+            ReleaseDC(nullptr, desktop);
+            std::cerr << "Invalid scroll document or paint: size=" << width << 'x' << height
+                      << " documentHeight=" << g_scrollHeight << " blitFailed=" << g_scrollBlitFailed << '\n';
+            return false;
+        }
+        const int rightX = (width - 16) % 32 == 0 ? width - 12 : width - 16;
         const int y = height / 2;
-        const int sourceY = (g_patternFrame * 7) % height;
-        const COLORREF expected = ((sourceY + y) & 1) ? RGB(244, 247, 250) : RGB(188, 211, 228);
-        for (int attempt = 0; attempt < attempts && !valid; ++attempt) {
-            const COLORREF actual = GetPixel(desktop, origin.x + x, origin.y + y);
-            valid = actual != CLR_INVALID &&
+        const int sourceY = (frameIndex * 7) % height + y;
+        const auto matches = [](COLORREF actual, COLORREF expected) {
+            return actual != CLR_INVALID &&
                 std::abs(static_cast<int>(GetRValue(actual)) - GetRValue(expected)) <= 32 &&
                 std::abs(static_cast<int>(GetGValue(actual)) - GetGValue(expected)) <= 32 &&
                 std::abs(static_cast<int>(GetBValue(actual)) - GetBValue(expected)) <= 32;
+        };
+        struct Probe {
+            int x;
+            int row;
+            COLORREF expected = CLR_INVALID;
+            COLORREF document = CLR_INVALID;
+            COLORREF desktop = CLR_INVALID;
+        };
+        std::array<Probe, 5> probes{{{16, 0}, {16, 1}, {rightX, 0}, {rightX, 1}, {2, 0}}};
+        for (auto& probe : probes) {
+            const int row = sourceY + probe.row;
+            probe.expected = ((row % height) & 1) ? RGB(244, 247, 250) : RGB(188, 211, 228);
+            probe.document = GetPixel(g_scrollDc, probe.x, row);
+        }
+        for (int attempt = 0; attempt < attempts && !valid; ++attempt) {
+            valid = true;
+            for (auto& probe : probes) {
+                probe.desktop = GetPixel(desktop, origin.x + probe.x, origin.y + y + probe.row);
+                if (!matches(probe.document, probe.expected) ||
+                    (probe.x != 2 && !matches(probe.desktop, probe.expected))) valid = false;
+            }
             if (!valid && attempt + 1 < attempts) Sleep(10);
         }
         ReleaseDC(nullptr, desktop);
-        if (!valid) std::cerr << "Desktop pixel verification failed for the synthetic scroll pattern.\n";
+        const auto& edge = probes.back();
+        if (!valid || !matches(edge.desktop, edge.expected)) {
+            auto& log = valid ? std::cout : std::cerr;
+            const auto rgb = [&](COLORREF color) {
+                if (color == CLR_INVALID) log << "invalid";
+                else log << int(GetRValue(color)) << ',' << int(GetGValue(color)) << ',' << int(GetBValue(color));
+            };
+            log << (valid ? "Scroll interior verified; edge differs" : "Desktop pixel verification failed for synthetic scroll")
+                << " frame=" << frameIndex << " origin=" << origin.x << ',' << origin.y
+                << " size=" << width << 'x' << height << " sourceY=" << sourceY << '\n';
+            for (const auto& probe : probes) {
+                log << "  x=" << probe.x << " y=" << y + probe.row << " expected=";
+                rgb(probe.expected);
+                log << " document=";
+                rgb(probe.document);
+                log << " desktop=";
+                rgb(probe.desktop);
+                log << '\n';
+            }
+        }
         return valid;
     }
     COLORREF actualMarker = CLR_INVALID;

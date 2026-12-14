@@ -314,6 +314,8 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
         std::lock_guard<std::mutex> sendLock(send_mu_);
         sock_ = s;
         wireless_crypto_ = std::move(wireless);
+        usb_waiting_since_us_.store(0);
+        last_usb_ping_us_ = 0;
         active_type_.store(type);
         connected_.store(true);
     }
@@ -422,6 +424,26 @@ bool WiredTransport::SendPacket(PacketType type, const void* payload, uint32_t p
     if (webrtc_session_) return webrtc_session_->Send(hdr, payload);
 #endif
     if (sock_ == INVALID_SOCKET) return false;
+
+    if (type == PacketType::Ping && active_type_.load() == ActiveTransport::Usb) {
+        // The local Apple service can keep accepting writes after the iPad is
+        // gone. Reuse the engine's 0.5-2 s pings rather than timing out recv()
+        // on an idle stream. A long pause in the sender (e.g. host sleep)
+        // starts a fresh window, so the first ping after resume is always sent.
+        constexpr uint64_t kMaxPingGapUs = 4'000'000;
+        constexpr uint64_t kUsbSilenceUs = 8'000'000;
+        const uint64_t now = hdr.timestamp_us;
+        uint64_t first = usb_waiting_since_us_.load();
+        if (!first || now < last_usb_ping_us_ || now - last_usb_ping_us_ > kMaxPingGapUs) {
+            usb_waiting_since_us_.store(now);
+        } else if (now - first >= kUsbSilenceUs &&
+                   usb_waiting_since_us_.compare_exchange_strong(first, 0)) {
+            TXDR_LOG_WARN("USB tunnel unresponsive for 8 s despite pings; reconnecting.");
+            BreakSocketLocked();
+            return false;
+        }
+        last_usb_ping_us_ = now;
+    }
 
     WSABUF bufs[2];
     DWORD bufCount = 1;
@@ -623,6 +645,9 @@ void WiredTransport::RecvLoop(SOCKET socket) {
             if (hdr.payload_size > 0 && !recvExact(payload.data(), hdr.payload_size)) break;
         }
 
+        // Any complete protocol packet proves the return path works, even
+        // when an individual Pong was delayed or its timestamp was stale.
+        if (active_type_.load() == ActiveTransport::Usb) usb_waiting_since_us_.store(0);
         if (on_packet_) {
             on_packet_(hdr, payload);
         }

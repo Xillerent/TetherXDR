@@ -16,7 +16,7 @@ if (-not $VersionTag) {
     }
     return
 }
-if ($VersionTag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?$') {
+if ($VersionTag -notmatch '^v[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[A-Za-z0-9.-]+)?$') {
     throw "Invalid version tag: $VersionTag"
 }
 

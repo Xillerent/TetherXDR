@@ -8,7 +8,7 @@ $releaseLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileA
 try {
     $entries = @(Get-ChildItem -LiteralPath $releaseRoot -Directory | ForEach-Object {
         $tag = $_.Name
-        if ($tag -notmatch '^v\d+\.\d+\.\d+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$') { return }
+        if ($tag -notmatch '^v\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$') { return }
         $binaryDir = Join-Path $_.FullName "binaries"
         $windowsName = "TetherXDR-Windows-x64-$tag.zip"
         $ipadosName = "TetherXDR-iPadOS-$tag-unsigned.ipa"

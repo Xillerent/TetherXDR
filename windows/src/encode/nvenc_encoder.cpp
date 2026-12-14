@@ -148,6 +148,13 @@ public:
         NV_ENC_CONFIG config = config_;
         config.rcParams.averageBitRate = std::max<uint32_t>(bitrate, sdr_h264_ ? 100000u : 1000000u);
         config.rcParams.maxBitRate = config.rcParams.averageBitRate;
+        // Keep the low-latency one-frame VBV bound after a congestion cut.
+        // Leaving the original buffer in place permits bursts at the old rate.
+        if (sdr_h264_ && config.rcParams.strictGOPTarget && init_.frameRateNum) {
+            const uint32_t frameBudget = config.rcParams.averageBitRate / init_.frameRateNum;
+            config.rcParams.vbvBufferSize = frameBudget;
+            config.rcParams.vbvInitialDelay = frameBudget;
+        }
         NV_ENC_INITIALIZE_PARAMS init = init_;
         init.encodeConfig = &config;
         NV_ENC_RECONFIGURE_PARAMS params{};
@@ -367,19 +374,22 @@ bool DualNvEncEngine::EncodeFrame(ID3D11Texture2D* baseTexture, ID3D11Texture2D*
     const auto start = Clock::now();
     bool baseKey = false, chromaKey = false;
     const uint64_t frameIndex = frame_index_++;
-    if (!base_->Submit(baseTexture, forceIdr, frameIndex, last_error_)) return false;
-    if (dual_) {
-        std::string chromaError;
-        if (!chromaP010 || !chroma_ || !chroma_->Submit(chromaP010, forceIdr, frameIndex, chromaError)) {
+    // The stacked Cb/Cr input is twice as tall. Start it first so both
+    // sessions can overlap, while still collecting and transmitting Y first.
+    if (dual_ && (!chromaP010 || !chroma_)) {
+        last_error_ = "Chroma NVENC session or input is unavailable.";
+        return false;
+    }
+    if (dual_ && !chroma_->Submit(chromaP010, forceIdr, frameIndex, last_error_)) return false;
+    if (!base_->Submit(baseTexture, forceIdr, frameIndex, last_error_)) {
+        if (dual_) {
             std::vector<uint8_t> discarded;
             bool discardedKey = false;
             std::string drainError;
-            const bool drained = base_->Complete(discarded, discardedKey, drainError);
-            last_error_ = chromaError.empty() ? "Chroma NVENC session is unavailable." : chromaError;
-            if (!drained) last_error_ += " Base submission cleanup also failed: " + drainError;
-            clearResult();
-            return false;
+            if (!chroma_->Complete(discarded, discardedKey, drainError))
+                last_error_ += " Chroma submission cleanup also failed: " + drainError;
         }
+        return false;
     }
     std::string baseError, chromaError;
     const bool baseOk = base_->Complete(result.base_bitstream, baseKey, baseError);

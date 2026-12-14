@@ -9,15 +9,17 @@ void AdaptiveRateController::Reset(uint32_t initialKbps, uint32_t capKbps, uint1
     bitrate_kbps_ = std::clamp(initialKbps, std::min<uint32_t>(350, cap_kbps_), cap_kbps_);
     cap_fps_ = std::max<uint16_t>(15, capFps);
     send_fps_ = cap_fps_;
-    congestion_since_us_ = clean_since_us_ = 0;
+    congestion_since_us_ = clean_since_us_ = probe_since_us_ = 0;
     congestion_samples_ = 0;
     state_ = WebRtcAdaptationState::Probing;
 }
 
 AdaptiveRateDecision AdaptiveRateController::Update(uint64_t now, bool feedbackPresent,
-        bool feedbackStale, bool congested, bool severe, bool queuePressure, uint32_t deliveredKbps) {
+        bool feedbackStale, bool congested, bool severe, bool queuePressure, uint32_t deliveredKbps,
+        bool allowBitrateProbe) {
     const uint32_t beforeRate = bitrate_kbps_;
     const uint16_t beforeFps = send_fps_;
+    if (!feedbackPresent || feedbackStale || congested || !allowBitrateProbe) probe_since_us_ = 0;
     if (!feedbackPresent) {
         state_ = WebRtcAdaptationState::Unavailable;
     } else if (feedbackStale) {
@@ -50,10 +52,16 @@ AdaptiveRateDecision AdaptiveRateController::Update(uint64_t now, bool feedbackP
         congestion_since_us_ = 0;
         congestion_samples_ = 0;
         if (clean_since_us_ == 0) clean_since_us_ = now;
+        if (allowBitrateProbe && probe_since_us_ == 0) probe_since_us_ = now;
         if (bitrate_kbps_ < cap_kbps_ || send_fps_ < cap_fps_) {
             state_ = WebRtcAdaptationState::Recovering;
-            if (now >= clean_since_us_ && now - clean_since_us_ >= 10000000ULL) {
+            // A quiet desktop can recover cadence, but says nothing about how
+            // much video the path will carry when motion resumes.
+            if (probe_since_us_ && now >= probe_since_us_ && now - probe_since_us_ >= 10000000ULL) {
                 bitrate_kbps_ = std::min(cap_kbps_, bitrate_kbps_ + std::max<uint32_t>(100, cap_kbps_ / 20));
+                probe_since_us_ = now;
+            }
+            if (now >= clean_since_us_ && now - clean_since_us_ >= 10000000ULL) {
                 if (send_fps_ < cap_fps_) send_fps_ = static_cast<uint16_t>(std::min<int>(cap_fps_, send_fps_ + 5));
                 clean_since_us_ = now;
             }

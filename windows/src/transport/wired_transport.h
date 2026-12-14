@@ -82,6 +82,9 @@ private:
     std::atomic<uint16_t> active_port_{0};
     bool winsock_ok_ = false;
     std::atomic<uint64_t> send_seq_{1};
+    // Only the sender advances the ping window. RecvLoop clears it on a full packet.
+    std::atomic<uint64_t> usb_waiting_since_us_{0};
+    uint64_t last_usb_ping_us_ = 0; // send_mu_
     // lifecycle_mu_ owns recv_thread_; send_mu_ protects sock_ and serializes whole frames.
     std::mutex lifecycle_mu_;
     std::mutex send_mu_;

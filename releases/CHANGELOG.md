@@ -2,6 +2,12 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v1.0 正式版 · Build 68 · 2026-12-14
+
+- Windows 将新版控制面板、USB 断线恢复、画面采集等待和无线动态码率调整纳入正式版。Windows 安装包基于本地 Build 67。
+- iPadOS 沿用 Build 62 的有线 Metal 显示同步、Apple Pencil 输入、鼠标模式和手势设置。
+- 两端均显示「v1.0 正式版」，构建号统一为 68。请从[同一发布页](https://github.com/Xillerent/TetherXDR/releases/tag/v1.0)下载配套包。iPadOS 的 IPA 需要自行签名。
+
 ## v0.1.0-alpha.55 · Build 57 · 2026-12-10
 
 - Windows 点击「应用 WebRTC 设置」后保存当前信令、STUN、TURN、出口网卡和中继选项，下次启动自动恢复。

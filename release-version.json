@@ -1,9 +1,10 @@
 {
-  "version": "0.1.0-alpha.60",
-  "versionTag": "v0.1.0-alpha.60",
-  "buildNumber": 62,
-  "major": 0,
-  "minor": 1,
+  "version": "1.0",
+  "versionTag": "v1.0",
+  "displayVersion": "v1.0 正式版",
+  "buildNumber": 68,
+  "major": 1,
+  "minor": 0,
   "patch": 0,
-  "status": "development"
+  "status": "stable"
 }

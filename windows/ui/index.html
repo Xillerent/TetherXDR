@@ -6,137 +6,185 @@
 <title>TetherXDR Studio</title>
 <style>
   :root {
-    color-scheme: light;
+    color-scheme:light;
     --shade-1:#4f9cd6; --shade-2:#4282b3; --shade-3:#33648a; --shade-4:#244661; --shade-5:#152938;
-    --split-a:#c06650; --split-b:#b18a42;
-    --neutral:#f2f6f8;
-    --bg:color-mix(in srgb,var(--shade-2) 10%,var(--neutral));
-    --text:color-mix(in srgb,var(--shade-5) 88%,#283440);
-    --muted:color-mix(in srgb,var(--shade-4) 78%,#6e7984);
-    --accent:var(--shade-4);
-    --card:color-mix(in srgb,#fff 72%,var(--bg));
-    --card-border:color-mix(in srgb,var(--shade-3) 17%,transparent);
-    --ok:#3d795f; --warn:#95662c;
+    --split-a:#c06650; --split-b:#b18a42; --hue:206;
+    --tint:hsl(var(--hue) 90% 67%); --iris:hsl(calc(var(--hue) + 43) 86% 75%);
+    --aqua:hsl(calc(var(--hue) - 31) 83% 73%);
+    --text:color-mix(in srgb,var(--shade-5) 41%,#14203b);
+    --muted:color-mix(in srgb,var(--shade-4) 23%,#56637a);
+    --accent:color-mix(in srgb,var(--shade-3) 50%,var(--shade-5));
+    --active:color-mix(in srgb,hsl(var(--hue) 78% 48%) 62%,var(--shade-4));
+    --bg:color-mix(in srgb,var(--shade-1) 7%,#f5f7fc);
+    --card:#fcfdff; --card-border:color-mix(in srgb,var(--shade-4) 14%,transparent);
+    --ok:#12936c; --warn:#df8b1d;
+    --panel:var(--card); --rim:var(--card-border); --blur:none;
+    --edge:0 2px 6px #19294a08; --button:#fff; --rail:#f8faff;
+    --spring:cubic-bezier(.22,.87,.27,1);
     font:14px/1.45 "Segoe UI Variable","Segoe UI","Microsoft YaHei UI",sans-serif;
   }
-  *, *::before, *::after { box-sizing:border-box; }
-  body { margin:0; min-width:0; color:var(--text); background:var(--bg); }
-  .has-acrylic body {
-    background:linear-gradient(125deg,
-      color-mix(in srgb,var(--bg) 79%,transparent),
-      color-mix(in srgb,var(--neutral) 89%,transparent) 72%);
+  :root:is([data-theme=green],[data-theme=amber]) { --active:color-mix(in srgb,hsl(var(--hue) 78% 37%) 45%,var(--shade-4)); }
+  *,:before,:after { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); }
+  /* Transparency affects the material, never foreground text or icon opacity. */
+  :root.glass {
+    --transparency:58%;
+    --panel:linear-gradient(122deg,rgba(255,255,255,.22),rgba(255,255,255,.01) 43%,rgba(255,255,255,.11)),
+      color-mix(in srgb,white calc(100% - var(--transparency) * .84),transparent);
+    --rail:linear-gradient(158deg,#fff5,transparent 57%,#fff2),
+      color-mix(in srgb,#f9fcff calc(100% - var(--transparency) * .85),transparent);
+    --button:color-mix(in srgb,#fff calc(100% - var(--transparency) * .62),transparent);
+    --rim:#ffffffa8; --blur:blur(20px) saturate(135%);
+    --edge:inset 0 1px 0 #fffe,inset 1px 0 1px #ffffff50,inset 0 -1px 1px #ffffff70,
+      inset 0 -5px 12px -10px var(--tint),0 1px 2px #203d7410,
+      0 7px 19px -9px color-mix(in srgb,var(--shade-4) 18%,transparent);
   }
-  button, select, input { font:inherit; color:inherit; }
-  button, select, summary, input[type=checkbox], input[type=range] { cursor:pointer; }
-  button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
-    outline:2px solid var(--shade-3); outline-offset:2px;
+  .glass body {
+    background:
+      radial-gradient(ellipse 61% 74% at 100% 0%,color-mix(in srgb,var(--iris) 48%,transparent),transparent 84%),
+      radial-gradient(ellipse 70% 74% at 4% 5%,color-mix(in srgb,var(--aqua) 51%,transparent),transparent 82%),
+      radial-gradient(ellipse 60% 73% at 85% 100%,color-mix(in srgb,var(--aqua) 38%,transparent),transparent),
+      radial-gradient(ellipse 58% 70% at 0% 107%,color-mix(in srgb,var(--iris) 40%,transparent),transparent),
+      var(--underlay,linear-gradient(125deg,#f5f9ff, color-mix(in srgb,var(--tint) 20%,#f5f8ff) 60%,#fafbff));
   }
+  .glass.has-acrylic body {
+    --underlay:linear-gradient(125deg,rgba(248,251,255,calc(1 - var(--clear) * .39)),rgba(236,242,255,calc(1 - var(--clear) * .48)));
+  }
+  .ambient { display:none; }
+  .glass .ambient { display:block; pointer-events:none; position:fixed; inset:0; width:100%; height:100%; z-index:-1; }
+  button,select,input { font:inherit; color:inherit; }
+  button,select,summary,input[type=checkbox],input[type=range] { cursor:pointer; }
+  :is(button,input,select,summary):focus-visible { outline:2px solid var(--active); outline-offset:3px; }
   h1,h2,h3,p { margin:0; }
   [hidden] { display:none !important; }
-  small { color:var(--muted); font-size:.86rem; }
-  .shell { display:grid; grid-template-columns:218px minmax(0,1fr); height:100dvh; }
-  .rail { display:flex; flex-direction:column; min-height:0; padding:23px 13px 14px; border-right:1px solid var(--card-border); background:color-mix(in srgb,var(--shade-1) 9%,transparent); overflow:auto; }
-  .rail,.work,.log-box { scrollbar-width:thin; scrollbar-color:color-mix(in srgb,var(--shade-3) 38%,transparent) transparent; }
-  .brand { display:flex; align-items:center; gap:11px; margin:0 7px 27px; font-size:19px; font-weight:690; letter-spacing:-.5px; }
-  .mark { position:relative; width:33px; height:33px; flex:none; border-radius:10px; background:linear-gradient(145deg,var(--shade-2),var(--shade-4)); box-shadow:0 3px 8px color-mix(in srgb,var(--shade-5) 20%,transparent),inset 0 1px 1px #fff5; }
-  .mark::before, .mark::after { position:absolute; content:""; width:15px; height:11px; border:1.4px solid #f5f8fe; border-radius:2px; }
-  .mark::before { top:8px; left:7px; }
-  .mark::after { top:13px; left:12px; background:var(--shade-3); }
-  .rail details + details { margin-top:15px; }
-  .rail summary { display:flex; align-items:center; list-style:none; gap:8px; padding:7px 9px; min-height:34px; color:var(--muted); font-size:12px; font-weight:650; border-radius:7px; }
-  .rail summary::-webkit-details-marker { display:none; }
-  .rail summary::after { content:""; width:6px; height:6px; margin:0 2px 4px auto; border:solid currentColor; border-width:0 1px 1px 0; transform:rotate(45deg); }
-  .rail details:not([open]) summary::after { transform:rotate(-45deg); margin-bottom:0; }
-  .rail summary:hover { background:#fff6; }
-  .nav-item { min-height:39px; width:100%; margin:2px 0; display:flex; align-items:center; gap:9px; padding:7px 8px 7px 12px; position:relative; background:transparent; border:1px solid transparent; border-radius:8px; text-align:left; font-size:13px; line-height:1.25; }
+  small { color:var(--muted); font-size:12px; }
+  .symbol-bank { position:absolute; width:0; height:0; overflow:hidden; }
+  .icon { flex:none; width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; }
+  .shell { display:grid; grid-template-columns:clamp(182px,21vw,232px) minmax(0,1fr); height:100dvh; }
+  .rail,.work,.log-box { scrollbar-width:thin; scrollbar-color:color-mix(in srgb,var(--muted) 32%,transparent) transparent; }
+  .rail {
+    margin:12px 0 12px 12px; padding:18px 10px 12px; min-height:0; display:flex; flex-direction:column;
+    background:var(--rail); border:1px solid var(--rim); border-radius:23px;
+    backdrop-filter:var(--blur); box-shadow:var(--edge); overflow:auto;
+  }
+  .brand { display:flex; align-items:center; gap:9px; margin:0 5px 25px; font-size:18px; font-weight:720; letter-spacing:-.65px; }
+  .mark { flex:none; width:34px; height:34px; border-radius:11px; overflow:hidden; box-shadow:0 4px 10px -3px color-mix(in srgb,var(--active) 52%,transparent); }
+  .rail details + details { margin-top:19px; }
+  .rail summary { display:flex; align-items:center; list-style:none; gap:5px; padding:6px 10px; color:var(--muted); font-size:11.5px; font-weight:600; letter-spacing:.04em; border-radius:10px; }
+  summary::-webkit-details-marker { display:none; }
+  .rail summary::after,.diagnostics > summary::after,#webrtcSettings > summary::after {
+    content:""; width:6px; height:6px; margin:0 4px 3px auto;
+    border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:rotate(45deg); flex:none;
+  }
+  details:not([open]) > summary::after { transform:rotate(-45deg); margin-bottom:0; }
+  .rail summary:hover,.nav-item:hover { background:var(--button); }
+  .rail .nav-item:hover .icon { color:var(--active); }
+  .nav-item {
+    width:100%; position:relative; min-height:40px; display:flex; align-items:center; gap:10px; margin:3px 0;
+    padding:8px 10px; background:transparent; border:1px solid transparent; border-radius:13px;
+    font-size:13px; font-weight:500; text-align:left;
+  }
+  .nav-item .icon { color:var(--muted); }
   .nav-item > span:last-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .nav-item:hover { background:#fff7; }
-  .nav-item[aria-current="page"] { border-color:var(--card-border); background:color-mix(in srgb,#fff 58%,var(--shade-1) 14%); color:var(--accent); font-weight:650; }
-  .nav-item:active { background:color-mix(in srgb,var(--shade-1) 18%,var(--card)); }
-  .nav-marker { pointer-events:none; position:absolute; z-index:1; left:2px; top:50%; margin-top:-9px; width:3px; height:18px; border-radius:2px; background:var(--accent); }
-  .glyph { display:inline-grid; place-items:center; width:17px; height:17px; flex:none; color:var(--accent); font:15px/1 "Segoe Fluent Icons","Segoe MDL2 Assets",sans-serif; }
-  .rail-footer { margin-top:auto; padding:16px 7px 1px; display:flex; align-items:center; justify-content:space-between; gap:6px; }
+  .nav-item[aria-current=page] {
+    background:color-mix(in srgb,var(--tint) 12%,white); border-color:var(--rim); color:var(--accent);
+    font-weight:650; box-shadow:0 3px 10px #2939630d,inset 0 1px #fffd;
+  }
+  .glass .nav-item[aria-current=page] { background:linear-gradient(110deg,#fffd,#ffffff75); }
+  .nav-item[aria-current=page] .icon { color:var(--active); stroke-width:2; }
+  .nav-marker { pointer-events:none; position:absolute; z-index:1; left:-1px; top:50%; margin-top:-8px; width:3px; height:16px; border-radius:4px; background:var(--active); }
+  .rail-footer { margin-top:auto; padding:18px 4px 0; display:flex; align-items:center; justify-content:space-between; gap:4px; }
   .version { color:var(--muted); font-size:11px; white-space:nowrap; }
-  #btnLang { min-width:43px; padding-inline:7px; white-space:nowrap; }
+  #btnLang { min-width:36px; min-height:28px; padding:4px 8px; white-space:nowrap; border-radius:10px; }
   .work { overflow:auto; scrollbar-gutter:stable; }
-  .page { padding:24px clamp(17px,3.2vw,32px) 28px; margin:0 auto; max-width:1220px; }
-  .page-head { display:flex; align-items:center; justify-content:space-between; min-height:35px; gap:12px; margin-bottom:15px; }
-  .page-head h1 { font-size:25px; line-height:1.2; font-weight:660; letter-spacing:-.6px; overflow-wrap:anywhere; }
-  .page-head.settings { justify-content:flex-start; gap:9px; }
-  .page-head.settings .glyph { font-size:18px; width:23px; }
-  .pill { display:inline-flex; align-items:center; gap:7px; flex:none; padding:5px 10px; background:#fff9; border:1px solid var(--card-border); border-radius:999px; color:var(--muted); font-size:12px; }
-  .dot { background:var(--warn); width:7px; height:7px; border-radius:50%; }
-  .dot.ok { background:var(--ok); }
-  .btn { padding:7px 11px; min-height:32px; border:1px solid var(--card-border); border-radius:7px; background:var(--card); color:var(--accent); font-weight:620; font-size:12px; }
-  .btn:hover { background:color-mix(in srgb,#fff 62%,var(--shade-1) 36%); }
-  .btn.primary { background:var(--shade-4); border-color:var(--shade-4); color:#f8f9fc; }
-  .btn.primary:hover { background:var(--shade-5); }
-  .hero { display:flex; align-items:center; justify-content:space-between; min-height:146px; padding:20px 25px; border-radius:16px; border:1px solid var(--card-border); box-shadow:0 4px 18px color-mix(in srgb,var(--shade-5) 8%,transparent); background:radial-gradient(ellipse at 94% 3%,color-mix(in srgb,var(--split-b) 23%,transparent),transparent 51%),radial-gradient(ellipse at 89% 106%,color-mix(in srgb,var(--split-a) 25%,transparent),transparent 63%),linear-gradient(109deg,var(--card),color-mix(in srgb,var(--shade-1) 37%,var(--neutral))); }
-  .hero h2 { font-size:21px; font-weight:650; margin-bottom:4px; }
-  .hero p { color:var(--muted); font-size:13px; margin-bottom:13px; max-width:40ch; }
-  .hero-art { position:relative; width:38%; flex:none; height:99px; margin-left:15px; }
-  .hero-art span { position:absolute; display:block; }
-  .hero-art .host { width:74%; height:77%; right:15%; top:3%; background:linear-gradient(145deg,color-mix(in srgb,var(--shade-1) 30%,#fff),var(--shade-3)); border:4px solid var(--shade-4); border-bottom-width:6px; border-radius:8px; box-shadow:0 9px 16px #15293835,inset 0 0 0 1px #fff7; transform:skewY(-5deg); }
-  .hero-art .host::before { position:absolute; content:""; bottom:-16px; left:32%; width:36%; height:3px; border-radius:6px; background:var(--shade-4); }
-  .hero-art .host::after { position:absolute; content:""; bottom:-14px; left:46%; width:8%; height:8px; background:var(--shade-4); }
-  .hero-art .tablet { width:53%; height:63%; right:4%; bottom:1%; background:radial-gradient(ellipse at 78% 14%,color-mix(in srgb,var(--split-b) 64%,#fff),transparent 71%),linear-gradient(130deg,var(--shade-1),var(--shade-3) 62%,var(--split-a)); border:4px solid var(--shade-5); border-radius:10px; box-shadow:0 9px 18px #15293845,inset 0 0 0 1px #fff6; transform:skewY(-5deg); }
-  .section-heading { font-size:15px; font-weight:650; margin:16px 0 9px; }
-  .telemetry-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:7px; }
-  .metric, .diag-item, .card { border:1px solid var(--card-border); background:color-mix(in srgb,var(--card) 88%,transparent); border-radius:10px; min-width:0; }
-  .metric { padding:8px 12px 9px; min-height:66px; }
-  .metric .label, .diag-item span { color:var(--muted); font-size:11px; }
-  .metric .val { font-size:17px; font-weight:655; line-height:1.25; margin:2px 0; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+  .page { padding:20px clamp(17px,2.6vw,38px) 26px; margin:0 auto; max-width:1200px; }
+  .page-head { display:flex; align-items:center; justify-content:space-between; min-height:34px; gap:12px; margin-bottom:14px; }
+  .page-head h1 { font-size:24px; line-height:1.25; font-weight:680; letter-spacing:-.6px; overflow-wrap:anywhere; }
+  .page-head.settings { justify-content:flex-start; gap:10px; }
+  .page-head.settings .icon { width:23px; height:23px; color:var(--accent); }
+  .pill { display:inline-flex; align-items:center; gap:8px; flex:none; padding:5px 11px; background:var(--button); border:1px solid var(--rim); border-radius:999px; color:var(--text); font-size:12px; box-shadow:0 2px 5px #19294708; }
+  .dot { background:var(--warn); color:var(--warn); width:7px; height:7px; border-radius:50%; box-shadow:0 0 0 3px color-mix(in srgb,currentColor 15%,transparent); }
+  .dot.ok { background:var(--ok); color:var(--ok); }
+  .btn { padding:7px 13px; min-height:32px; border:1px solid var(--card-border); border-radius:11px; background:var(--button); color:var(--accent); font-weight:620; font-size:12px; box-shadow:0 2px 4px #263c6508; }
+  .btn:hover { background:#fff; border-color:color-mix(in srgb,var(--active) 38%,transparent); }
+  .btn.primary {
+    display:inline-flex; align-items:center; gap:7px; color:white; border-color:#ffffff3d; border-radius:999px; padding-inline:15px;
+    background:linear-gradient(170deg,color-mix(in srgb,var(--active) 92%,white),var(--active) 48%,var(--accent));
+    box-shadow:inset 0 1px 1px #ffffff63,0 5px 12px -4px color-mix(in srgb,var(--active) 58%,transparent);
+  }
+  .btn.primary:hover { filter:brightness(1.09); }
+  .btn.primary .icon { width:14px; height:14px; stroke-width:2; }
+  .hero,.metric,.card,.diag-strip,.theme-option {
+    min-width:0; border:1px solid var(--rim); box-shadow:var(--edge);
+    border-radius:18px; background:var(--panel); backdrop-filter:var(--blur);
+  }
+  .hero {
+    display:flex; align-items:center; justify-content:space-between; min-height:152px; padding:18px 4%;
+    position:relative; isolation:isolate; overflow:hidden; border-radius:22px;
+  }
+  .hero::before {
+    content:""; position:absolute; inset:0; z-index:-1;
+    background:radial-gradient(ellipse 58% 117% at 91% 4%,color-mix(in srgb,var(--aqua) 70%,transparent),transparent 85%),
+      radial-gradient(ellipse 51% 120% at 81% 114%,color-mix(in srgb,var(--iris) 76%,transparent),transparent),
+      linear-gradient(104deg,#fff3 24%,color-mix(in srgb,var(--tint) 54%,transparent));
+  }
+  .hero-copy { width:57%; overflow-wrap:anywhere; }
+  .hero h2 { font-size:21px; font-weight:670; letter-spacing:-.3px; margin-bottom:4px; }
+  .hero p { color:var(--muted); font-size:12.5px; line-height:1.55; margin-bottom:14px; }
+  .hero-art { position:absolute; right:1.5%; top:3%; width:43%; height:94%; pointer-events:none; }
+  .stream { position:absolute; z-index:-1; right:0; top:0; width:65%; height:100%; pointer-events:none; }
+  .section-heading { font-size:15px; font-weight:650; margin:17px 2px 9px; }
+  .telemetry-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; }
+  .metric { padding:10px 13px; min-height:80px; border-radius:15px; }
+  .metric .label { display:flex; align-items:center; gap:6px; font-weight:550; }
+  .metric .icon { width:15px; height:15px; color:var(--active); stroke-width:1.9; }
+  .metric .label,.diag-item span { color:var(--muted); font-size:12px; }
+  .metric .val { font-size:18px; font-weight:660; line-height:1.25; margin:4px 0 2px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+  .metric .val[data-unit]::after { content:attr(data-unit); margin-left:5px; font-size:12px; font-weight:500; color:var(--muted); }
   .metric .sub { font-size:11px; color:var(--muted); overflow-wrap:anywhere; }
-  .diag-strip { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
-  .diag-item { padding:6px 10px; }
-  .diag-item strong { display:block; font-size:12px; font-weight:600; overflow-wrap:anywhere; }
-  .card { padding:12px 16px; }
-  .row { display:flex; justify-content:space-between; align-items:center; gap:14px; min-height:60px; padding:8px 0; border-bottom:1px solid var(--card-border); }
+  .diag-strip { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); padding:0 14px; column-gap:19px; }
+  .diag-item { min-width:0; padding:9px 1px; }
+  .diag-item:nth-child(n+3) { border-top:1px solid var(--card-border); }
+  .diag-item strong { display:block; margin-top:2px; font-size:12px; font-weight:580; overflow-wrap:anywhere; }
+  .card { padding:6px 18px; }
+  .row { display:flex; justify-content:space-between; align-items:center; gap:14px; min-height:64px; padding:11px 0; border-bottom:1px solid var(--card-border); }
   .row:last-child { border-bottom:0; }
-  .row label { font-size:13px; font-weight:600; }
-  .row small { display:block; margin-top:2px; line-height:1.4; }
+  .row > div { min-width:0; overflow-wrap:anywhere; }
+  .row label { font-size:13.5px; font-weight:600; }
+  .row small { display:block; margin-top:3px; line-height:1.45; }
   select,input[type=text],input[type=password],input[type=number],input:not([type]) {
-    min-height:32px; max-width:100%; padding:5px 9px; border:1px solid var(--card-border); border-radius:7px; background:var(--card); font-size:13px;
+    min-height:34px; max-width:100%; padding:6px 10px; border:1px solid var(--card-border);
+    border-radius:10px; background:var(--button); font-size:13px;
   }
-  .row select { width:min(48%,285px); }
-  .row input[type=range] { width:min(48%,270px); }
-  input[type=range] { accent-color:var(--shade-3); }
-  input[type=checkbox] { appearance:none; flex:none; position:relative; height:20px; width:38px; border:1px solid #737982; border-radius:12px; margin:0 3px; background:#edf0f3; --thumb-x:0px; --thumb-scale:1; }
-  input[type=checkbox]::after { content:""; position:absolute; left:3px; top:3px; height:12px; width:12px; border-radius:50%; background:#59616a; transform:translateX(var(--thumb-x)) scale(var(--thumb-scale)); }
-  input[type=checkbox]:checked { background:var(--accent); border-color:var(--accent); --thumb-x:18px; }
-  input[type=checkbox]:checked::after { background:#fff; }
-  input[type=checkbox]:enabled:hover { --thumb-scale:1.12; }
-  input[type=checkbox]:enabled:active { --thumb-scale:1.2,.92; }
-  input:disabled,select:disabled,button:disabled { opacity:.58; cursor:default; }
-  .dependent-settings { border:0; padding:0; margin:0; min-width:0; }
-  /* Off is a reversible choice; don't disable the switch or its clickable label. */
-  .row:has(input[type=checkbox]:not(:checked)) label { color:#545b63; }
-  .row:has(input[type=checkbox]:not(:checked)) small { color:#60676e; }
-  .row:has(input:disabled,select:disabled) :is(label,small) { color:#70757a; }
-  @media (prefers-reduced-motion:no-preference) {
-    .rail summary::after { transition:transform 140ms ease-out; }
-    .nav-item { transition:background-color 140ms, border-color 140ms, color 120ms; }
-    .page:not([hidden]) > .page-head { animation:page-arrive 175ms cubic-bezier(.2,.8,.2,1) backwards; }
-    @keyframes page-arrive { from { opacity:.45; transform:translateY(5px); } to { opacity:1; transform:none; } }
-    input[type=checkbox] { transition:background-color 155ms ease-out,border-color 155ms ease-out; }
-    input[type=checkbox]::after { transition:transform 175ms cubic-bezier(.18,.85,.2,1),background-color 135ms ease-out; }
-    .row :is(label,small) { transition:color 150ms ease-out; }
-  }
-  @media (forced-colors:active) {
-    .nav-marker { forced-color-adjust:none; background:Highlight; }
-    input[type=checkbox] { forced-color-adjust:none; background:Canvas; border-color:ButtonText; }
-    input[type=checkbox]::after { background:ButtonText; }
-    input[type=checkbox]:checked { background:Highlight; border-color:Highlight; }
-    input[type=checkbox]:checked::after { background:HighlightText; }
-    .row:has(input:disabled,select:disabled) :is(label,small) { color:GrayText; }
-  }
-  .select-with-info { width:min(48%,285px); }
+  select:hover,input:is([type=text],[type=password],[type=number]):hover { border-color:color-mix(in srgb,var(--active) 40%,transparent); }
+  select option { background:var(--card); }
+  .row select,.select-with-info { width:min(48%,285px); flex:none; }
   .select-with-info select { width:100%; }
+  .row input[type=range] { width:min(48%,270px); }
+  input[type=range] { accent-color:var(--active); }
+  input[type=checkbox] {
+    appearance:none; flex:none; position:relative; height:23px; width:41px; border:1px solid #182a4714; border-radius:14px;
+    margin:0 2px; background:#929fb3; box-shadow:inset 0 1px 3px #17224320; --thumb-x:0px; --thumb-scale:1;
+  }
+  input[type=checkbox]::after {
+    content:""; position:absolute; left:2px; top:2px; height:17px; width:17px; border-radius:50%; background:#fff;
+    transform:translateX(var(--thumb-x)) scale(var(--thumb-scale)); box-shadow:0 1px 3px #0c1b3745,inset 0 -1px 2px #28476e21;
+  }
+  input[type=checkbox]:checked { background:var(--active); --thumb-x:18px; }
+  input[type=checkbox]:enabled:hover { --thumb-scale:1.06; }
+  input[type=checkbox]:enabled:active { --thumb-scale:1.13,.92; }
+  input:disabled,select:disabled,button:disabled { opacity:.55; cursor:default; }
+  .dependent-settings { border:0; padding:0; margin:0; min-width:0; }
+  .row:has(input:disabled,select:disabled) :is(label,small) { color:#666f7f; }
+  .diagnostics > summary,#webrtcSettings > summary { display:flex; align-items:center; list-style:none; min-height:35px; gap:8px; font-size:13px; }
+  #webrtcSettings { padding:6px 0; }
+  #pairActions { display:flex; gap:7px; flex-wrap:wrap; }
+  .diagnostics[open] { padding-bottom:14px; }
   .latency-bar,.footer-actions { display:flex; gap:7px; flex-wrap:wrap; }
   .lat-chip { border:1px solid var(--card-border); border-radius:6px; padding:4px 8px; font-size:12px; font-variant-numeric:tabular-nums; }
   .lat-chip b { color:var(--accent); }
   .footer-actions { margin-top:10px; }
-  .log-box { margin-top:10px; height:119px; overflow:auto; padding:9px; border-radius:7px; background:var(--bg); border:1px solid var(--card-border); color:var(--muted); white-space:pre-wrap; overflow-wrap:anywhere; font:11.5px/1.45 Consolas,monospace; }
+  .log-box { margin-top:10px; height:119px; overflow:auto; padding:9px; border-radius:7px; background:var(--button); border:1px solid var(--card-border); color:var(--muted); white-space:pre-wrap; overflow-wrap:anywhere; font:11.5px/1.45 Consolas,monospace; }
   .diagnostics > summary, #webrtcSettings > summary { font-weight:620; padding:5px 0; }
   .diagnostics[open] > summary { margin-bottom:6px; }
   #pairActions, #webrtcSettings { margin-top:10px; }
@@ -147,61 +195,228 @@
   dialog .btn { margin-top:12px; }
   #wirelessKey { display:block; width:100%; margin-top:12px; font-family:Consolas,monospace; }
   #wirelessDialog p { display:flex; flex-wrap:wrap; gap:8px; }
-  .res-info-heading { position:relative; display:grid; grid-template-columns:auto auto; align-items:center; justify-content:start; gap:0 7px; }
-  .res-info-heading small { grid-column:1/-1; }
-  .info-btn { width:19px; height:19px; padding:0; border-radius:50%; border:1px solid var(--card-border); background:var(--card); color:var(--accent); font-size:12px; font-weight:700; }
+  .res-info-heading { position:relative; display:flex; align-items:center; flex-wrap:wrap; gap:0 7px; }
+  .res-info-heading small { flex-basis:100%; }
+  .info-btn { flex:none; width:19px; height:19px; padding:0; border-radius:50%; border:1px solid var(--card-border); background:var(--card); color:var(--accent); font-size:12px; font-weight:700; }
   .res-popover { display:none; position:absolute; z-index:5; top:100%; left:0; width:min(425px,58vw); padding:11px; background:var(--card); border:1px solid var(--card-border); border-radius:9px; box-shadow:0 10px 28px #15293826; }
   .res-info-heading:hover .res-popover,.res-info-heading:focus-within .res-popover { display:block; }
   .res-table { width:100%; border-collapse:collapse; font-size:11px; text-align:left; }
   .res-table td,.res-table th { padding:5px 4px; border-bottom:1px solid var(--card-border); }
   .res-note { margin-top:8px; font-size:11px; color:var(--muted); }
-  .theme-intro { max-width:60ch; color:var(--muted); margin-bottom:17px; }
-  .theme-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:11px; }
-  .theme-option { display:flex; flex-direction:column; min-width:0; gap:9px; padding:12px; text-align:left; background:var(--card); border:1px solid var(--card-border); border-radius:11px; }
-  .theme-option[aria-pressed=true] { border-color:var(--shade-3); box-shadow:0 0 0 1px var(--shade-3); }
-  .theme-option:hover { background:#fffc; }
-  .theme-name { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:14px; font-weight:660; }
-  .theme-option[aria-pressed=true] .theme-name::after { content:"✓"; color:var(--accent); }
-  .swatches,.split-swatches { display:flex; width:100%; overflow:hidden; border-radius:5px; height:31px; }
-  .split-swatches { height:10px; }
-  .swatches span,.split-swatches span { flex:1; }
-  @media (max-width:860px) {
-    .shell { grid-template-columns:193px minmax(0,1fr); }
-    .theme-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .material { padding:5px 18px; }
+  .material .row { min-height:70px; }
+  .material .transparency-row { min-height:57px; }
+  .material-copy { flex:1; }
+  .material-copy label { font-size:15px; cursor:pointer; }
+  .material-icon {
+    display:grid; place-items:center; width:41px; height:41px; flex:none; color:var(--accent); border-radius:14px;
+    background:linear-gradient(146deg,#fffe,color-mix(in srgb,var(--aqua) 50%,#fff) 43%,var(--tint));
+    border:1px solid #fffe; box-shadow:inset 0 2px 4px #fffc,0 3px 9px #1b45851c;
   }
-  @media (max-width:675px) {
-    .shell { grid-template-columns:156px minmax(0,1fr); }
-    .rail { padding-inline:7px; }
-    .brand { font-size:16px; gap:7px; margin-inline:3px; }
-    .page { padding-inline:12px; }
-    .hero { padding:16px; }
-    .hero-art { margin-left:5px; width:35%; }
-    .telemetry-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
-    .row:has(select),.row:has(input[type=text]),.row:has(input[type=password]) { flex-wrap:wrap; gap:5px; }
+  .material-icon .icon { width:24px; height:24px; }
+  .transparency-row label { margin-right:auto; }
+  .transparency-row output {
+    text-align:center; font-variant-numeric:tabular-nums; font-size:12px; font-weight:630;
+    border-radius:9px; background:var(--button); border:1px solid var(--rim); min-width:52px; padding:4px 7px; color:var(--accent);
+  }
+  .transparency-row:has(:disabled) output { opacity:.6; }
+  #glassTransparency { --fill:var(--transparency); width:50%; }
+  input[type=range] { appearance:none; background:transparent; height:28px; margin:0; }
+  input[type=range]::-webkit-slider-runnable-track {
+    height:7px; border-radius:6px; box-shadow:inset 0 1px 2px #17294c1a,0 1px 0 #fffb;
+    background:linear-gradient(90deg,var(--active),var(--tint) var(--fill),#7a8ba438 var(--fill));
+  }
+  input[type=range]::-webkit-slider-thumb {
+    appearance:none; width:21px; height:21px; border-radius:50%; margin-top:-7px;
+    background:linear-gradient(#fff,#f5f9ff); border:1px solid #fff;
+    box-shadow:inset 0 -2px 2px #405e8b14,0 1px 4px #273b6452,0 2px 9px #47679529;
+  }
+  .theme-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
+  .theme-option { display:flex; flex-direction:column; align-items:stretch; gap:9px; padding:9px; text-align:left; border-radius:17px; }
+  .theme-option[aria-pressed=true] { border-color:var(--active); box-shadow:0 0 0 1px var(--active),0 5px 18px -6px color-mix(in srgb,var(--active) 42%,transparent); }
+  .theme-option:hover { border-color:var(--active); }
+  .theme-name { display:flex; align-items:center; justify-content:space-between; gap:4px; font-size:13px; font-weight:620; margin:0 3px 2px; }
+  .theme-name::after { content:""; width:16px; height:16px; border-radius:50%; flex:none; border:1px solid #65799756; }
+  .theme-option[aria-pressed=true] .theme-name::after { content:"✓"; display:grid; place-items:center; font:700 11px/1 "Segoe UI Symbol",sans-serif; color:white; border-color:transparent; background:var(--active); }
+  .theme-preview {
+    display:flex; align-items:flex-end; gap:6px; position:relative; overflow:hidden; padding:8px;
+    height:clamp(66px,10.5vh,110px); border-radius:11px;
+    background:radial-gradient(ellipse at 22% -10%,hsl(calc(var(--sample) - 32) 98% 87%),transparent 65%),
+      linear-gradient(125deg,hsl(var(--sample) 80% 65%),hsl(calc(var(--sample) + 33) 78% 81%));
+  }
+  .theme-preview::before,.theme-preview::after { content:""; position:absolute; inset:-77% -21% 14% 41%; border-radius:50%; border:1px solid #fffa; transform:rotate(-35deg); }
+  .theme-preview::before {
+    background:linear-gradient(165deg,#fff0 17%,#fff4 52%,#fffb 80%,#ffffff36 97%);
+    box-shadow:0 7px 19px #2c316518,inset 0 -2px 4px #fffd,inset 0 -12px 16px hsl(var(--sample) 71% 55% / .32);
+  }
+  .theme-preview::after {
+    inset:23% 3% -115% -41%; transform:rotate(-23deg); background:linear-gradient(110deg,#fff9,transparent 55%,#fff8);
+    box-shadow:inset 0 4px 7px #fff9;
+  }
+  .swatches,.split-swatches { display:flex; position:relative; z-index:1; flex:5; overflow:hidden; border:1px solid #fffa; height:11px; border-radius:7px; }
+  .split-swatches { flex:2; }
+  .swatches span,.split-swatches span { flex:1; }
+  @media (prefers-reduced-motion:no-preference) {
+    summary::after { transition:transform 160ms ease-out; }
+    .nav-item,.btn,.theme-option { transition:transform .2s var(--spring),box-shadow .2s,border-color .18s,background-color .18s; }
+    input[type=checkbox] { transition:background-color .16s; }
+    input[type=checkbox]::after { transition:transform .23s cubic-bezier(.2,.95,.28,1.25); }
+    .btn:enabled:active,.nav-item:active,.theme-option:active { transform:scale(.975); }
+    .theme-option:hover:not(:active),.btn:enabled:hover:not(:active) { transform:translateY(-1.5px); }
+    .page:not([hidden]) > :is(.page-head,.hero,.card,.telemetry-grid,.theme-grid,.diag-strip) { animation:arrive .26s var(--spring); }
+    @keyframes arrive { from { opacity:.48; transform:translateY(6px); } to {opacity:1; transform:none;} }
+    .nav-item .icon { transition:transform .23s var(--spring),color .18s; }
+    .nav-item:hover .icon { transform:scale(1.09); }
+    .theme-preview::before { transition:transform .45s var(--spring); }
+    .theme-option:hover .theme-preview::before { transform:translate(-6%,5%) rotate(-31deg); }
+    .glass .hero::after {
+      content:""; pointer-events:none; position:absolute; inset:0; opacity:0; transition:opacity .3s;
+      background:radial-gradient(ellipse 24% 100% at var(--glint-x,75%) var(--glint-y,22%),#fff5,transparent);
+      z-index:-1;
+    }
+    .glass .hero:hover::after { opacity:1; }
+    .glass .hero-art { transition:transform .38s var(--spring); }
+    .glass .hero:hover .hero-art { transform:translate(var(--drift-x,0),var(--drift-y,0)); }
+  }
+  @media (min-width:1150px) {
+    .page { padding-top:28px; }
+    .hero { min-height:189px; }
+    .hero h2 { font-size:25px; }
+    .hero p { font-size:14px; }
+    .metric { padding:14px 17px; }
+    .metric .val { font-size:22px; }
+    .rail { padding:22px 14px 16px; }
+    .nav-item { min-height:44px; font-size:14px; }
+  }
+  @media (max-width:900px) {
+    .rail { padding-inline:8px; }
+    .page { padding:16px 17px 20px; }
+    .page-head { margin-bottom:12px; }
+    .hero { min-height:138px; padding-block:15px; }
+    .section-heading { margin-top:14px; }
+    .metric { padding:9px 11px; }
+    .theme-grid { gap:10px; }
+    .theme-option { padding:8px; }
+  }
+  @media (max-width:760px) {
+    .shell { grid-template-columns:159px minmax(0,1fr); }
+    .rail { margin:8px 0 8px 8px; padding:13px 7px 9px; }
+    .brand { font-size:16px; gap:7px; margin:0 3px 16px; }
+    .mark { width:29px; height:29px; border-radius:9px; }
+    .page { padding:13px 12px 18px; }
+    .nav-item { font-size:12px; gap:7px; padding-inline:8px; }
+    .hero { padding:15px; }
+    .hero h2 { font-size:19px; }
+    .hero p { font-size:12px; }
+    .theme-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .card { padding-inline:13px; }
+    .material .row { gap:10px; }
+    .theme-preview { height:64px; }
+    .row:has(select),.row:has(input[type=text]),.row:has(input[type=password]) { flex-wrap:wrap; gap:6px; }
     .row select,.row input[type=text],.row input[type=password],.select-with-info { width:100% !important; }
   }
-
+  @media (max-width:680px) {
+    .telemetry-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .diag-strip { grid-template-columns:1fr; }
+    .diag-item + .diag-item { border-top:1px solid var(--card-border); }
+    .page-head h1 { font-size:20px; }
+    .hero-art { width:40%; }
+    #glassTransparency { width:40%; }
+    .rail-footer { flex-wrap:wrap; }
+    .row:has(input[type=number]),#wiredPortForm .row:last-of-type { flex-wrap:wrap; gap:6px; }
+    .material-icon { display:none; }
+    .theme-name { font-size:12px; }
+    .theme-option { padding:6px; }
+  }
+  @media (max-height:625px) and (min-width:761px) {
+    #page-device { padding-block:13px; }
+    #page-device .page-head { margin-bottom:9px; }
+    .hero { min-height:127px; padding-block:12px; }
+    .hero p { margin-bottom:11px; }
+    #page-device .section-heading { margin:11px 2px 7px; }
+    .metric { min-height:0; padding:8px 11px; }
+    .metric .val { margin:3px 0 1px; }
+    .diag-item { padding-block:7px; }
+    .diagnostics { padding-block:3px; }
+  }
+  @media (max-height:510px) {
+    .rail details + details { margin-top:8px; }
+    .brand { margin-bottom:10px; }
+    .nav-item { min-height:34px; margin:1px 0; padding-block:5px; }
+    .rail-footer { padding-top:8px; }
+  }
+  @media (prefers-reduced-transparency:reduce) {
+    .glass { --blur:none; --rail:#f5f8fd; --panel:#fafcff; --button:#fff; }
+    .glass .ambient { display:none; }
+  }
+  @media (forced-colors:active) {
+    .glass .ambient,.hero-art,.stream { display:none; }
+    .hero-copy { width:100%; }
+    .nav-marker,.dot { forced-color-adjust:none; background:Highlight; }
+    .nav-item[aria-current=page],.theme-option[aria-pressed=true] { outline:2px solid Highlight; }
+    input[type=checkbox],input[type=range] { appearance:auto; }
+    input[type=checkbox]::after { display:none; }
+    .theme-option[aria-pressed=true] .theme-name::after { color:Highlight; }
+  }
 </style>
 </head>
 <body>
+<svg class="symbol-bank" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <symbol id="i-device" viewBox="0 0 24 24"><rect x="2" y="3.5" width="17" height="12" rx="2.3"/><path d="M6 19h5m-2.5-3.5V19"/><rect x="14" y="9" width="8" height="12" rx="1.8" fill="var(--card)"/><path d="M17.3 18.5h1.4"/></symbol>
+    <symbol id="i-display" viewBox="0 0 24 24"><rect x="2" y="3.5" width="20" height="14" rx="2.5"/><path d="M8 21h8m-4-3.5V21"/></symbol>
+    <symbol id="i-wired" viewBox="0 0 24 24"><path d="M8 3v4m8-4v4M6 7h12v4a6 6 0 0 1-12 0zM4 7h16M12 17v4"/></symbol>
+    <symbol id="i-wireless" viewBox="0 0 24 24"><path d="M2 8.2a15.2 15.2 0 0 1 20 0M5.3 12a10.2 10.2 0 0 1 13.4 0m-10 3.6a5.1 5.1 0 0 1 6.6 0"/><circle cx="12" cy="19" r="1" fill="currentColor"/></symbol>
+    <symbol id="i-themes" viewBox="0 0 24 24"><path d="M20.6 14.8c-1.7 2.2-4.3.8-6 .8-3.8 0 .9 6-4.1 5.8A9.5 9.5 0 1 1 21.4 11a5.7 5.7 0 0 1-.8 3.8Z"/><g fill="currentColor" stroke="none"><circle cx="6.8" cy="11.7" r="1.45"/><circle cx="9.7" cy="7.6" r="1.45"/><circle cx="14.8" cy="7.3" r="1.45"/><circle cx="17.6" cy="11.4" r="1.45"/></g></symbol>
+    <symbol id="i-reload" viewBox="0 0 24 24"><path d="M20 5v5h-5M4 19v-5h5M5.3 8a8 8 0 0 1 14.5 1.4m-1.1 6.5A8 8 0 0 1 4.2 14.5"/></symbol>
+    <symbol id="i-fps" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></symbol>
+    <symbol id="i-lat" viewBox="0 0 24 24"><circle cx="12" cy="13.5" r="8.3"/><path d="M12 13.5l3.4-4.2M10 2h4m-2 0v3m6.2 2.5L20 5.6"/></symbol>
+    <symbol id="i-bw" viewBox="0 0 24 24"><path d="M4 20v-3m5 3v-7m5 7V9m5 11V4" stroke-width="2.7"/></symbol>
+    <symbol id="i-usb" viewBox="0 0 24 24"><path d="M12 20V4m-2 2 2-3 2 3M6 11v2l6 4m6-8v2l-6 4"/><circle cx="6" cy="10" r="1.3"/><rect x="16.8" y="6.4" width="2.5" height="2.5" rx=".3"/><circle cx="12" cy="20" r="1.4"/></symbol>
+    <symbol id="i-tablet" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M10 17h4"/></symbol>
+    <symbol id="i-glass" viewBox="0 0 24 24"><path d="M2 8 12 3l10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+    <linearGradient id="logo" x2=".8" y2="1"><stop stop-color="var(--aqua)"/><stop offset=".42" stop-color="var(--tint)"/><stop offset="1" stop-color="var(--active)"/></linearGradient>
+    <linearGradient id="shine" x2=".4" y2="1"><stop stop-color="#fff" stop-opacity=".94"/><stop offset="1" stop-color="#fff" stop-opacity=".15"/></linearGradient>
+  </defs>
+</svg>
+<svg class="ambient" viewBox="0 0 1100 740" preserveAspectRatio="none" aria-hidden="true">
+  <defs>
+    <linearGradient id="veil" x1="0" x2=".8" y2="1">
+      <stop stop-color="var(--aqua)" stop-opacity=".12"/><stop offset=".43" stop-color="#fff" stop-opacity=".44"/>
+      <stop offset=".68" stop-color="var(--tint)" stop-opacity=".2"/><stop offset="1" stop-color="var(--iris)" stop-opacity=".36"/>
+    </linearGradient>
+    <linearGradient id="caustic" x1=".3" y1="0" x2=".8" y2="1">
+      <stop stop-color="#fff" stop-opacity=".03"/><stop offset=".46" stop-color="#fff" stop-opacity=".53"/><stop offset="1" stop-color="var(--aqua)" stop-opacity=".42"/>
+    </linearGradient>
+  </defs>
+  <path d="M-90 520C370 680 440 84 845 165Q1100 210 1150 55V840H-90Z" fill="url(#veil)"/>
+  <path d="M-80 625C295 241 585 860 1170 228V850H-80Z" fill="url(#caustic)"/>
+  <path d="M-140 649C180 315 625 990 1160 302V890H-140Z" fill="url(#veil)" stroke="#fff" stroke-opacity=".35" stroke-width="2"/>
+</svg>
 
 <div class="shell">
   <aside class="rail">
-    <div class="brand"><span class="mark" aria-hidden="true"></span><span>TetherXDR</span></div>
+    <div class="brand"><svg class="mark" viewBox="0 0 36 36" aria-hidden="true">
+      <rect width="36" height="36" rx="11" fill="url(#logo)"/>
+      <path d="M0 25Q19 21 26 0H0Z" fill="url(#shine)" opacity=".4"/>
+      <rect x="6.5" y="9" width="17" height="13" rx="3" stroke="#fff" stroke-width="1.7" fill="#fff2"/>
+      <rect x="13" y="15" width="16.5" height="12.5" rx="3.3" fill="var(--active)" stroke="#fff" stroke-width="1.7"/>
+      <rect x="14" y="16" width="14.5" height="10.5" rx="2.5" fill="url(#shine)" opacity=".7"/>
+    </svg><span>TetherXDR</span></div>
     <nav aria-label="TetherXDR">
       <details open>
-        <summary><span class="glyph" aria-hidden="true">&#xE770;</span><span data-i18n="nav_devices">我的设备和状态</span></summary>
-        <button class="nav-item" type="button" data-page="device" aria-controls="page-device" aria-current="page"><i class="nav-marker" aria-hidden="true"></i><span class="glyph" aria-hidden="true">&#xE70A;</span><span id="deviceNavLabel">连接概览</span></button>
+        <summary><span data-i18n="nav_devices">我的设备</span></summary>
+        <button class="nav-item" type="button" data-page="device" aria-controls="page-device" aria-current="page"><i class="nav-marker" aria-hidden="true"></i><svg class="icon" aria-hidden="true"><use href="#i-device"/></svg><span id="deviceNavLabel">连接概览</span></button>
       </details>
       <details open>
-        <summary><span class="glyph" aria-hidden="true">&#xE713;</span><span data-i18n="nav_settings">设置</span></summary>
-        <button class="nav-item" type="button" data-page="display" aria-controls="page-display"><span class="glyph" aria-hidden="true">&#xE7F4;</span><span data-i18n="sec_display">有线画面与编码引擎</span></button>
-        <button class="nav-item" type="button" data-page="wired" aria-controls="page-wired"><span class="glyph" aria-hidden="true">&#xE968;</span><span data-i18n="sec_link">有线通道与外设护屏</span></button>
-        <button class="nav-item" type="button" data-page="wireless" aria-controls="page-wireless"><span class="glyph" aria-hidden="true">&#xE701;</span><span data-i18n="sec_wireless">无线连接</span></button>
-        <button class="nav-item" type="button" data-page="themes" aria-controls="page-themes"><span class="glyph" aria-hidden="true">&#xE790;</span><span data-i18n="page_themes">主题</span></button>
+        <summary><span data-i18n="nav_settings">设置</span></summary>
+        <button class="nav-item" type="button" data-page="display" aria-controls="page-display"><svg class="icon" aria-hidden="true"><use href="#i-display"/></svg><span data-i18n="nav_display">画面与编码</span></button>
+        <button class="nav-item" type="button" data-page="wired" aria-controls="page-wired"><svg class="icon" aria-hidden="true"><use href="#i-wired"/></svg><span data-i18n="nav_wired">有线与外设</span></button>
+        <button class="nav-item" type="button" data-page="wireless" aria-controls="page-wireless"><svg class="icon" aria-hidden="true"><use href="#i-wireless"/></svg><span data-i18n="nav_wireless">无线连接</span></button>
+        <button class="nav-item" type="button" data-page="themes" aria-controls="page-themes"><svg class="icon" aria-hidden="true"><use href="#i-themes"/></svg><span data-i18n="page_themes">外观</span></button>
       </details>
     </nav>
-    <div class="rail-footer"><span class="version">@TETHERXDR_VERSION_TAG@</span><button type="button" class="btn" id="btnLang" aria-label="Switch to English" onclick="toggleLang()">EN</button></div>
+    <div class="rail-footer"><span class="version">@TETHERXDR_DISPLAY_VERSION@</span><button type="button" class="btn" id="btnLang" aria-label="Switch to English" onclick="toggleLang()">EN</button></div>
   </aside>
   <main class="work" id="work">
   <section class="page" id="page-device">
@@ -210,21 +425,77 @@
       <div class="pill"><span class="dot" id="connDot"></span><span id="connText">等待 iPad 客户端</span></div>
     </div>
     <div class="hero">
-      <div>
+      <div class="hero-copy">
         <h2 id="deviceStatus">等待 iPad 连接</h2>
         <p id="deviceSummary">插入 USB 数据线并打开 iPad 上的 TetherXDR。</p>
-        <button class="btn primary" onclick="sendAction('reconnect')" data-i18n="b_reconn">重新探测连接</button>
+        <button class="btn primary" onclick="sendAction('reconnect')"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg><span data-i18n="b_reconn">重新探测连接</span></button>
       </div>
-      <div class="hero-art" aria-hidden="true"><span class="host"></span><span class="tablet"></span></div>
+      <svg class="stream" viewBox="0 0 450 180" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M12 180C164 170 228 25 450 92V180Z" fill="url(#veil)"/>
+        <path d="M85 180C221 106 269 180 450 58V180Z" fill="url(#caustic)" stroke="#fff7" stroke-width="1"/>
+        <path d="M96 181C260 144 367 139 451 97" fill="none" stroke="#fff8"/>
+      </svg>
+      <svg class="hero-art" viewBox="0 0 300 170" aria-hidden="true">
+        <defs>
+          <linearGradient id="alloy" x1=".1" y1="0" x2=".8" y2="1">
+            <stop stop-color="#fff"/><stop offset=".22" stop-color="#bbcae0"/><stop offset=".65" stop-color="#637798"/>
+            <stop offset=".83" stop-color="#edf8ff"/><stop offset="1" stop-color="#8ea0c0"/>
+          </linearGradient>
+          <linearGradient id="screen" x1="0" y1=".1" x2=".9" y2=".9">
+            <stop stop-color="var(--aqua)"/><stop offset=".32" stop-color="var(--tint)"/>
+            <stop offset=".72" stop-color="var(--active)"/><stop offset="1" stop-color="var(--iris)"/>
+          </linearGradient>
+          <linearGradient id="silk" x1=".26" y1=".1" x2=".73" y2=".93">
+            <stop stop-color="#fff"/><stop offset=".34" stop-color="var(--aqua)"/><stop offset=".73" stop-color="var(--tint)" stop-opacity=".52"/><stop offset="1" stop-color="#fff" stop-opacity=".18"/>
+          </linearGradient>
+          <linearGradient id="fold" x1=".23" y1=".85" x2=".94" y2=".15">
+            <stop stop-color="var(--active)"/><stop offset=".46" stop-color="var(--iris)"/><stop offset=".74" stop-color="#fff" stop-opacity=".91"/><stop offset="1" stop-color="var(--aqua)"/>
+          </linearGradient>
+          <radialGradient id="cast"><stop stop-color="var(--shade-5)" stop-opacity=".35"/><stop offset="1" stop-color="var(--shade-5)" stop-opacity="0"/></radialGradient>
+          <clipPath id="display-clip"><rect width="184" height="106" rx="5"/></clipPath>
+          <clipPath id="ipad-clip"><rect width="123" height="85" rx="8"/></clipPath>
+          <g id="wallpaper">
+            <rect width="184" height="106" fill="url(#screen)"/>
+            <path d="M-5 105C28 104 66-18 120-13C93 34 88 112 176 112H-5Z" fill="url(#silk)"/>
+            <path d="M-7 102C70 86 35 9 147-8C68 14 138 99 210 42L192 114H-7Z" fill="url(#fold)"/>
+            <path d="M20 109C78 101 54 19 142-7C70 32 110 82 181 53L194 113Z" fill="url(#screen)"/>
+            <path d="M39 110C100 87 122 28 190 26L190 113Z" fill="url(#silk)"/>
+            <path d="M37 109C98 91 118 32 194 25" stroke="#fffd" fill="none" stroke-width="1.3"/>
+            <path d="M80 111C126 70 159 106 195 56V113Z" fill="url(#fold)"/>
+            <path d="M-2 79C22 47 56 66 83-4H-2Z" fill="url(#shine)" opacity=".35"/>
+          </g>
+        </defs>
+        <ellipse cx="143" cy="145" rx="119" ry="12" fill="url(#cast)"/>
+        <g transform="translate(36 27) skewY(-4)">
+          <path d="M81 104H113L116 124L129 129H65L78 124Z" fill="url(#alloy)" stroke="#eff7ff" stroke-width="1"/>
+          <path d="M65 129H129" stroke="#7889a5" stroke-width="2" stroke-linecap="round"/>
+          <rect width="196" height="118" rx="10" fill="url(#alloy)" stroke="#fff" stroke-width="1.1"/>
+          <rect x="2" y="1.4" width="192" height="114.5" rx="8.5" fill="#19263c"/>
+          <g transform="translate(6 5.5)" clip-path="url(#display-clip)"><use href="#wallpaper"/></g>
+          <path d="M10 1H186" stroke="#fff" stroke-opacity=".9"/>
+        </g>
+        <ellipse cx="205" cy="154" rx="88" ry="10" fill="url(#cast)"/>
+        <g class="tablet" transform="translate(133 64) skewY(-4)">
+          <rect x="-4" y="3" width="137" height="97" rx="13" fill="#152340" opacity=".14"/>
+          <rect width="137" height="98" rx="13" fill="url(#alloy)" stroke="#fff" stroke-width="1"/>
+          <rect x="2.1" y="1.3" width="133.6" height="94.8" rx="11.7" fill="#111e34"/>
+          <g transform="translate(7.5 6.2)" clip-path="url(#ipad-clip)">
+            <use href="#wallpaper" transform="translate(131 -1) scale(-.82 .83)"/>
+            <path d="M-5 82Q38 95 76 50T134 27V99H-5Z" fill="url(#fold)" opacity=".8"/>
+            <rect x="43" y="80" width="37" height="1.6" rx=".8" fill="#fff" opacity=".91"/>
+          </g>
+          <circle cx="69" cy="3.7" r="1.2" fill="#485b80"/>
+        </g>
+      </svg>
     </div>
     <h2 class="section-heading" data-i18n="live_status">实时状态</h2>
     <div class="telemetry-grid">
-    <div class="metric"><div class="label" data-i18n="m_fps">实时帧率</div><div class="val" id="mFps">—</div><div class="sub" id="mMode">—</div></div>
-    <div class="metric"><div class="label" data-i18n="m_lat">端到端延迟</div><div class="val" id="mTot">-- ms</div><div class="sub" id="mDec">—</div></div>
-    <div class="metric"><div class="label" data-i18n="m_bw">实时码率</div><div class="val" id="mBw">—</div><div class="sub" id="mTx">—</div></div>
-    <div class="metric"><div class="label" data-i18n="m_vdd">虚拟显示器</div><div class="val" id="mVdd">未激活</div><div class="sub">IddCx</div></div>
-    <div class="metric"><div class="label" data-i18n="m_mux">Apple USB 服务</div><div class="val" id="mMux">检测中</div><div class="sub">usbmuxd · 127.0.0.1:27015</div></div>
-    <div class="metric"><div class="label" data-i18n="m_dev">已连接设备</div><div class="val" id="mDev">--</div><div class="sub" id="mDevSub">插线自动连接</div></div>
+    <div class="metric"><div class="label"><svg class="icon" aria-hidden="true"><use href="#i-fps"/></svg><span data-i18n="m_fps">实时帧率</span></div><div class="val" id="mFps" data-unit="FPS">—</div><div class="sub" id="mMode"></div></div>
+    <div class="metric"><div class="label"><svg class="icon" aria-hidden="true"><use href="#i-lat"/></svg><span data-i18n="m_lat">端到端延迟</span></div><div class="val" id="mTot" data-unit="ms">—</div><div class="sub" id="mDec"></div></div>
+    <div class="metric"><div class="label"><svg class="icon" aria-hidden="true"><use href="#i-bw"/></svg><span data-i18n="m_bw">实时码率</span></div><div class="val" id="mBw" data-unit="Mbps">—</div><div class="sub" id="mTx"></div></div>
+    <div class="metric"><div class="label"><svg class="icon" aria-hidden="true"><use href="#i-display"/></svg><span data-i18n="m_vdd">虚拟显示器</span></div><div class="val" id="mVdd">未激活</div><div class="sub">IddCx</div></div>
+    <div class="metric"><div class="label"><svg class="icon" aria-hidden="true"><use href="#i-usb"/></svg><span data-i18n="m_mux">Apple USB 服务</span></div><div class="val" id="mMux">检测中</div><div class="sub">usbmuxd · 127.0.0.1:27015</div></div>
+    <div class="metric"><div class="label"><svg class="icon" aria-hidden="true"><use href="#i-tablet"/></svg><span data-i18n="m_dev">已连接设备</span></div><div class="val" id="mDev">—</div><div class="sub" id="mDevSub">插线自动连接</div></div>
   </div>
 
   <h2 class="section-heading" data-i18n="connection_details">连接详情</h2>
@@ -254,7 +525,7 @@
   </details>
   </section>
   <section class="page" id="page-display" hidden>
-    <div class="page-head settings"><span class="glyph" aria-hidden="true">&#xE7F4;</span><h1 data-i18n="sec_display">有线画面与编码引擎</h1></div>
+    <div class="page-head settings"><svg class="icon" aria-hidden="true"><use href="#i-display"/></svg><h1 data-i18n="sec_display">有线画面与编码引擎</h1></div>
     <div class="card">
 
       <div class="row">
@@ -305,7 +576,7 @@
     </div>
   </section>
   <section class="page" id="page-wired" hidden>
-    <div class="page-head settings"><span class="glyph" aria-hidden="true">&#xE968;</span><h1 data-i18n="sec_link">有线通道与外设护屏</h1></div>
+    <div class="page-head settings"><svg class="icon" aria-hidden="true"><use href="#i-wired"/></svg><h1 data-i18n="sec_link">有线通道与外设护屏</h1></div>
     <div class="card">
 
       <div class="row">
@@ -356,7 +627,7 @@
 
   </section>
   <section class="page" id="page-wireless" hidden>
-    <div class="page-head settings"><span class="glyph" aria-hidden="true">&#xE701;</span><h1 data-i18n="sec_wireless">无线连接</h1></div>
+    <div class="page-head settings"><svg class="icon" aria-hidden="true"><use href="#i-wireless"/></svg><h1 data-i18n="sec_wireless">无线连接</h1></div>
     <div class="card">
     <div class="row">
       <div><label for="chkWireless" data-i18n="l_wireless">允许已配对的 iPad 连接</label><small id="wirelessHost" data-i18n="s_wireless">在 iPad 的 XDR 菜单选择无线模式并调整画质。</small></div>
@@ -391,8 +662,23 @@
   </div>
   </section>
   <section class="page" id="page-themes" hidden>
-    <div class="page-head settings"><span class="glyph" aria-hidden="true">&#xE790;</span><h1 data-i18n="page_themes">主题</h1></div>
-    <p class="theme-intro" data-i18n="theme_description">主色按明暗分为五级，两个分裂互补色用于点缀。</p>
+    <div class="page-head settings"><svg class="icon" aria-hidden="true"><use href="#i-themes"/></svg><h1 data-i18n="page_themes">外观</h1></div>
+    <div class="card material">
+      <div class="row">
+        <span class="material-icon" aria-hidden="true"><svg class="icon"><use href="#i-glass"/></svg></span>
+        <div class="material-copy">
+          <label for="liquidGlass" data-i18n="liquid_glass">液态玻璃</label>
+          <small id="glassDescription" data-i18n="glass_description">为侧栏和面板加入透光、模糊与边缘高光。</small>
+        </div>
+        <input type="checkbox" role="switch" id="liquidGlass" aria-describedby="glassDescription" checked>
+      </div>
+      <div class="row transparency-row">
+        <label for="glassTransparency" data-i18n="glass_transparency">玻璃透明度</label>
+        <input id="glassTransparency" type="range" min="0" max="100" step="1" value="58">
+        <output for="glassTransparency" id="glassPercent">58%</output>
+      </div>
+    </div>
+    <h2 class="section-heading" data-i18n="color_theme">主题配色</h2>
     <div class="theme-grid" id="themes"></div>
   </section>
   </main>
@@ -453,9 +739,10 @@ const dict = {
 };
 
 Object.assign(dict.zh, {
-  nav_devices: '我的设备和状态', nav_settings: '设置', page_themes: '主题',
+  nav_devices: '我的设备', nav_settings: '设置', page_themes: '外观', nav_display: '画面与编码', nav_wired: '有线与外设', nav_wireless: '无线连接',
   live_status: '实时状态', connection_details: '连接详情',
-  theme_description: '主色按明暗分为五级，两个分裂互补色用于点缀。',
+  liquid_glass: '液态玻璃', glass_transparency: '玻璃透明度', color_theme: '主题配色',
+  glass_description: '为侧栏和面板加入透光、模糊与边缘高光。',
   wired_port_heading: 'iPad 串流端口', wired_port_auto: '自动匹配端口',
   wired_port_help: '优先尝试自定义端口，再自动查找可用的串流端口。',
   wired_port_preferred: '自定义端口', wired_port_manual_help: '关闭自动匹配时，两端填写同一串流端口。',
@@ -463,9 +750,10 @@ Object.assign(dict.zh, {
   wired_port_reserved: '自动模式使用 27423 查找设备。请选择另一个串流端口。'
 });
 Object.assign(dict.en, {
-  nav_devices: 'Devices and status', nav_settings: 'Settings', page_themes: 'Themes',
+  nav_devices: 'Devices', nav_settings: 'Settings', page_themes: 'Appearance', nav_display: 'Display & codec', nav_wired: 'USB & input', nav_wireless: 'Wireless',
   live_status: 'Live status', connection_details: 'Connection details',
-  theme_description: 'Five shades define the surfaces. Two split-complementary colors provide accents.',
+  liquid_glass: 'Liquid Glass', glass_transparency: 'Glass transparency', color_theme: 'Color theme',
+  glass_description: 'Give the sidebar and panels a frosted finish with light-catching edges.',
   wired_port_heading: 'iPad streaming port', wired_port_auto: 'Automatically match ports',
   wired_port_help: 'Try the custom port first, then look for an available streaming port.',
   wired_port_preferred: 'Custom port', wired_port_manual_help: 'Use the same streaming port on both devices in manual mode.',
@@ -492,6 +780,7 @@ function setTheme(id) {
   selectedTheme = theme.id;
   const root = document.documentElement;
   root.dataset.theme = theme.id;
+  root.style.setProperty('--hue', theme.hue);
   theme.shades.forEach((shade, index) => root.style.setProperty('--shade-' + (index + 1), shade));
   const [first, second] = splitColors(theme);
   root.style.setProperty('--split-a', first);
@@ -514,6 +803,52 @@ function swatchRow(colors, className) {
   return strip;
 }
 
+// Keep display-only preferences separate from the host's streaming configuration.
+function initGlass() {
+  const root = document.documentElement;
+  const toggle = document.getElementById('liquidGlass');
+  const slider = document.getElementById('glassTransparency');
+  const percent = document.getElementById('glassPercent');
+  const key = 'tetherxdr.glass';
+  try {
+    const saved = JSON.parse(localStorage.getItem(key));
+    if (typeof saved?.enabled === 'boolean') toggle.checked = saved.enabled;
+    if (Number.isFinite(saved?.transparency)) slider.value = saved.transparency;
+  } catch { /* The WebView may have storage disabled. */ }
+
+  function render() {
+    root.classList.toggle('glass', toggle.checked);
+    const value = slider.valueAsNumber;
+    root.style.setProperty('--transparency', value + '%');
+    root.style.setProperty('--clear', value / 100);
+    slider.disabled = !toggle.checked;
+    percent.value = value + '%';
+    slider.setAttribute('aria-valuetext', percent.value);
+  }
+  function save() {
+    try {
+      localStorage.setItem(key, JSON.stringify({ enabled:toggle.checked, transparency:slider.valueAsNumber }));
+    } catch { /* In-memory selection still works. */ }
+  }
+  toggle.addEventListener('change', () => { render(); save(); });
+  slider.addEventListener('input', render);
+  slider.addEventListener('change', save);
+  render();
+
+  // A short reflection follows the pointer only over the illustration. No idle render loop.
+  const hero = document.querySelector('.hero');
+  hero.addEventListener('pointermove', event => {
+    if (!toggle.checked || !navigationMotion.matches || event.pointerType !== 'mouse') return;
+    const rect = hero.getBoundingClientRect();
+    const x = (event.clientX - rect.left) / rect.width;
+    const y = (event.clientY - rect.top) / rect.height;
+    hero.style.setProperty('--glint-x', x * 100 + '%');
+    hero.style.setProperty('--glint-y', y * 100 + '%');
+    hero.style.setProperty('--drift-x', (x - .5) * 7 + 'px');
+    hero.style.setProperty('--drift-y', (y - .5) * 5 + 'px');
+  });
+}
+
 function initThemes() {
   const container = document.getElementById('themes');
   for (const theme of themes) {
@@ -524,7 +859,12 @@ function initThemes() {
     button.dataset.themeChoice = theme.id;
     name.className = 'theme-name';
     name.textContent = theme[lang];
-    button.append(name, swatchRow(theme.shades, 'swatches'), swatchRow(splitColors(theme), 'split-swatches'));
+    const preview = document.createElement('span');
+    preview.className = 'theme-preview';
+    preview.setAttribute('aria-hidden', 'true');
+    preview.style.setProperty('--sample', theme.hue);
+    preview.append(swatchRow(theme.shades, 'swatches'), swatchRow(splitColors(theme), 'split-swatches'));
+    button.append(preview, name);
     button.addEventListener('click', () => setTheme(theme.id));
     container.append(button);
   }
@@ -836,10 +1176,16 @@ function replaceWirelessKey() {
     sendAction('rotate_wireless_key');
 }
 
+const metricUnits = { mFps:'FPS', mTot:'ms', mBw:'Mbps' };
 function setTelemetryText(id, value) {
   const element = document.getElementById(id);
   const text = String(value);
-  if (element.textContent !== text) element.textContent = text;
+  if (element.textContent === text) return;
+  element.textContent = text;
+  if (metricUnits[id]) {
+    if (text === '—') element.dataset.unit = metricUnits[id];
+    else delete element.dataset.unit;
+  }
 }
 
 window.updateTelemetry = function(t) {
@@ -863,7 +1209,7 @@ window.updateTelemetry = function(t) {
     paused || recovering ? pauseLabel :
     t.status_text === 'Waiting for iPad handshake' ? (zh ? '等待握手' : 'Waiting for handshake') : waiting);
   const deviceName = t.device_name || (zh ? '连接概览' : 'Connection overview');
-  setTelemetryText('deviceNavLabel', deviceName);
+  setTelemetryText('deviceNavLabel', t.device_name || (zh ? '连接概览' : 'Overview'));
   const navLabel = document.getElementById('deviceNavLabel');
   if (navLabel.title !== deviceName) navLabel.title = deviceName;
   setTelemetryText('deviceHeading', deviceName);
@@ -876,10 +1222,10 @@ window.updateTelemetry = function(t) {
     ? `${Number(t.host_fps || 0).toFixed(0)} ${zh ? '主机' : 'host'}`
     : t.fps.toFixed(0));
   const mode = t.connected ? `${t.active_width}×${t.active_height} @ ${t.active_hz}Hz` : '—';
-  setTelemetryText('mMode', mode);
+  setTelemetryText('mMode', t.connected ? mode : '');
   const tot = t.capture_ms + t.convert_ms + t.encode_ms + t.transfer_ms + t.decode_ms + t.render_ms + (t.has_client_decode_queue_wait ? t.client_decode_queue_wait_ms : 0);
-  setTelemetryText('mTot', t.has_client_stats ? `${tot.toFixed(1)} ms` : '-- ms');
-  setTelemetryText('mDec', t.has_client_stats ? (t.client_hw_decode ? 'HW VideoToolbox' : 'SW Fallback') : '—');
+  setTelemetryText('mTot', t.has_client_stats ? `${tot.toFixed(1)} ms` : '—');
+  setTelemetryText('mDec', t.has_client_stats ? (t.client_hw_decode ? 'HW VideoToolbox' : 'SW Fallback') : '');
   setTelemetryText('mBw', t.connected ? `${t.bitrate_mbps.toFixed(0)} Mbps` : '—');
   const wireless = t.active_transport === 'Tailscale' || t.active_transport.startsWith('Wireless');
   const protocol = rtc ? 'SRTP / UDP' : wireless ? 'AES-GCM / TCP' : 'TXDR v1 / TCP';
@@ -897,12 +1243,12 @@ window.updateTelemetry = function(t) {
   setTelemetryText('dStream', t.connected
     ? `${rtc ? (zh ? 'WebRTC 远程串流' : 'WebRTC remote stream') : outputEvidence(t)} · ${streamDetails}`
     : (zh ? '等待串流数据' : 'Waiting for stream data'));
-  setTelemetryText('mTx', t.active_transport && t.active_transport !== 'None' ? t.active_transport : '—');
+  setTelemetryText('mTx', t.active_transport && t.active_transport !== 'None' ? t.active_transport : '');
   setTelemetryText('mVdd', problem ? problem : t.vdd_active ? (lang==='zh'?'已激活':'Active') : (t.vdd_installed ? (lang==='zh'?'已就绪':'Ready') : (lang==='zh'?'未安装':'Missing')));
   setTelemetryText('mMux', t.usbmux_available ? (lang==='zh'?'在线':'Online') : (lang==='zh'?'离线':'Offline'));
   const usbPresent = t.status_text === 'USB device present';
   setTelemetryText('mDev', paused || recovering ? 'iPad'
-    : usbPresent ? (zh ? 'USB 已接入' : 'USB device attached') : t.device_name || '--');
+    : usbPresent ? (zh ? 'USB 已接入' : 'USB device attached') : t.device_name || '—');
   const connectionDetail = setup ? [t.active_transport, setup, problem].filter(Boolean).join(' · ') :
     t.connected ? t.active_transport :
     paused || recovering ? (zh ? '保留扩展屏，等待串流恢复' : 'Display held for streaming to resume') :
@@ -936,6 +1282,14 @@ window.updateTelemetry = function(t) {
 };
 document.addEventListener('DOMContentLoaded', () => {
   initThemes();
+  initGlass();
+  const bitrate = document.getElementById('rngBitrate');
+  function updateTrack() {
+    const fill = (bitrate.valueAsNumber - Number(bitrate.min)) / (Number(bitrate.max) - Number(bitrate.min));
+    bitrate.style.setProperty('--fill', (fill * 100) + '%');
+  }
+  bitrate.addEventListener('input', updateTrack);
+  updateTrack();
   document.querySelectorAll('.nav-item').forEach(item => item.addEventListener('click', () => showPage(item)));
   document.getElementById('wiredPortForm').addEventListener('submit', applyWiredPortSettings);
   document.getElementById('wiredPortForm').addEventListener('input', validateWiredPort);

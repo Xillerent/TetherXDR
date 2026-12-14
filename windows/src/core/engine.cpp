@@ -4,6 +4,7 @@
 #include "core/clock.h"
 #include "core/logger.h"
 #include "core/webrtc_settings_store.h"
+#include "encode/webrtc_feedback.h"
 #include "transport/usbmux_client.h"
 #include "transport/wired_port_candidates.h"
 
@@ -230,6 +231,23 @@ bool WirelessSizeMatchesSession(const tetherxdr::WirelessProfilePayload& profile
            (profile.width == nativeWidth && profile.height == nativeHeight);
 }
 
+// A quiet secondary display is still an active USB session. Request system
+// availability only while streaming on the interactive desktop. Do not keep
+// the PC display on, override a manual sleep, or change USB power policy.
+class UsbStreamingActivity {
+public:
+    ~UsbStreamingActivity() { Update(false); }
+
+    void Update(bool active) {
+        if (active == requested_) return;
+        requested_ = active;
+        if (!SetThreadExecutionState(active ? ES_CONTINUOUS | ES_SYSTEM_REQUIRED : ES_CONTINUOUS))
+            TXDR_LOG_WARN("Windows could not update the USB streaming idle request.");
+    }
+private:
+    bool requested_ = false;
+};
+
 class FrameDeadlineWaiter {
 public:
     FrameDeadlineWaiter() {
@@ -361,11 +379,15 @@ void TetherEngine::UpdateConfig(const AppConfig& newCfg, bool saveWiredPortSetti
             (prev.touch_input_enabled && !newCfg.touch_input_enabled)) {
             input_.ResetActivePointers();
         }
+        // WebView restores the wireless preferences asynchronously. A USB
+        // stream can already have its first frame by then. Only the next
+        // wireless listener needs those settings, not the live USB tunnel.
+        const bool wirelessChanged = prev.wireless_pairing_key != normalized.wireless_pairing_key ||
+            prev.wireless_relay != normalized.wireless_relay || prev.webrtc != normalized.webrtc;
         if (prev.transport_mode != normalized.transport_mode || prev.tcp_port != normalized.tcp_port ||
             prev.wired_auto_port != normalized.wired_auto_port || prev.wired_preferred_port != normalized.wired_preferred_port ||
             prev.wired_nic_ip != normalized.wired_nic_ip ||
-            prev.wireless_pairing_key != normalized.wireless_pairing_key || prev.wireless_relay != normalized.wireless_relay ||
-            prev.webrtc != normalized.webrtc) {
+            (wirelessChanged && transport_.ActiveType() != ActiveTransport::Usb)) {
             reconnect_requested_.store(true);
         }
         if (prev.width != normalized.width || prev.height != normalized.height || prev.refresh_hz != normalized.refresh_hz ||
@@ -1193,7 +1215,7 @@ void TetherEngine::MainLoop() {
     uint32_t streamBitrateKbps = 0;
     uint32_t adaptiveBitrateKbps = 0;
     uint16_t adaptiveSendFps = 0;
-    AdaptiveRateController adaptiveRate;
+    WebRtcFeedbackController adaptiveRate;
     bool firstFrameSent = false;
     FrameDeadlineWaiter frameWaiter;
     SteadyClock::time_point nextCaptureDeadline{};
@@ -1238,9 +1260,13 @@ void TetherEngine::MainLoop() {
     uint64_t nextDesktopCheckUs = 0;
     bool appDesktopActive = true;
     bool desktopPauseSent = false;
+    UsbStreamingActivity usbActivity;
     while (running_.load()) {
         const bool hostDisconnect = host_disconnect_requested_.exchange(false);
         const bool forcedReconnect = reconnect_requested_.exchange(false);
+        usbActivity.Update(!hostDisconnect && !forcedReconnect && streaming_active_.load() &&
+            transport_.IsConnected() && transport_.ActiveType() == ActiveTransport::Usb &&
+            appDesktopActive && !suspended_or_locked_.load() && !client_backgrounded_.load());
         if (hostDisconnect) {
             // Finish the user's explicit request on the engine thread: stop media and
             // input first, then remove only the TetherXDR output via VddManager.
@@ -1339,6 +1365,8 @@ void TetherEngine::MainLoop() {
                 if (connected) {
                     nextSetupAttemptUs = 0;
                     hasTcpBaseline = false;
+                    usbDiagQueried = false;
+                    usbLinkEvidence = {};
                     handshakeDeadlineUs = MonotonicClock::NowMicros() + 3000000ULL;
                     std::lock_guard<std::mutex> lk(tel_mu_);
                     telemetry_.active_transport = activeTx;
@@ -1492,7 +1520,6 @@ void TetherEngine::MainLoop() {
             const uint16_t targetFps = std::max<uint16_t>(1, cfg.refresh_hz);
             framePeriod = std::chrono::ceil<SteadyClock::duration>(
                 std::chrono::duration<double>(1.0 / targetFps));
-            nextCaptureDeadline = SteadyClock::now();
             const bool recoveringDesktop = desktop_input_paused_.load();
             const bool reuseDisplay = recoveringDesktop || (displayHeld && !settingsChanged) ||
                                       (cfg.wireless_session && streaming_active_.load());
@@ -1602,6 +1629,14 @@ void TetherEngine::MainLoop() {
                 continue;
             }
             transport_.SendPacket(PacketType::DisplayTargetStatus, &currentDisplay, sizeof(currentDisplay));
+            // Adapter/display startup can take seconds. Count only live frames.
+            nextCaptureDeadline = SteadyClock::now();
+            bwWindowStartUs = MonotonicClock::NowMicros();
+            captureCallsWindow = captureFreshWindow = captureTimeoutWindow = 0;
+            captureAcquireUsWindow = captureAcquireUsMax = 0;
+            sourceFrameAgeUsWindow = sourceFrameAgeUsMax = sourceFrameAgeSamplesWindow = 0;
+            lateWakeUsWindow = lateWakeUsMax = skippedSlotsWindow = 0;
+            monitorRefreshUsWindow = monitorRefreshUsMax = monitorRefreshCallsWindow = monitorFallbacksWindow = 0;
         }
 
         ReconcilePcmAudio();
@@ -1751,8 +1786,10 @@ void TetherEngine::MainLoop() {
             }
             LinkDiagnosticsPayload diagnostic{};
             diagnostic.transport_active = static_cast<uint8_t>(transport_.ActiveType());
+            // USB speed is negotiated at enumeration. Avoid walking the PnP
+            // tree every five seconds on the frame thread once it is known.
             if (diagnostic.transport_active == 1 &&
-                (!usbDiagQueried || (nowUs - lastUsbDiagQueryUs) >= 5000000ULL)) {
+                (!usbDiagQueried || (!usbLinkEvidence.rateState && nowUs - lastUsbDiagQueryUs >= 5000000ULL))) {
                 usbLinkEvidence = QuerySingleIosUsbLinkEvidence();
                 usbDiagQueried = true;
                 lastUsbDiagQueryUs = nowUs;
@@ -1780,27 +1817,24 @@ void TetherEngine::MainLoop() {
             {
                 std::lock_guard<std::mutex> lk(tel_mu_);
                 if (transport_.IsWebRtc()) {
-                    const bool feedbackPresent = has_client_webrtc_stats_ || telemetry_.rtt_us != 0;
-                    const bool feedbackStale = has_client_webrtc_stats_ &&
-                        (nowUs < client_webrtc_stats_us_ || nowUs - client_webrtc_stats_us_ > 6000000ULL);
-                    const auto& net = client_webrtc_stats_;
-                    const bool highLoss = has_client_webrtc_stats_ && net.video_loss_ppm != UINT32_MAX && net.video_loss_ppm >= 20000;
-                    const bool highRtt = (has_client_webrtc_stats_ && net.rtt_us >= 280000) || telemetry_.rtt_us >= 280000;
-                    const bool highJitter = has_client_webrtc_stats_ && net.jitter_buffer_us >= 180000;
                     const uint32_t hostPayloadKbps = static_cast<uint32_t>(bytesWindow * 8.0 / (seconds * 1000.0));
-                    // A quiet desktop naturally produces few video bits. Compare the receiver only
-                    // when recent encoded payload proves the stream is actively using its budget.
-                    const bool lowThroughput = has_client_webrtc_stats_ && net.received_video_kbps != 0 &&
-                        hostPayloadKbps > adaptiveBitrateKbps * 55u / 100u &&
-                        uint64_t(net.received_video_kbps) * 100 < uint64_t(hostPayloadKbps) * 75;
-                    const bool queuePressure = telemetry_.has_client_decode_queue_wait && telemetry_.client_decode_queue_wait_us >= 120000;
-                    const bool congested = highLoss || highRtt || highJitter || lowThroughput || queuePressure;
-                    const bool severe = (has_client_webrtc_stats_ && net.video_loss_ppm != UINT32_MAX && net.video_loss_ppm >= 80000) ||
-                        ((has_client_webrtc_stats_ && net.rtt_us >= 600000) || telemetry_.rtt_us >= 600000);
-                    const uint32_t deliveredKbps = lowThroughput && (highLoss || highRtt || highJitter)
-                        ? net.received_video_kbps : 0;
-                    const auto decision = adaptiveRate.Update(nowUs, feedbackPresent, feedbackStale,
-                        congested, severe, queuePressure || highJitter, deliveredKbps);
+                    const auto decision = adaptiveRate.Update(MonotonicClock::NowMicros(), {
+                        adaptiveBitrateKbps, hostPayloadKbps,
+                        has_client_webrtc_stats_ ? &client_webrtc_stats_ : nullptr, client_webrtc_stats_us_,
+                        telemetry_.rtt_us, last_pong_received_us_,
+                        telemetry_.has_client_decode_queue_wait ? telemetry_.client_decode_queue_wait_us : 0u
+                    });
+                    if (tracePerformance && has_client_webrtc_stats_) {
+                        const auto& net = client_webrtc_stats_;
+                        TXDR_LOG_INFO("[rtc-feedback] target_kbps=" + std::to_string(adaptiveBitrateKbps) +
+                            " host_kbps=" + std::to_string(hostPayloadKbps) +
+                            " rx_kbps=" + std::to_string(net.received_video_kbps) +
+                            " loss_ppm=" + std::to_string(net.video_loss_ppm) +
+                            " rtt_us=" + std::to_string(net.rtt_us) +
+                            " ping_us=" + std::to_string(telemetry_.rtt_us) +
+                            " jitter_buffer_us=" + std::to_string(net.jitter_buffer_us) +
+                            " next_kbps=" + std::to_string(decision.bitrate_kbps));
+                    }
                     if (decision.bitrate_kbps != adaptiveBitrateKbps &&
                         encoder_.SetBitrateKbps(decision.bitrate_kbps)) {
                         adaptiveBitrateKbps = decision.bitrate_kbps;
@@ -1900,8 +1934,7 @@ void TetherEngine::MainLoop() {
         }
 
         frameWaiter.WaitUntil(nextCaptureDeadline);
-        // Keep the target cadence through ordinary timer overshoot. After a full
-        // missed period, rebase so we never replay a backlog of capture slots.
+        // Skip expired slots without shifting the phase of every future frame.
         const auto wakeTime = SteadyClock::now();
         const auto lateWake = std::max(SteadyClock::duration::zero(), wakeTime - nextCaptureDeadline);
         const uint64_t lateWakeUs = static_cast<uint64_t>(
@@ -1913,7 +1946,7 @@ void TetherEngine::MainLoop() {
             const auto missed = wakeTime - nextCaptureDeadline;
             const uint64_t skipped = static_cast<uint64_t>(missed / framePeriod) + 1;
             skippedSlotsWindow += skipped;
-            nextCaptureDeadline = wakeTime + framePeriod;
+            nextCaptureDeadline += framePeriod * static_cast<SteadyClock::rep>(skipped);
         }
 
         CapturedGpuFrame gpuFrame{};

@@ -17,7 +17,8 @@ class AdaptiveRateController {
 public:
     void Reset(uint32_t initial_kbps, uint32_t cap_kbps, uint16_t cap_fps);
     AdaptiveRateDecision Update(uint64_t now_us, bool feedback_present, bool feedback_stale,
-                                bool congested, bool severe, bool queue_pressure, uint32_t delivered_kbps = 0);
+                                bool congested, bool severe, bool queue_pressure, uint32_t delivered_kbps = 0,
+                                bool allow_bitrate_probe = true);
     uint32_t BitrateKbps() const { return bitrate_kbps_; }
     uint16_t SendFps() const { return send_fps_; }
     WebRtcAdaptationState State() const { return state_; }
@@ -25,6 +26,7 @@ public:
 private:
     uint64_t congestion_since_us_ = 0;
     uint64_t clean_since_us_ = 0;
+    uint64_t probe_since_us_ = 0;
     uint32_t cap_kbps_ = 0;
     uint32_t bitrate_kbps_ = 0;
     uint16_t cap_fps_ = 0;

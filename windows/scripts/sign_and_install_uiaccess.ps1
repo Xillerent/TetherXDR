@@ -16,6 +16,16 @@ if (-not (Test-Path $exeSrc)) {
     throw "Built TetherXDR.exe not found at $exeSrc. Run build_windows.ps1 first."
 }
 
+# Require the protected installation directory and SDK before changing trust.
+$programFiles = [IO.Path]::GetFullPath([Environment]::GetFolderPath("ProgramFiles")).TrimEnd('\')
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+if (-not $InstallDir.StartsWith($programFiles + "\", [StringComparison]::OrdinalIgnoreCase)) {
+    throw "UIAccess installation must be under Program Files."
+}
+$mtExe = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "mt.exe" -ErrorAction SilentlyContinue |
+    Where-Object { $_.FullName -match "x64" } | Sort-Object FullName -Descending | Select-Object -First 1
+if (-not $mtExe) { throw "Windows SDK mt.exe is required for UIAccess." }
+
 # 1. Create or reuse local self-signed code signing certificate
 $certSubject = "CN=TetherXDR Local UIAccess Dev"
 $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq $certSubject } | Select-Object -First 1
@@ -63,18 +73,12 @@ $manifestPath = Join-Path $env:TEMP "tetherxdr_uiaccess.manifest"
 </assembly>
 "@ | Set-Content -Path $manifestPath -Encoding UTF8
 
-$mtExe = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "mt.exe" -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -match "x64" } | Sort-Object FullName -Descending | Select-Object -First 1
-if ($mtExe) {
-    Write-Host "[3/4] Embedding uiAccess=true manifest via $($mtExe.FullName)..." -ForegroundColor Cyan
-    & $mtExe.FullName -manifest $manifestPath -outputresource:"$targetExe;#1"
-} else {
-    Write-Warning "mt.exe not found; skipping manifest injection."
-}
-Remove-Item $manifestPath -Force -ErrorAction SilentlyContinue
+& $mtExe.FullName -manifest $manifestPath -outputresource:"$targetExe;#1"
+if ($LASTEXITCODE -ne 0) { throw "Manifest embedding failed." }
 
 # 4. Authenticode sign the executable
 Write-Host "[4/4] Signing $targetExe ..." -ForegroundColor Cyan
-Set-AuthenticodeSignature -FilePath $targetExe -Certificate $cert -HashAlgorithm SHA256 | Format-List Status, StatusMessage
+$signature = Set-AuthenticodeSignature -FilePath $targetExe -Certificate $cert -HashAlgorithm SHA256
+if ($signature.Status -ne "Valid") { throw "Signing failed: $($signature.StatusMessage)" }
 
 Write-Host "Installed & signed for UIAccess Windows Ink: $targetExe" -ForegroundColor Green

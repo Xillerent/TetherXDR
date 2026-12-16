@@ -46,20 +46,34 @@ if(TETHERXDR_ENABLE_WEBRTC)
         GIT_TAG af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc # v0.25.0
         GIT_SUBMODULES deps/libjuice deps/libsrtp deps/plog deps/usrsctp)
     FetchContent_MakeAvailable(libdatachannel)
-    # Some Windows network stacks do not wake WSAPoll on libjuice's self-wakeup
-    # datagram. Bound the idle wait so TURN timers continue to run in that case.
+    # Compile the Windows poll workaround from the build tree. Never edit a
+    # fetched checkout or a caller-supplied dependency directory.
     set(juice_poll "${libdatachannel_SOURCE_DIR}/deps/libjuice/src/conn_poll.c")
     file(READ "${juice_poll}" juice_poll_source)
     set(juice_poll_anchor "int ret = poll(pfds.pfds, pfds.size, (int)timediff);")
     if(NOT juice_poll_source MATCHES "timediff = timediff > 100")
         string(FIND "${juice_poll_source}" "${juice_poll_anchor}" juice_poll_offset)
         if(juice_poll_offset EQUAL -1)
-            message(FATAL_ERROR "Review the TetherXDR Windows poll fix for the pinned libjuice version.")
+            message(FATAL_ERROR "Review the Windows poll fix for this libjuice version.")
         endif()
         string(REPLACE "${juice_poll_anchor}"
             "#ifdef _WIN32\n\t\ttimediff = timediff > 100 ? 100 : timediff;\n#endif\n\t\t${juice_poll_anchor}"
             juice_poll_source "${juice_poll_source}")
-        file(WRITE "${juice_poll}" "${juice_poll_source}")
+        set(patched_poll "${CMAKE_CURRENT_BINARY_DIR}/conn_poll.c")
+        file(WRITE "${patched_poll}" "${juice_poll_source}")
+        foreach(juice_target juice juice-static)
+            if(TARGET ${juice_target})
+                get_target_property(juice_sources ${juice_target} SOURCES)
+                list(FIND juice_sources "${juice_poll}" juice_index)
+                if(juice_index EQUAL -1)
+                    message(FATAL_ERROR "Cannot locate libjuice poll source on ${juice_target}")
+                endif()
+                list(REMOVE_AT juice_sources ${juice_index})
+                list(APPEND juice_sources "${patched_poll}")
+                set_property(TARGET ${juice_target} PROPERTY SOURCES "${juice_sources}")
+                target_include_directories(${juice_target} PRIVATE "${libdatachannel_SOURCE_DIR}/deps/libjuice/src")
+            endif()
+        endforeach()
     endif()
     add_library(tetherxdr_webrtc STATIC src/transport/webrtc_host.cpp)
     target_include_directories(tetherxdr_webrtc PRIVATE src ../protocol)
@@ -82,6 +96,7 @@ set(TETHERXDR_SOURCES
     src/input/virtual_keyboard.cpp
     src/audio/wasapi_capture.cpp
     src/ui/webview_window.cpp
+    src/files/usb_files.cpp
 )
 
 add_executable(TetherXDR WIN32 ${TETHERXDR_SOURCES} "${CMAKE_CURRENT_BINARY_DIR}/generated_version.rc")
@@ -191,6 +206,21 @@ if(TETHERXDR_BUILD_TESTS)
     target_include_directories(tetherxdr_wired_port_rendezvous_loopback PRIVATE src)
     target_link_libraries(tetherxdr_wired_port_rendezvous_loopback PRIVATE ws2_32)
     enable_testing()
+    # Test programs use assert for checks. Keep assertions enabled in Release.
+    get_property(test_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(test_target IN LISTS test_targets)
+        if(test_target MATCHES "^tetherxdr_")
+            if(MSVC)
+                target_compile_options(${test_target} PRIVATE /UNDEBUG)
+            else()
+                target_compile_options(${test_target} PRIVATE -UNDEBUG)
+            endif()
+        endif()
+    endforeach()
+    add_executable(tetherxdr_usb_files_mock tests/usb_files_mock.cpp src/transport/usbmux_client.cpp)
+    target_include_directories(tetherxdr_usb_files_mock PRIVATE src ../protocol)
+    target_link_libraries(tetherxdr_usb_files_mock PRIVATE ws2_32 bcrypt advapi32 ole32 shell32 windowsapp)
+    add_test(NAME usb_files_mock COMMAND tetherxdr_usb_files_mock)
     add_test(NAME virtual_keyboard_mock COMMAND tetherxdr_virtual_keyboard_mock)
     add_test(NAME webrtc_settings_store_smoke COMMAND tetherxdr_webrtc_settings_store_smoke)
     add_test(NAME adaptive_rate_control_smoke COMMAND tetherxdr_adaptive_rate_control_smoke)
@@ -205,8 +235,7 @@ if(TETHERXDR_BUILD_TESTS)
     add_test(NAME input_injector_mock COMMAND tetherxdr_input_injector_mock)
     add_test(NAME monitor_layout_query COMMAND tetherxdr_monitor_layout_query)
     set_tests_properties(transport_loopback PROPERTIES TIMEOUT 30)
-    add_test(NAME usb_device_smoke_noop COMMAND tetherxdr_usb_device_smoke)
-    set_tests_properties(usb_device_smoke_noop PROPERTIES TIMEOUT 5)
+    # Device queries require an attached device and remain an explicit manual opt-in.
     add_test(NAME cursor_compositor_smoke COMMAND tetherxdr_cursor_compositor_smoke)
     set_tests_properties(cursor_compositor_smoke PROPERTIES TIMEOUT 15)
 endif()

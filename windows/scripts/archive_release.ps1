@@ -8,7 +8,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-$meta = Get-Content -LiteralPath (Join-Path $root "release-version.json") -Raw | ConvertFrom-Json
+$meta = Get-Content -LiteralPath (Join-Path $root "release-version.json") -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($VersionTag -ne $meta.versionTag) {
     throw "VersionTag '$VersionTag' does not match release-version.json ('$($meta.versionTag)')."
 }

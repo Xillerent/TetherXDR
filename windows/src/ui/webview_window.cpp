@@ -3,6 +3,7 @@
 #include "core/logger.h"
 
 #include <dwmapi.h>
+#include "ui/window_verification.h"
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <wrl/event.h>
@@ -11,12 +12,18 @@
 #include <iphlpapi.h>
 #include <ws2tcpip.h>
 #include <charconv>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Data.Json.h>
 #include <sstream>
 #include <iomanip>
 #include <regex>
 #include <vector>
 
 #pragma comment(lib, "wtsapi32.lib")
+#pragma comment(lib, "windowsapp.lib")
 
 namespace tetherxdr {
 
@@ -117,6 +124,8 @@ WebViewWindow::WebViewWindow(HINSTANCE hInst, TetherEngine& engine)
     : hinst_(hInst), engine_(engine) {}
 
 WebViewWindow::~WebViewWindow() {
+    lifetime_.reset();
+    if (controller_) controller_->Close();
     if (hwnd_) {
         WTSUnRegisterSessionNotification(hwnd_);
     }
@@ -159,6 +168,10 @@ bool WebViewWindow::CreateAndShow() {
 
     InitWebView();
     SetTimer(hwnd_, kTimerTelemetryId, 500, nullptr);
+    if (std::wstring(GetCommandLineW()).ends_with(L" --verify-files-ui")) {
+        SetTimer(hwnd_, 60691, 2200, nullptr);
+        SetTimer(hwnd_, 60692, 12000, nullptr);
+    }
     return true;
 }
 
@@ -204,7 +217,20 @@ LRESULT WebViewWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         engine_.NotifyDisplayTopologyChanged();
         break;
     case WM_TIMER:
-        if (wp == kTimerTelemetryId) {
+        if (wp == 60691 && webview_) {
+            webview_->ExecuteScript(L"document.querySelector('[data-page=files]')?.click()", nullptr);
+        } else if (wp == 60692) {
+            PostMessageW(hwnd_,WM_CLOSE,0,0);
+        } else if (wp == 60693 && webview_) {
+            KillTimer(hwnd_,60693);
+            SaveVerificationWindow(hwnd_);
+            webview_->ExecuteScript(L"JSON.stringify({page:!document.getElementById('page-files').hidden,width:innerWidth,height:innerHeight,overflow:document.body.scrollWidth>innerWidth,version:document.querySelector('.version').textContent,card:document.getElementById('filesConnection').textContent})",
+                Callback<ICoreWebView2ExecuteScriptCompletedHandler>([hwnd](HRESULT,LPCWSTR result) -> HRESULT {
+                    std::ofstream("usb-files-window.json") << (result ? WideToUtf8(result) : "null");
+                    PostMessageW(hwnd,WM_CLOSE,0,0);
+                    return S_OK;
+                }).Get());
+        } else if (wp == kTimerTelemetryId) {
             PushTelemetryToUi();
         }
         return 0;
@@ -223,6 +249,10 @@ LRESULT WebViewWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
         }
         return 0;
     case WM_DESTROY:
+        lifetime_.reset();
+        if (controller_) controller_->Close();
+        webview_.Reset();
+        controller_.Reset();
         KillTimer(hwnd, kTimerTelemetryId);
         PostQuitMessage(0);
         return 0;
@@ -238,18 +268,24 @@ void WebViewWindow::ResizeWebView() {
 }
 
 void WebViewWindow::InitWebView() {
-    wchar_t exePath[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    wchar_t exePath[32768]{};
+    GetModuleFileNameW(nullptr, exePath, ARRAYSIZE(exePath));
     PathRemoveFileSpecW(exePath);
     std::wstring userDataDir = std::wstring(exePath) + L"\\webview2_data";
     std::wstring uiIndex = std::wstring(exePath) + L"\\ui\\index.html";
 
+    wchar_t url[32768]{};
+    DWORD urlSize = ARRAYSIZE(url);
+    if (FAILED(UrlCreateFromPathW(uiIndex.c_str(), url, &urlSize, 0))) return;
+    ui_url_ = url;
+    std::weak_ptr<int> life = lifetime_;
     CreateCoreWebView2EnvironmentWithOptions(
         nullptr,
         userDataDir.c_str(),
         nullptr,
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-            [this, uiIndex](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
+            [this, life](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
+                if (life.expired()) return S_OK;
                 if (FAILED(hr) || !env) {
                     TXDR_LOG_ERR("WebView2 environment creation failed hr=" + std::to_string(hr));
                     return hr;
@@ -257,7 +293,8 @@ void WebViewWindow::InitWebView() {
                 env->CreateCoreWebView2Controller(
                     hwnd_,
                     Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                        [this, uiIndex](HRESULT hr2, ICoreWebView2Controller* ctrl) -> HRESULT {
+                        [this, life](HRESULT hr2, ICoreWebView2Controller* ctrl) -> HRESULT {
+                            if (life.expired()) { if (ctrl) ctrl->Close(); return S_OK; }
                             if (FAILED(hr2) || !ctrl) return hr2;
                             controller_ = ctrl;
                             if (acrylic_available_) {
@@ -271,21 +308,37 @@ void WebViewWindow::InitWebView() {
                             if (webview_) {
                                 webview_->add_WebMessageReceived(
                                     Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-                                        [this](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                                        [this, life](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                                            if (life.expired()) return S_OK;
+                                            LPWSTR source = nullptr;
+                                            const bool trusted = SUCCEEDED(args->get_Source(&source)) && source && ui_url_ == source;
+                                            CoTaskMemFree(source);
+                                            if (!trusted) return S_OK;
                                             LPWSTR msgRaw = nullptr;
                                             if (SUCCEEDED(args->TryGetWebMessageAsString(&msgRaw)) && msgRaw) {
-                                                HandleWebMessage(msgRaw);
+                                                try { HandleWebMessage(msgRaw); } catch (const winrt::hresult_error&) {} catch (const std::exception&) {}
                                                 CoTaskMemFree(msgRaw);
                                             }
                                             return S_OK;
                                         }).Get(),
                                     nullptr);
 
-                                std::wstring fileUrl = L"file:///" + uiIndex;
-                                for (auto& ch : fileUrl) {
-                                    if (ch == L'\\') ch = L'/';
-                                }
-                                webview_->Navigate(fileUrl.c_str());
+                                webview_->add_NavigationStarting(
+                                    Callback<ICoreWebView2NavigationStartingEventHandler>(
+                                        [this, life](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                                            LPWSTR uri = nullptr;
+                                            const bool trusted = !life.expired() && SUCCEEDED(args->get_Uri(&uri)) && uri && ui_url_ == uri;
+                                            CoTaskMemFree(uri);
+                                            if (!trusted) args->put_Cancel(TRUE);
+                                            return S_OK;
+                                        }).Get(), nullptr);
+                                webview_->add_NewWindowRequested(
+                                    Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+                                        [life](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+                                            args->put_Handled(TRUE);
+                                            return S_OK;
+                                        }).Get(), nullptr);
+                                webview_->Navigate(ui_url_.c_str());
                             }
                             return S_OK;
                         }).Get());
@@ -294,50 +347,91 @@ void WebViewWindow::InitWebView() {
 }
 
 void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
-    std::string json = WideToUtf8(jsonW);
+    using namespace winrt::Windows::Data::Json;
+    if (jsonW.size() > 65536) return;
+    JsonObject object{nullptr};
+    if (!JsonObject::TryParse(winrt::hstring{jsonW}, object)) return;
+    auto has = [&](const wchar_t* key) { return object.HasKey(key); };
+    auto getStr = [&](const wchar_t* key) -> std::string {
+        if (!has(key)) return {};
+        auto value = object.GetNamedValue(key);
+        if (value.ValueType() != JsonValueType::String) throw std::invalid_argument("string");
+        return WideToUtf8(std::wstring(value.GetString().c_str()));
+    };
+    auto getInt = [&](const wchar_t* key, int defVal) -> int {
+        if (!has(key)) return defVal;
+        auto value = object.GetNamedValue(key);
+        if (value.ValueType() != JsonValueType::Number) throw std::invalid_argument("number");
+        const double n = value.GetNumber();
+        if (!std::isfinite(n) || n < (std::numeric_limits<int>::min)() ||
+            n > (std::numeric_limits<int>::max)() || std::trunc(n) != n)
+            throw std::invalid_argument("integer");
+        return static_cast<int>(n);
+    };
+    auto getBool = [&](const wchar_t* key, bool defVal) -> bool {
+        if (!has(key)) return defVal;
+        auto value = object.GetNamedValue(key);
+        if (value.ValueType() != JsonValueType::Boolean) throw std::invalid_argument("boolean");
+        return value.GetBoolean();
+    };
 
-    auto getStr = [&](const std::string& key) -> std::string {
-        std::regex re("\"" + key + "\"\\s*:\\s*\"([^\"]*)\"");
-        std::smatch m;
-        return std::regex_search(json, m, re) ? m[1].str() : "";
-    };
-    auto getInt = [&](const std::string& key, int defVal) -> int {
-        std::regex re("\"" + key + "\"\\s*:\\s*(-?\\d+)");
-        std::smatch m;
-        if (!std::regex_search(json, m, re)) return defVal;
-        auto digits = m[1].str();
-        int value = 0;
-        const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value);
-        return parsed.ec == std::errc{} ? value : defVal;
-    };
-    auto getBool = [&](const std::string& key, bool defVal) -> bool {
-        std::regex re("\"" + key + "\"\\s*:\\s*(true|false)");
-        std::smatch m;
-        return std::regex_search(json, m, re) ? (m[1].str() == "true") : defVal;
-    };
-
-    std::string cmd = getStr("cmd");
+    std::string cmd = getStr(L"cmd");
+    if (cmd.starts_with("files_")) {
+        if(cmd=="files_status" && std::wstring(GetCommandLineW()).ends_with(L" --verify-files-ui")){
+            KillTimer(hwnd_,60691); SetTimer(hwnd_,60693,1100,nullptr);
+        }
+        files_.Command(hwnd_, jsonW);
+        if (webview_) webview_->PostWebMessageAsJson(files_.Status(true).c_str());
+        return;
+    }
     if (cmd == "update_config") {
         AppConfig cfg = engine_.GetConfig();
-        cfg.width = static_cast<uint16_t>(getInt("width", cfg.width));
-        cfg.height = static_cast<uint16_t>(getInt("height", cfg.height));
-        cfg.refresh_hz = static_cast<uint16_t>(getInt("refresh_hz", cfg.refresh_hz));
-        cfg.chroma_mode = static_cast<ChromaMode>(getInt("chroma_mode", static_cast<int>(cfg.chroma_mode)));
-        cfg.color_space = static_cast<ColorSpace>(getInt("color_space", static_cast<int>(cfg.color_space)));
-        cfg.bitrate_mbps = static_cast<uint32_t>(getInt("bitrate_mbps", static_cast<int>(cfg.bitrate_mbps)));
-        cfg.mirror_mode = getBool("mirror_mode", cfg.mirror_mode);
-        cfg.transport_mode = static_cast<TransportMode>(getInt("transport_mode", static_cast<int>(cfg.transport_mode)));
-        cfg.wired_nic_ip = getStr("wired_nic_ip");
-        cfg.pen_input_enabled = getBool("pen_input_enabled", cfg.pen_input_enabled);
+        const int width = getInt(L"width", cfg.width);
+        const int height = getInt(L"height", cfg.height);
+        const int hz = getInt(L"refresh_hz", cfg.refresh_hz);
+        const int chroma = getInt(L"chroma_mode", static_cast<int>(cfg.chroma_mode));
+        const int color = getInt(L"color_space", static_cast<int>(cfg.color_space));
+        const int bitrate = getInt(L"bitrate_mbps", static_cast<int>(cfg.bitrate_mbps));
+        const int transport = getInt(L"transport_mode", static_cast<int>(cfg.transport_mode));
+        if (width < 64 || width > 8192 || height < 64 || height > 8192 ||
+            hz < 24 || hz > 240 || chroma < 0 || chroma > 3 ||
+            color < 0 || color > 2 || transport < 0 || transport > 2 ||
+            bitrate < 40 || bitrate > 300) return;
+        cfg.width = static_cast<uint16_t>(width);
+        cfg.height = static_cast<uint16_t>(height);
+        cfg.refresh_hz = static_cast<uint16_t>(hz);
+        cfg.chroma_mode = static_cast<ChromaMode>(chroma);
+        cfg.color_space = static_cast<ColorSpace>(color);
+        cfg.bitrate_mbps = static_cast<uint32_t>(bitrate);
+        cfg.transport_mode = static_cast<TransportMode>(transport);
+        cfg.mirror_mode = getBool(L"mirror_mode", cfg.mirror_mode);
+        cfg.wired_nic_ip = getStr(L"wired_nic_ip");
+        cfg.pen_input_enabled = getBool(L"pen_input_enabled", cfg.pen_input_enabled);
         cfg.touch_input_enabled = cfg.pen_input_enabled;
-        cfg.oled_protect = getBool("oled_protect", cfg.oled_protect);
-        std::string lang = getStr("language");
+        cfg.oled_protect = getBool(L"oled_protect", cfg.oled_protect);
+        std::string lang = getStr(L"language");
+        if (!lang.empty() && lang != "zh" && lang != "en") return;
         if (!lang.empty()) cfg.language = lang;
         engine_.UpdateConfig(cfg);
+    } else if (cmd == "get_config") {
+        const auto cfg = engine_.GetConfig();
+        std::ostringstream out;
+        out << "window.setConfig({width:" << cfg.width << ",height:" << cfg.height
+            << ",refresh_hz:" << cfg.refresh_hz
+            << ",chroma_mode:" << static_cast<unsigned>(cfg.chroma_mode)
+            << ",color_space:" << static_cast<unsigned>(cfg.color_space)
+            << ",bitrate_mbps:" << cfg.bitrate_mbps
+            << ",transport_mode:" << static_cast<unsigned>(cfg.transport_mode)
+            << ",mirror_mode:" << (cfg.mirror_mode ? "true" : "false")
+            << ",pen_input_enabled:" << (cfg.pen_input_enabled ? "true" : "false")
+            << ",oled_protect:" << (cfg.oled_protect ? "true" : "false")
+            << ",wired_nic_ip:\"" << EscapeJson(cfg.wired_nic_ip)
+            << "\",language:\"" << EscapeJson(cfg.language) << "\"});";
+        if (webview_) webview_->ExecuteScript(Utf8ToWide(out.str()).c_str(), nullptr);
     } else if (cmd == "get_audio_preference" || cmd == "set_audio_preference") {
         auto cfg = engine_.GetConfig();
         if (cmd == "set_audio_preference") {
-            cfg.audio_enabled = getBool("enabled", cfg.audio_enabled);
+            cfg.audio_enabled = getBool(L"enabled", cfg.audio_enabled);
             engine_.UpdateConfig(cfg);
         }
         if (webview_) webview_->ExecuteScript(cfg.audio_enabled ? L"window.setAudioPreference(true);"
@@ -350,10 +444,10 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
     } else if (cmd == "get_wired_port_settings" || cmd == "set_wired_port_settings") {
         auto cfg = engine_.GetConfig();
         if (cmd == "set_wired_port_settings") {
-            const int port = getInt("wired_preferred_port", 0);
+            const int port = getInt(L"wired_preferred_port", 0);
             if (port >= 1 && port <= 65535) {
                 cfg.wired_preferred_port = static_cast<uint16_t>(port);
-                cfg.wired_auto_port = getBool("wired_auto_port", cfg.wired_auto_port);
+                cfg.wired_auto_port = getBool(L"wired_auto_port", cfg.wired_auto_port);
                 engine_.UpdateConfig(cfg, true);
             }
             cfg = engine_.GetConfig();
@@ -367,7 +461,7 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
         const auto mode = static_cast<unsigned>(engine_.GetConfig().display_placement);
         if (webview_) webview_->ExecuteScript((L"window.setDisplayPlacement(" + std::to_wstring(mode) + L");").c_str(), nullptr);
     } else if (cmd == "update_display_placement") {
-        const int mode = getInt("mode", -1);
+        const int mode = getInt(L"mode", -1);
         if (mode >= 0 && mode <= static_cast<int>(VirtualDisplayPlacement::LeftOfPrimary)) {
             auto cfg = engine_.GetConfig();
             cfg.display_placement = static_cast<VirtualDisplayPlacement>(mode);
@@ -381,7 +475,7 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
                 ",\"" + EscapeJson(saved.bind_ipv4) + "\");window.setWebRtcSettings({signaling:\"" +
                 EscapeJson(saved.signaling_url) + "\",stun:\"" + EscapeJson(saved.stun_url) + "\",turn:\"" +
                 EscapeJson(saved.turn_url) + "\",turn_user:\"" + EscapeJson(saved.turn_user) + "\",turn_password:\"" +
-                EscapeJson(saved.turn_password) + "\",relay_only:" + (saved.relay_only ? "true" : "false") + "});";
+                "\",has_password:" + (saved.turn_password.empty() ? "false" : "true") + ",relay_only:" + (saved.relay_only ? "true" : "false") + "});";
             webview_->ExecuteScript(Utf8ToWide(script).c_str(), nullptr);
 #else
             webview_->ExecuteScript(L"window.setWebRtcSupported(false);", nullptr);
@@ -391,20 +485,22 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
     } else if (cmd == "update_webrtc") {
         auto cfg = engine_.GetConfig();
         WebRtcConfig remote;
-        remote.signaling_url = getStr("signaling");
-        remote.stun_url = getStr("stun");
-        remote.turn_url = getStr("turn");
-        remote.bind_ipv4 = getStr("bind_ipv4");
-        auto decodeCredential = [&](const char* field) {
+        remote.signaling_url = getStr(L"signaling");
+        remote.stun_url = getStr(L"stun");
+        remote.turn_url = getStr(L"turn");
+        remote.bind_ipv4 = getStr(L"bind_ipv4");
+        auto decodeCredential = [&](const wchar_t* field) {
             auto value = getStr(field);
             if (!value.empty() && SUCCEEDED(UrlUnescapeA(value.data(), nullptr, nullptr, URL_UNESCAPE_INPLACE))) {
                 value.resize(std::char_traits<char>::length(value.c_str()));
             }
             return value;
         };
-        remote.turn_user = decodeCredential("turn_user");
-        remote.turn_password = decodeCredential("turn_password");
-        remote.relay_only = getBool("relay_only", false);
+        remote.turn_user = decodeCredential(L"turn_user");
+        remote.turn_password = decodeCredential(L"turn_password");
+        if (remote.turn_password.empty() && !getBool(L"clear_password", false))
+            remote.turn_password = cfg.webrtc.turn_password;
+        remote.relay_only = getBool(L"relay_only", false);
         const wchar_t* error = L"";
         if (!WebRtcHost::ValidConfig(remote)) {
             error = L"config";
@@ -419,8 +515,8 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
 #endif
     } else if (cmd == "update_wireless") {
         auto cfg = engine_.GetConfig();
-        const auto relay = getStr("relay");
-        const bool enabled = getBool("enabled", false);
+        const auto relay = getStr(L"relay");
+        const bool enabled = getBool(L"enabled", false);
         std::wstring error;
         if (!IsWirelessRelayAddress(relay)) {
             error = L"address";
@@ -488,9 +584,16 @@ void WebViewWindow::HandleWebMessage(const std::wstring& jsonW) {
     }
 }
 
+static double FiniteTelemetry(double value) {
+    return std::isfinite(value) ? value : 0.0;
+}
+
 void WebViewWindow::PushTelemetryToUi() {
     if (!webview_) return;
     auto t = engine_.GetTelemetry();
+    files_.SetStreaming(t.connected);
+    auto status = files_.Status();
+    if (!status.empty()) webview_->PostWebMessageAsJson(status.c_str());
     auto logs = Logger::Instance().GetRecentLines(35);
 
     std::ostringstream oss;
@@ -513,20 +616,20 @@ void WebViewWindow::PushTelemetryToUi() {
         << "\"active_codec\":" << static_cast<unsigned>(t.active_codec) << ","
         << "\"active_color_space\":" << static_cast<unsigned>(t.active_color_space) << ","
         << "\"active_chroma_mode\":" << static_cast<unsigned>(t.active_chroma_mode) << ","
-        << "\"host_fps\":" << t.host_fps << ","
+        << "\"host_fps\":" << FiniteTelemetry(t.host_fps) << ","
         << "\"negotiated_rate_known\":" << (t.negotiated_rate_state != 0 ? "true" : "false") << ","
         << "\"negotiated_rate_state\":" << static_cast<unsigned>(t.negotiated_rate_state) << ","
         << "\"link_rate_mbps\":" << t.negotiated_rate_mbps << ","
         << "\"physical_capability_known\":" << (t.physical_capability_known ? "true" : "false") << ","
         << "\"physical_rate_mbps\":" << t.physical_rate_mbps << ","
-        << "\"fps\":" << t.fps << ","
-        << "\"bitrate_mbps\":" << t.bitrate_mbps << ","
-        << "\"capture_ms\":" << t.capture_ms << ","
-        << "\"convert_ms\":" << t.convert_ms << ","
-        << "\"encode_ms\":" << t.encode_ms << ","
-        << "\"transfer_ms\":" << t.transfer_ms << ","
-        << "\"decode_ms\":" << t.decode_ms << ","
-        << "\"render_ms\":" << t.render_ms << ","
+        << "\"fps\":" << FiniteTelemetry(t.fps) << ","
+        << "\"bitrate_mbps\":" << FiniteTelemetry(t.bitrate_mbps) << ","
+        << "\"capture_ms\":" << FiniteTelemetry(t.capture_ms) << ","
+        << "\"convert_ms\":" << FiniteTelemetry(t.convert_ms) << ","
+        << "\"encode_ms\":" << FiniteTelemetry(t.encode_ms) << ","
+        << "\"transfer_ms\":" << FiniteTelemetry(t.transfer_ms) << ","
+        << "\"decode_ms\":" << FiniteTelemetry(t.decode_ms) << ","
+        << "\"render_ms\":" << FiniteTelemetry(t.render_ms) << ","
         << "\"has_client_decode_queue_wait\":" << (t.has_client_decode_queue_wait ? "true" : "false") << ","
         << "\"client_decode_queue_wait_ms\":" << (static_cast<double>(t.client_decode_queue_wait_us) / 1000.0) << ","
         << "\"has_client_stats\":" << (t.has_client_stats ? "true" : "false") << ","

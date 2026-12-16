@@ -19,6 +19,7 @@ WasapiLoopbackCapture::~WasapiLoopbackCapture() {
 
 bool WasapiLoopbackCapture::Start(AudioCallback cb) {
     if (running_.load()) return true;
+    if (thread_.joinable()) thread_.join();
     callback_ = std::move(cb);
     running_.store(true);
     thread_ = std::thread(&WasapiLoopbackCapture::CaptureThread, this);
@@ -120,6 +121,7 @@ void WasapiLoopbackCapture::CaptureThread() {
 
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
     if (SUCCEEDED(coHr)) CoUninitialize();
+    running_.store(false);
     TXDR_LOG_INFO("WASAPI Loopback stopped.");
 }
 

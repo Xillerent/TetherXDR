@@ -17,6 +17,40 @@
 
 namespace tetherxdr {
 
+namespace {
+// Bound known control messages before allocating their payload. Extensible
+// messages retain their historical prefix compatibility within a small limit.
+bool ValidControlLength(const PacketHeader& header) {
+    const auto size = header.payload_size;
+    switch (static_cast<PacketType>(header.type)) {
+    case PacketType::HelloReq: return size >= sizeof(HelloReqPayload) && size <= 4096;
+    case PacketType::ClientStats: return size >= offsetof(ClientStatsPayload, output_flags) && size <= 4096;
+    case PacketType::InputPen: return size >= sizeof(PenEventPayload) && size <= 4096;
+    case PacketType::InputTouch: return size >= sizeof(TouchBatchHeader) &&
+        size <= sizeof(TouchBatchHeader) + 256 * sizeof(TouchPoint);
+    case PacketType::InputKeyboard: return size <= kVirtualKeyboardKeyCount;
+    case PacketType::InputText: return size <= kMaxInputTextBytes;
+    case PacketType::InputReset:
+    case PacketType::InputMouseRecenter:
+    case PacketType::DisplayTargetsRequest:
+    case PacketType::KeyframeReq:
+    case PacketType::ClientBackground:
+    case PacketType::HostDisconnectReq:
+    case PacketType::WirelessPairingReq: return size == 0;
+    case PacketType::InputMouse: return size == sizeof(MouseEventPayload);
+    case PacketType::InputMouseRelative: return size == sizeof(MouseRelativePayload);
+    case PacketType::InputMouseMode: return size == sizeof(MouseModePayload);
+    case PacketType::InputMouseWheel: return size == sizeof(MouseWheelPayload);
+    case PacketType::AudioPreference: return size == 1;
+    case PacketType::SelectDisplayTarget: return size == sizeof(SelectDisplayTargetPayload);
+    case PacketType::WirelessProfile: return size == sizeof(WirelessProfilePayload);
+    case PacketType::Pong: return size >= sizeof(PingPongPayload) && size <= 4096;
+    default: return true; // Unknown extensions retain the protocol-wide limit.
+    }
+}
+} // namespace
+
+
 WiredTransport::WiredTransport() {
     WSADATA wsa{};
     winsock_ok_ = WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
@@ -73,6 +107,14 @@ SOCKET WiredTransport::TryConnectTcpWithTimeout(const std::string& ip, uint16_t 
 
     nonBlocking = 0;
     ioctlsocket(s, FIONBIO, &nonBlocking);
+    // Apply TCP liveness only to direct NIC connections, never to USBMux sockets.
+    BOOL keepAlive = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepAlive), sizeof(keepAlive));
+    tcp_keepalive keepAliveSettings{1, 8000, 2000};
+    DWORD keepAliveBytes = 0;
+    WSAIoctl(s, SIO_KEEPALIVE_VALS, &keepAliveSettings, sizeof(keepAliveSettings),
+             nullptr, 0, &keepAliveBytes, nullptr, nullptr);
+
 
     BOOL nodelay = TRUE;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
@@ -312,6 +354,7 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
 
     {
         std::lock_guard<std::mutex> sendLock(send_mu_);
+        std::lock_guard<std::mutex> socketLock(socket_mu_);
         sock_ = s;
         wireless_crypto_ = std::move(wireless);
         usb_waiting_since_us_.store(0);
@@ -335,6 +378,10 @@ void WiredTransport::Disconnect() {
     bool wasConnected = connected_.exchange(false);
     active_nic_index_.store(0);
     active_port_.store(0);
+    {
+        std::lock_guard<std::mutex> socketLock(socket_mu_);
+        if (sock_ != INVALID_SOCKET) shutdown(sock_, SD_BOTH);
+    }
 #ifdef TETHERXDR_ENABLE_WEBRTC
     std::shared_ptr<WebRtcSession> rtcSession;
 #endif
@@ -343,6 +390,7 @@ void WiredTransport::Disconnect() {
 #ifdef TETHERXDR_ENABLE_WEBRTC
         rtcSession = std::move(webrtc_session_);
 #endif
+        std::lock_guard<std::mutex> socketLock(socket_mu_);
         if (sock_ != INVALID_SOCKET) {
             shutdown(sock_, SD_BOTH);
             closesocket(sock_);
@@ -636,7 +684,8 @@ void WiredTransport::RecvLoop(SOCKET socket) {
             if (!wireless_crypto_->Receive(socket, record) || record.size() < sizeof(hdr)) break;
             std::memcpy(&hdr, record.data(), sizeof(hdr));
         } else if (!recvExact(&hdr, sizeof(hdr))) break;
-        if (hdr.magic != kProtocolMagic || hdr.version != kProtocolVersion || hdr.payload_size > 16 * 1024 * 1024) break;
+        if (hdr.magic != kProtocolMagic || hdr.version != kProtocolVersion ||
+            hdr.payload_size > 16 * 1024 * 1024 || !ValidControlLength(hdr)) break;
         if (wireless_crypto_) {
             if (hdr.payload_size != record.size() - sizeof(hdr)) break;
             payload.assign(record.begin() + sizeof(hdr), record.end());
@@ -660,6 +709,7 @@ void WiredTransport::RecvLoop(SOCKET socket) {
     // send_mu_, so this is safe when a local shutdown caused recv() to return.
     {
         std::lock_guard<std::mutex> sendLock(send_mu_);
+        std::lock_guard<std::mutex> socketLock(socket_mu_);
         if (sock_ == socket) {
             shutdown(sock_, SD_BOTH);
             closesocket(sock_);

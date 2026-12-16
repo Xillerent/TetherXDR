@@ -76,7 +76,7 @@ try {
             throw "Incomplete Windows package: missing $required"
         }
     }
-    if (!(Select-String -LiteralPath $newUi -SimpleMatch $VersionTag -Quiet)) {
+    if (!(Select-String -LiteralPath $newUi -SimpleMatch ($VersionTag -replace "^v", "") -Quiet)) {
         throw "The Windows UI version does not match $VersionTag."
     }
     $productVersion = (Get-Item -LiteralPath $newExe).VersionInfo.ProductVersion

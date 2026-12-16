@@ -17,6 +17,7 @@ MAX_BODY = 1024 * 1024
 MAX_ROOMS = 1024
 TTL_SECONDS = 300.0
 MAX_THREADS = 32
+REQUEST_TIMEOUT = 10.0
 
 
 @dataclass
@@ -44,7 +45,6 @@ class RendezvousStore:
             item = self.rooms.get(room_id)
             if item is None:
                 return None
-            item.touched = now
             return item.nonce.encode("ascii")
 
     def put_request(self, room_id: str, nonce: str) -> bool:
@@ -60,8 +60,6 @@ class RendezvousStore:
                 item.nonce = nonce
                 item.values.clear()
                 item.touched = now
-            else:
-                item.touched = now
             return True
 
     def get_value(self, room_id: str, nonce: str, role: str) -> bytes | None:
@@ -71,7 +69,6 @@ class RendezvousStore:
             item = self.rooms.get(room_id)
             if item is None or item.nonce != nonce:
                 return None
-            item.touched = now
             return item.values.get(role)
 
     def put_value(self, room_id: str, nonce: str, role: str, body: bytes) -> int:
@@ -85,7 +82,6 @@ class RendezvousStore:
             if previous is not None and previous != body:
                 return 409
             item.values[role] = body
-            item.touched = now
             return 204
 
 
@@ -100,7 +96,7 @@ class BoundedHTTPServer(ThreadingHTTPServer):
 
     def get_request(self):
         request, address = super().get_request()
-        request.settimeout(10.0)
+        request.settimeout(REQUEST_TIMEOUT)
         return request, address
 
     def process_request(self, request, client_address):
@@ -113,10 +109,31 @@ class BoundedHTTPServer(ThreadingHTTPServer):
             self.slots.release()
             raise
 
+    def handle_error(self, request, client_address):
+        # Disconnected or expired clients are expected during normal operation.
+        import sys
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
     def process_request_thread(self, request, client_address):
+        # A socket timeout alone can be extended indefinitely by slow reads.
+        # Bound the entire connection, including request headers and body.
+        import socket
+
+        def expire():
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = threading.Timer(REQUEST_TIMEOUT, expire)
+        timer.daemon = True
+        timer.start()
         try:
             super().process_request_thread(request, client_address)
         finally:
+            timer.cancel()
             self.slots.release()
 
 

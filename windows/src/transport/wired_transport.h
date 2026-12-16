@@ -88,6 +88,8 @@ private:
     // lifecycle_mu_ owns recv_thread_; send_mu_ protects sock_ and serializes whole frames.
     std::mutex lifecycle_mu_;
     std::mutex send_mu_;
+    // Socket shutdown may interrupt a blocked send; close and assignment also hold send_mu_.
+    std::mutex socket_mu_;
     std::thread recv_thread_;
     PacketCallback on_packet_;
     DisconnectCallback on_disconnect_;

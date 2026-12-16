@@ -86,5 +86,34 @@ class SignalingHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("GET", request_path)[0], 404)
 
 
+    def test_reads_and_repeated_writes_do_not_extend_lease(self):
+        from unittest.mock import patch
+        from webrtc_signaling import RendezvousStore
+        store = RendezvousStore(ttl=10)
+        with patch("webrtc_signaling.time.monotonic", return_value=100):
+            self.assertTrue(store.put_request(ROOM, NONCE))
+        with patch("webrtc_signaling.time.monotonic", return_value=109):
+            self.assertEqual(store.get_request(ROOM), NONCE.encode("ascii"))
+            self.assertTrue(store.put_request(ROOM, NONCE))
+            self.assertEqual(store.put_value(ROOM, NONCE, "offer", b"data"), 204)
+            self.assertEqual(store.get_value(ROOM, NONCE, "offer"), b"data")
+        with patch("webrtc_signaling.time.monotonic", return_value=110):
+            self.assertIsNone(store.get_request(ROOM))
+            self.assertIsNone(store.get_value(ROOM, NONCE, "offer"))
+            self.assertEqual(store.put_value(ROOM, NONCE, "offer", b"data"), 404)
+
+    def test_slow_headers_have_absolute_connection_deadline(self):
+        import socket
+        from unittest.mock import patch
+        with patch("webrtc_signaling.REQUEST_TIMEOUT", 0.2):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=2) as sock:
+                sock.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+                try:
+                    self.assertEqual(sock.recv(1), b"")
+                except ConnectionResetError:
+                    pass
+            # A fresh request still succeeds after the expired connection.
+            self.assertEqual(self.put_request(), (204, b""))
+
 if __name__ == "__main__":
     unittest.main()

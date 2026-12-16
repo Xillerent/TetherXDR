@@ -50,7 +50,7 @@ try {
 
     $destination = Join-Path $releaseRoot "latest.json"
     $json = $catalog | ConvertTo-Json -Depth 6
-    $previousJson = if (Test-Path -LiteralPath $destination) { Get-Content -LiteralPath $destination -Raw }
+    $previousJson = if (Test-Path -LiteralPath $destination) { Get-Content -LiteralPath $destination -Raw -Encoding UTF8 }
     if (!$previousJson -or $previousJson.TrimEnd() -ne $json) {
         $temporary = Join-Path $releaseRoot ("latest.pending-" + [guid]::NewGuid() + ".json")
         $backup = Join-Path $releaseRoot ("latest.backup-" + [guid]::NewGuid() + ".json")

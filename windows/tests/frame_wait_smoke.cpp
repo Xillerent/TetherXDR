@@ -1,4 +1,5 @@
 #include "capture/frame_wait.h"
+#include "core/clock.h"
 
 #include <chrono>
 #include <cstdio>
@@ -22,6 +23,24 @@ void Check(bool ok, const char* description) {
 } // namespace
 
 int main() {
+    // Compare against QPC on both sides of the call. This catches the former
+    // multiply-before-divide overflow on machines with long uptime.
+    LARGE_INTEGER frequency{}, before{}, after{};
+    Check(QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0, "QPC frequency");
+    Check(QueryPerformanceCounter(&before), "QPC before");
+    const auto micros = tetherxdr::MonotonicClock::NowMicros();
+    Check(QueryPerformanceCounter(&after), "QPC after");
+    const auto toMicros = [&](LARGE_INTEGER ticks) {
+        return static_cast<uint64_t>(static_cast<long double>(ticks.QuadPart) * 1000000.0L /
+                                     frequency.QuadPart);
+    };
+    Check(micros + 1 >= toMicros(before) && micros <= toMicros(after) + 1, "QPC conversion bracket");
+    auto previous = micros;
+    for (int i = 0; i < 1000; ++i) {
+        const auto current = tetherxdr::MonotonicClock::NowMicros();
+        Check(current >= previous, "QPC monotonic");
+        previous = current;
+    }
     // WGC queued A and signalled its auto-reset event before our first poll.
     bool ready = true;
     bool signalled = true;

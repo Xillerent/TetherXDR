@@ -127,32 +127,43 @@ bool VddManager::SendPipeCommand(const std::wstring& cmd, std::wstring* response
     if (response) response->clear();
     if (!WaitNamedPipeW(kVddPipeName, 500)) return false;
     HANDLE hPipe = CreateFileW(kVddPipeName, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                               OPEN_EXISTING, 0, nullptr);
+                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (hPipe == INVALID_HANDLE_VALUE) return false;
 
-    if (hPipe == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
+    // Each operation owns its event and waits for cancellation before leaving scope.
+    const auto transfer = [hPipe](bool reading, void* data, DWORD length, DWORD& transferred) {
+        OVERLAPPED operation{};
+        operation.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!operation.hEvent) return false;
+        BOOL ok = reading ? ReadFile(hPipe, data, length, &transferred, &operation)
+                          : WriteFile(hPipe, data, length, &transferred, &operation);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) {
+            const DWORD wait = WaitForSingleObject(operation.hEvent, 500);
+            if (wait != WAIT_OBJECT_0) {
+                CancelIoEx(hPipe, &operation);
+                GetOverlappedResult(hPipe, &operation, &transferred, TRUE);
+                ok = FALSE;
+            } else {
+                ok = GetOverlappedResult(hPipe, &operation, &transferred, FALSE);
+            }
+        }
+        CloseHandle(operation.hEvent);
+        return ok == TRUE;
+    };
     DWORD mode = PIPE_READMODE_MESSAGE;
     SetNamedPipeHandleState(hPipe, &mode, nullptr, nullptr);
-
     DWORD written = 0;
-    DWORD byteLen = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
-    BOOL ok = WriteFile(hPipe, cmd.c_str(), byteLen, &written, nullptr);
-    ok = ok && written == byteLen;
-
-    if (ok && response != nullptr) {
+    const DWORD byteLen = static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+    bool ok = transfer(false, const_cast<wchar_t*>(cmd.c_str()), byteLen, written) && written == byteLen;
+    if (ok && response) {
         char buf[1024]{};
         DWORD readBytes = 0;
-        if (ReadFile(hPipe, buf, sizeof(buf) - 1, &readBytes, nullptr)) {
-            // The 25.7.23 driver returns PONG as a four-byte ANSI pipe message.
+        ok = transfer(true, buf, sizeof(buf) - 1, readBytes);
+        if (ok) {
             response->reserve(readBytes);
             for (DWORD i = 0; i < readBytes; ++i) response->push_back(static_cast<unsigned char>(buf[i]));
-        } else {
-            ok = false;
         }
     }
-
     CloseHandle(hPipe);
     return ok == TRUE;
 }
@@ -239,8 +250,26 @@ bool VddManager::ApplyVirtualDisplayPlacement(VirtualDisplayPlacement placement,
         return false;
     }
 
-    // Reject clone/mirror state before making a position-only change, and never overlap another
-    // attached output. This avoids silently changing a mirrored topology or stranding a display.
+    // A clone shares a display-config source across multiple active targets.
+    // Separate sources can also overlap geometrically, so check them separately.
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    if (!CaptureDisplayConfig(paths, modes)) return false;
+    size_t sourceTargets = 0;
+    for (const auto& path : paths) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = path.sourceInfo.adapterId;
+        source.header.id = path.sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS) return false;
+        if (EqualOrdinalInsensitive(source.viewGdiDeviceName, deviceName)) ++sourceTargets;
+    }
+    if (sourceTargets != 1) {
+        TXDR_LOG_WARN("Display placement skipped for a cloned or unresolved display source.");
+        return false;
+    }
+    // Preserve the user's topology when independent desktop rectangles overlap.
     std::vector<RECT> occupied;
     for (DWORD index = 0;; ++index) {
         DISPLAY_DEVICEW display{};
@@ -253,13 +282,13 @@ bool VddManager::ApplyVirtualDisplayPlacement(VirtualDisplayPlacement placement,
         if (!EnumDisplaySettingsW(display.DeviceName, ENUM_CURRENT_SETTINGS, &other)) return false;
         const int64_t currentRight = static_cast<int64_t>(virtualMode.dmPosition.x) + virtualMode.dmPelsWidth;
         const int64_t currentBottom = static_cast<int64_t>(virtualMode.dmPosition.y) + virtualMode.dmPelsHeight;
-        const bool currentlyMirrored = virtualMode.dmPosition.x <
+        const bool currentlyOverlapping = virtualMode.dmPosition.x <
                 static_cast<int64_t>(other.dmPosition.x) + other.dmPelsWidth &&
             other.dmPosition.x < currentRight && virtualMode.dmPosition.y <
                 static_cast<int64_t>(other.dmPosition.y) + other.dmPelsHeight &&
             other.dmPosition.y < currentBottom;
-        if (currentlyMirrored) {
-            TXDR_LOG_WARN("Rejected virtual display placement while the output overlaps another display (mirror/clone topology).");
+        if (currentlyOverlapping) {
+            TXDR_LOG_WARN("Display placement skipped because independent desktop rectangles overlap.");
             return false;
         }
         occupied.push_back({other.dmPosition.x, other.dmPosition.y,
@@ -495,8 +524,8 @@ bool VddManager::SaveDetachedTopology(const std::wstring& deviceName) const {
             (EqualOrdinalInsensitive(target.monitorFriendlyDeviceName, L"VDD by MTT") ||
              ContainsOrdinalInsensitive(target.monitorDevicePath, L"MTTVDD"));
         if (isVddSource && isVddTarget) continue;
-        // If a known MttVDD source cannot be resolved, never save it as an active path.
-        if (isVddSource) return false;
+        // A cloned physical target can share the VDD source.
+        if (isVddSource && targetResult != ERROR_SUCCESS) return false;
         remapMode(path.sourceInfo.modeInfoIdx);
         remapMode(path.targetInfo.modeInfoIdx);
         remainingPaths.push_back(path);

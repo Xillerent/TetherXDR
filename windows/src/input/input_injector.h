@@ -23,6 +23,7 @@ public:
     void InjectPenEvent(const PenEventPayload& ev);
     void InjectMouseEvent(const MouseEventPayload& event);
     bool InjectMouseRelative(const MouseRelativePayload& movement);
+    uint8_t RecenterMouse();
     bool SetMouseMode(bool enabled);
     bool InjectMouseWheel(const MouseWheelPayload& wheel);
     void InjectMouseButtons(uint8_t buttons);
@@ -48,7 +49,7 @@ private:
     bool SendSyntheticControl(bool down);
     void ReleaseSyntheticControl();
     void TraceZBrushMask(const char* event) const;
-    void ExecuteCustomPenAction(PenActionCode action, LONG screenX, LONG screenY);
+    void ExecuteCustomPenAction(PenActionCode action, LONG screenX, LONG screenY, bool hasPosition);
     void SendKeyChord(WORD vkModifier, WORD vkKey);
     POINT SyntheticPointerPosition(float x, float y, POINT virtualOrigin) const;
     void RecoverPenDevice();

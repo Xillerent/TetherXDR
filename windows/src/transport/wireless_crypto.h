@@ -1,4 +1,5 @@
 #pragma once
+#include <stop_token>
 
 #include <winsock2.h>
 #include <cstdint>
@@ -20,7 +21,7 @@ public:
     static std::string PairingHmac(const std::string& hexKey, std::string_view input);
     static bool VerifyPairingHmac(const std::string& hexKey, std::string_view input, std::string_view tag);
 
-    bool Accept(SOCKET socket, const std::string& hexKey);
+    bool Accept(SOCKET socket, const std::string& hexKey, std::stop_token stop = {});
     bool Send(SOCKET socket, const std::vector<uint8_t>& plaintext);
     bool Receive(SOCKET socket, std::vector<uint8_t>& out);
 

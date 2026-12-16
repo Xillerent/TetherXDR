@@ -15,7 +15,11 @@ public:
         }();
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
-        return static_cast<uint64_t>((now.QuadPart * 1000000ULL) / static_cast<uint64_t>(freq.QuadPart));
+        if (freq.QuadPart <= 0) return 0;
+        const auto ticks = static_cast<uint64_t>(now.QuadPart);
+        const auto hz = static_cast<uint64_t>(freq.QuadPart);
+        return (ticks / hz) * 1000000ULL +
+               static_cast<uint64_t>((static_cast<long double>(ticks % hz) * 1000000.0L) / hz);
     }
 };
 

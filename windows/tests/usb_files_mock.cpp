@@ -1,0 +1,55 @@
+// No device, registry, credentials or shared user directories are needed.
+#include "../src/files/usb_files.cpp"
+#include <iostream>
+#include <fstream>
+namespace tetherxdr {
+int testFiles(){
+    auto root=fs::temp_directory_path()/(L"txdr-test-"+guid());
+    fs::create_directories(root/L"同步");
+    struct Cleanup { fs::path path; ~Cleanup(){std::error_code e;fs::remove_all(path,e);} } cleanup{root};
+    Config cfg{true,{{L"1",L"Sync",root/L"同步",true,true},{L"2",L"Read",root,false,false}}};
+    std::mutex m; Exchange ex(m);
+    auto run=[&](Str op,Str path,Bytes& data,Str ver=L"",int offset=0,int total=0,bool final=false){
+        JsonObject req;
+        field(req,L"op",op);field(req,L"path",path);field(req,L"version",ver);
+        number(req,L"offset",offset);number(req,L"total",total);flag(req,L"final",final);
+        return ex.perform(cfg,false,req,data);
+    };
+    auto reject=[&](Str op,Str path,Str error,Str version=L""){
+        Bytes b;try{run(op,path,b,version,0,0,true);}catch(const Issue& e){return error==e.code;}return false;
+    };
+    Bytes b;
+    require(run(L"list",L"",b).GetNamedArray(L"items").Size()==2);
+    require(reject(L"read",L"Sync/../private",L"invalid"));
+    require(reject(L"write",L"Sync/A:stream",L"invalid"));
+    require(reject(L"write",L"Sync/NUL.txt",L"invalid"));
+    require(reject(L"write",L"Read/test",L"readonly"));
+    require(reject(L"read",L"Alien",L"missing"));
+    run(L"mkdir",L"Sync/模型",b);
+    Str file=L"Sync/模型/scene.blend";
+    b={1,2,3};run(L"write",file,b,L"",0,5,false);
+    require(!fs::exists(root/L"同步/模型/scene.blend"));
+    b={4,5};auto info=run(L"write",file,b,L"",3,5,true);
+    auto ver=text(info,L"version");
+    require(reject(L"write",file,L"conflict",L"wrong-version"));
+    run(L"read",file,b,ver);require(b==Bytes{1,2,3,4,5});
+    b={9};run(L"write",file,b,ver,0,3,false);
+    run(L"read",file,b,ver);require(b==Bytes{1,2,3,4,5});
+    b={8,7};auto newer=run(L"write",file,b,ver,1,3,true);
+    require(reject(L"read",file,L"conflict",ver));
+    run(L"read",file,b,text(newer,L"version"));require(b==Bytes{9,8,7});
+    b.clear();run(L"write",L"Sync/empty",b,L"",0,0,true);
+    require(fs::file_size(root/L"同步/empty")==0);
+    Digest empty{};auto d=proof("0123456789ABCDEF",1,empty,empty);
+    require(d!=proof("0123456789ABCDEF",2,empty,empty));
+    require(d!=proof("0123456789ABCDE0",1,empty,empty));
+    std::cout<<"USB Files: scoped paths, auth, read/write, atomic publication and conflicts passed\n";
+    return 0;
+}
+}
+int main(){
+    winrt::init_apartment();
+    try{return tetherxdr::testFiles();}
+    catch(const tetherxdr::Issue& e){std::wcerr<<e.code<<L"\n";return 1;}
+    catch(...){return 2;}
+}

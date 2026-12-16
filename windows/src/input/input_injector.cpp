@@ -181,6 +181,24 @@ bool InputInjector::SetMouseMode(bool enabled) {
     return true;
 }
 
+uint8_t InputInjector::RecenterMouse() {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    if (!mouse_mode_active_ || IsRectEmpty(&target_rect_)) return 1;
+    ReleaseMouseButtons();
+    const LONG x = target_rect_.left + (target_rect_.right - target_rect_.left) / 2;
+    const LONG y = target_rect_.top + (target_rect_.bottom - target_rect_.top) / 2;
+    if (!SetCursorPos(x, y)) return 2;
+    // A touch or pen can suppress the system cursor. An actual mouse motion
+    // restores the input modality without changing another app's ShowCursor count.
+    SendAbsoluteMouseEvent({x, y}, 0);
+    POINT actual{};
+    if (!GetCursorPos(&actual) || actual.x != x || actual.y != y) {
+        if (!SetCursorPos(x, y) || !GetCursorPos(&actual) || actual.x != x || actual.y != y) return 2;
+    }
+    CURSORINFO ci{sizeof(CURSORINFO)};
+    return GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) ? 0 : 3;
+}
+
 bool InputInjector::InjectMouseWheel(const MouseWheelPayload& wheel) {
     if (wheel.delta == 0) return false;
     std::lock_guard<std::mutex> lock(state_mu_);
@@ -465,10 +483,10 @@ void InputInjector::SendKeyChord(WORD vkModifier, WORD vkKey) {
     SendInput(static_cast<UINT>(n), inputs, sizeof(INPUT));
 }
 
-void InputInjector::ExecuteCustomPenAction(PenActionCode action, LONG screenX, LONG screenY) {
+void InputInjector::ExecuteCustomPenAction(PenActionCode action, LONG screenX, LONG screenY, bool hasPosition) {
     switch (action) {
     case PenActionCode::RightClick: {
-        if (screenX >= 0 && screenY >= 0) {
+        if (hasPosition) {
             SetCursorPos(screenX, screenY);
         }
         INPUT in[2]{};
@@ -510,7 +528,12 @@ void InputInjector::InjectPenEvent(const PenEventPayload& ev) {
             cx = target_rect_.left + static_cast<LONG>(ev.norm_x * (target_rect_.right - target_rect_.left));
             cy = target_rect_.top + static_cast<LONG>(ev.norm_y * (target_rect_.bottom - target_rect_.top));
         }
-        ExecuteCustomPenAction(static_cast<PenActionCode>(ev.action_code), cx, cy);
+        const bool positioned = ev.norm_x >= 0 && ev.norm_y >= 0 && !IsRectEmpty(&target_rect_);
+        if (positioned) {
+            cx = std::clamp(cx, target_rect_.left, target_rect_.right - 1);
+            cy = std::clamp(cy, target_rect_.top, target_rect_.bottom - 1);
+        }
+        ExecuteCustomPenAction(static_cast<PenActionCode>(ev.action_code), cx, cy, positioned);
     }
     // Squeeze and double-tap carry sentinel coordinates even when mapped to
     // None. They must not place a hovering pen at the display origin.
@@ -859,6 +882,7 @@ void InputInjector::InjectTouchBatch(const std::vector<TouchPoint>& points) {
     }
     batch.insert(batch.end(), ended.begin(), ended.end());
     if (batch.size() > 10) {
+        active_touch_pointers_ = previouslyActive;
         TXDR_LOG_WARN("Rejecting synthetic touch frame above Windows 10-contact limit.");
         return;
     }

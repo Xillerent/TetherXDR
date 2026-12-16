@@ -29,14 +29,17 @@ class RelaySession:
         self.writers = (first, second)
         self.readers: dict[asyncio.StreamWriter, asyncio.StreamReader] = {}
         self.done = asyncio.Event()
+        self.task: asyncio.Task | None = None
 
     async def attach(self, writer: asyncio.StreamWriter, reader: asyncio.StreamReader) -> None:
         self.readers[writer] = reader
         if len(self.readers) == 2:
-            asyncio.create_task(self._run())
+            self.task = asyncio.create_task(self._run())
         await self.done.wait()
 
     def abort(self) -> None:
+        if self.task is not None and not self.task.done() and not self.task.cancelling():
+            self.task.cancel()
         for endpoint in self.writers:
             endpoint.close()
         self.done.set()
@@ -46,15 +49,15 @@ class RelaySession:
                  for src, dst in ((self.writers[0], self.writers[1]),
                                   (self.writers[1], self.writers[0]))]
         try:
-            finished, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            finished, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in finished:
                 task.result()
         except (ConnectionError, OSError):
             pass
         finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             for endpoint in self.writers:
                 endpoint.close()
             self.done.set()
@@ -74,29 +77,48 @@ class RelayServer:
         self.wait_timeout = wait_timeout
         self.waiting: dict[tuple[bytes, bytes], Waiter] = {}
         self.active_clients = 0
+        self.handlers: set[asyncio.Task] = set()
+        self.writers: set[asyncio.StreamWriter] = set()
+        self.closing = False
         self.server: Optional[asyncio.AbstractServer] = None
 
     async def start(self) -> None:
+        self.closing = False
         self.server = await asyncio.start_server(
             self._handle, self.bind, self.port, limit=STREAM_LIMIT, backlog=64
         )
 
     async def close(self) -> None:
-        if self.server:
-            self.server.close()
-            await self.server.wait_closed()
-            self.server = None
+        self.closing = True
+        server, self.server = self.server, None
+        if server:
+            server.close()
         for waiter in list(self.waiting.values()):
             waiter.future.cancel()
             waiter.writer.close()
         self.waiting.clear()
+        for writer in list(self.writers):
+            writer.close()
+        tasks = list(self.handlers)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if server:
+            await server.wait_closed()
 
     async def _handle(self, reader: asyncio.StreamReader,
                       writer: asyncio.StreamWriter) -> None:
-        if self.active_clients >= self.max_clients:
+        if self.closing or self.active_clients >= self.max_clients:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except (ConnectionError, OSError):
+                pass
             return
+        task = asyncio.current_task()
+        self.handlers.add(task)
+        self.writers.add(writer)
         self.active_clients += 1
         try:
             await self._serve_client(reader, writer)
@@ -110,7 +132,10 @@ class RelayServer:
                 await writer.wait_closed()
             except (ConnectionError, OSError):
                 pass
-            self.active_clients -= 1
+            finally:
+                self.active_clients -= 1
+                self.handlers.discard(task)
+                self.writers.discard(writer)
 
     async def _serve_client(self, reader: asyncio.StreamReader,
                             writer: asyncio.StreamWriter) -> None:
@@ -169,6 +194,8 @@ class RelayServer:
             await session.attach(writer, reader)
         except BaseException:
             session.abort()
+            if session.task is not None:
+                await asyncio.gather(session.task, return_exceptions=True)
             raise
 
     @staticmethod

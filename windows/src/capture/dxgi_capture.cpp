@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <vector>
 
 namespace tetherxdr {
@@ -574,18 +576,27 @@ bool DxgiCapture::Initialize(const std::wstring& targetDisplayDevice,
 
 bool DxgiCapture::CreateComputeShaders() {
     auto compileCs = [&](const char* entry, ComPtr<ID3D11ComputeShader>& outCs) -> bool {
-        ComPtr<ID3DBlob> blob, err;
-        const std::string shaderSource = std::string(CursorCompositor::ShaderSource()) + kConvertHlsl;
-        HRESULT hr = D3DCompile(
-            shaderSource.data(), shaderSource.size(), "tetherxdr_convert.hlsl",
-            nullptr, nullptr, entry, "cs_5_0",
-            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
-        if (FAILED(hr)) {
-            std::string e = err ? std::string(static_cast<const char*>(err->GetBufferPointer()), err->GetBufferSize()) : "unknown";
-            TXDR_LOG_ERR(std::string("HLSL compile failed (") + entry + "): " + e);
-            return false;
+        // Cache device-independent bytecode. Shader objects remain device-owned.
+        static std::mutex cacheMutex;
+        static std::map<std::string, std::vector<uint8_t>> bytecodeCache;
+        std::lock_guard<std::mutex> lock(cacheMutex);
+        auto& bytecode = bytecodeCache[entry];
+        if (bytecode.empty()) {
+            ComPtr<ID3DBlob> blob, err;
+            const std::string shaderSource = std::string(CursorCompositor::ShaderSource()) + kConvertHlsl;
+            const HRESULT compiled = D3DCompile(
+                shaderSource.data(), shaderSource.size(), "tetherxdr_convert.hlsl",
+                nullptr, nullptr, entry, "cs_5_0",
+                D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
+            if (FAILED(compiled) || !blob) {
+                std::string e = err ? std::string(static_cast<const char*>(err->GetBufferPointer()), err->GetBufferSize()) : "unknown";
+                TXDR_LOG_ERR(std::string("HLSL compile failed (") + entry + "): " + e);
+                return false;
+            }
+            const auto* start = static_cast<const uint8_t*>(blob->GetBufferPointer());
+            bytecode.assign(start, start + blob->GetBufferSize());
         }
-        hr = device_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outCs);
+        const HRESULT hr = device_->CreateComputeShader(bytecode.data(), bytecode.size(), nullptr, &outCs);
         return SUCCEEDED(hr);
     };
 

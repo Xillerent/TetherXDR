@@ -85,10 +85,18 @@ struct PhysicalDisplayRecord {
 std::string WideToUtf8Fixed(const std::wstring& value, char* out, size_t capacity) {
     if (!out || capacity == 0) return {};
     out[0] = '\0';
-    if (!value.empty()) WideCharToMultiByte(CP_UTF8, 0, value.c_str(), -1, out,
-        static_cast<int>(capacity), nullptr, nullptr);
-    out[capacity - 1] = '\0';
-    return out;
+    if (value.empty() || value.size() > INT_MAX) return {};
+    const int count = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+                                           static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    if (count <= 0) return {};
+    std::string utf8(static_cast<size_t>(count), '\0');
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),
+                             static_cast<int>(value.size()), utf8.data(), count, nullptr, nullptr)) return {};
+    size_t length = std::min(utf8.size(), capacity - 1);
+    while (length < utf8.size() && length && (static_cast<unsigned char>(utf8[length]) & 0xC0) == 0x80) --length;
+    std::memcpy(out, utf8.data(), length);
+    out[length] = '\0';
+    return std::string(out, length);
 }
 
 bool IsDisplayHdr(const std::wstring& deviceName) {
@@ -492,8 +500,15 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         }
         return;
     }
+    if (type == PacketType::InputMouseRecenter &&
+        (!input_target_ready_.load() || suspended_or_locked_.load() || desktop_input_paused_.load())) {
+        const uint8_t status = 1;
+        if (payload.empty() && transport_.IsConnected())
+            transport_.SendPacket(PacketType::MouseRecenterStatus, &status, sizeof(status));
+        return;
+    }
     const bool isInput = type == PacketType::InputPen || type == PacketType::InputTouch ||
-                         type == PacketType::InputReset || type == PacketType::InputMouse ||
+                         type == PacketType::InputReset || type == PacketType::InputMouseRecenter || type == PacketType::InputMouse ||
                          type == PacketType::InputMouseRelative || type == PacketType::InputMouseMode ||
                          type == PacketType::InputMouseWheel;
     if (isInput) {
@@ -501,6 +516,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             suspended_or_locked_.load() || desktop_input_paused_.load()) return;
     } else if (type != PacketType::HelloReq && type != PacketType::HostDisconnectReq &&
                type != PacketType::ClientBackground && type != PacketType::WirelessProfile &&
+               !((type == PacketType::WirelessPairingReq || type == PacketType::Pong) && hello_received_.load()) &&
                type != PacketType::AudioPreference &&
                type != PacketType::DisplayTargetsRequest && type != PacketType::SelectDisplayTarget &&
                !streaming_active_.load()) {
@@ -731,6 +747,15 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     case PacketType::KeyframeReq:
         idr_requested_.store(true);
         break;
+
+    case PacketType::InputMouseRecenter: {
+        if (!payload.empty()) break;
+        const uint8_t status = input_.RecenterMouse();
+        if (status == 0 || status == 3) capture_.SetRemoteMouseMode(true);
+        if (transport_.IsConnected())
+            transport_.SendPacket(PacketType::MouseRecenterStatus, &status, sizeof(status));
+        break;
+    }
 
     case PacketType::InputReset:
         if (payload.empty()) {
@@ -1121,9 +1146,9 @@ DisplayTargetStatusPayload TetherEngine::SnapshotDisplayStatus(uint32_t requestI
         payload.scale = applied_scale_;
     } else {
         payload.source_width = applied_capture_monitor_.found ? static_cast<uint16_t>(applied_capture_monitor_.width) :
-                               active_monitor_.found ? static_cast<uint16_t>(active_monitor_.width) : cfg.width;
+                               cfg.width;
         payload.source_height = applied_capture_monitor_.found ? static_cast<uint16_t>(applied_capture_monitor_.height) :
-                                active_monitor_.found ? static_cast<uint16_t>(active_monitor_.height) : cfg.height;
+                                cfg.height;
         payload.output_width = applied_output_width_ ? applied_output_width_ : cfg.width;
         payload.output_height = applied_output_height_ ? applied_output_height_ : cfg.height;
         payload.scale = 100;
@@ -1623,7 +1648,7 @@ void TetherEngine::MainLoop() {
             ack.reserved0 |= kHelloAckFlagMouse | kHelloAckFlagMouseButtonOnly | kHelloAckFlagMouseSideButtons;
             if (!transport_.IsWebRtc()) ack.reserved0 |= kHelloAckFlagPcmPreference;
             const auto currentDisplay = SnapshotDisplayStatus(displayRequestId);
-            if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack), kHelloAckHeaderFlagMouseRelative | kHelloAckHeaderFlagMouseMode)) {
+            if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack), kHelloAckHeaderFlagMouseRelative | kHelloAckHeaderFlagMouseMode | kHelloAckHeaderFlagMouseRecenter)) {
                 transport_.Disconnect();
                 HandleClientDisconnected();
                 continue;
@@ -1668,6 +1693,12 @@ void TetherEngine::MainLoop() {
                         physical_mirror_active_ = false;
                         physical_mirror_id_.clear();
                         mirror_switch_pending_ = false;
+                        applied_physical_mirror_active_ = false;
+                        applied_physical_mirror_id_.clear();
+                        applied_capture_monitor_ = active_monitor_;
+                        applied_output_width_ = applied_output_height_ = 0;
+                        applied_scale_ = 100;
+                        ++mirror_request_version_;
                         status.source_width = static_cast<uint16_t>(active_monitor_.width);
                         status.source_height = static_cast<uint16_t>(active_monitor_.height);
                     }
@@ -1690,6 +1721,12 @@ void TetherEngine::MainLoop() {
                         physical_mirror_active_ = false;
                         physical_mirror_id_.clear();
                         mirror_switch_pending_ = false;
+                        applied_physical_mirror_active_ = false;
+                        applied_physical_mirror_id_.clear();
+                        applied_capture_monitor_ = active_monitor_;
+                        applied_output_width_ = applied_output_height_ = 0;
+                        applied_scale_ = 100;
+                        ++mirror_request_version_;
                         status.source_width = static_cast<uint16_t>(active_monitor_.width);
                         status.source_height = static_cast<uint16_t>(active_monitor_.height);
                     }
@@ -1814,8 +1851,9 @@ void TetherEngine::MainLoop() {
             diagnostic.target_bitrate_kbps = transport_.IsWebRtc() ? adaptiveBitrateKbps : streamBitrateKbps;
             diagnostic.measured_payload_kbps = static_cast<uint32_t>(bytesWindow * 8.0 / (seconds * 1000.0));
             diagnostic.host_output_fps = static_cast<float>(framesWindow / seconds);
+            decltype(telemetry_) traceTelemetry{};
             {
-                std::lock_guard<std::mutex> lk(tel_mu_);
+                std::unique_lock<std::mutex> lk(tel_mu_);
                 if (transport_.IsWebRtc()) {
                     const uint32_t hostPayloadKbps = static_cast<uint32_t>(bytesWindow * 8.0 / (seconds * 1000.0));
                     const auto decision = adaptiveRate.Update(MonotonicClock::NowMicros(), {
@@ -1824,8 +1862,10 @@ void TetherEngine::MainLoop() {
                         telemetry_.rtt_us, last_pong_received_us_,
                         telemetry_.has_client_decode_queue_wait ? telemetry_.client_decode_queue_wait_us : 0u
                     });
-                    if (tracePerformance && has_client_webrtc_stats_) {
-                        const auto& net = client_webrtc_stats_;
+                    const bool haveStats = has_client_webrtc_stats_;
+                    const auto net = client_webrtc_stats_;
+                    lk.unlock();
+                    if (tracePerformance && haveStats) {
                         TXDR_LOG_INFO("[rtc-feedback] target_kbps=" + std::to_string(adaptiveBitrateKbps) +
                             " host_kbps=" + std::to_string(hostPayloadKbps) +
                             " rx_kbps=" + std::to_string(net.received_video_kbps) +
@@ -1852,6 +1892,7 @@ void TetherEngine::MainLoop() {
                     diagnostic.adaptive_send_fps = static_cast<uint8_t>(std::min<uint16_t>(adaptiveSendFps, 255));
                     diagnostic.refresh_hz = adaptiveSendFps;
                     diagnostic.target_bitrate_kbps = adaptiveBitrateKbps;
+                    lk.lock();
                 }
                 telemetry_.bitrate_mbps = static_cast<float>(bytesWindow * 8.0 / (seconds * 1000000.0));
                 telemetry_.host_fps = static_cast<float>(framesWindow / seconds);
@@ -1877,18 +1918,20 @@ void TetherEngine::MainLoop() {
                 diagnostic.verdict_reasons = verdict.reasons;
                 telemetry_.output_verdict_state = diagnostic.verdict_state;
                 telemetry_.output_verdict_reasons = verdict.reasons;
+                if (tracePerformance) traceTelemetry = telemetry_;
+            }
                 if (tracePerformance) {
                     const double divisor = 1000.0 * std::max<uint64_t>(1, framesWindow);
                     TXDR_LOG_INFO("[perf] host_fps=" + std::to_string(framesWindow / seconds) +
-                        " ipad_fps=" + std::to_string(telemetry_.fps) +
+                        " ipad_fps=" + std::to_string(traceTelemetry.fps) +
                         " encode_ms=" + std::to_string(encodeUsWindow / divisor) +
                         " send_ms=" + std::to_string(sendUsWindow / divisor) +
-                        " decode_ms=" + std::to_string(telemetry_.decode_ms) +
-                        " render_ms=" + std::to_string(telemetry_.render_ms) +
-                        (telemetry_.has_client_decode_queue_wait
-                            ? " queue_ms=" + std::to_string(static_cast<double>(telemetry_.client_decode_queue_wait_us) / 1000.0)
+                        " decode_ms=" + std::to_string(traceTelemetry.decode_ms) +
+                        " render_ms=" + std::to_string(traceTelemetry.render_ms) +
+                        (traceTelemetry.has_client_decode_queue_wait
+                            ? " queue_ms=" + std::to_string(static_cast<double>(traceTelemetry.client_decode_queue_wait_us) / 1000.0)
                             : "") +
-                        " mbps=" + std::to_string(telemetry_.bitrate_mbps) +
+                        " mbps=" + std::to_string(traceTelemetry.bitrate_mbps) +
                         " capture_calls=" + std::to_string(captureCallsWindow) +
                         " capture_fresh=" + std::to_string(captureFreshWindow) +
                         " capture_timeout=" + std::to_string(captureTimeoutWindow) +
@@ -1907,15 +1950,14 @@ void TetherEngine::MainLoop() {
                             ? static_cast<double>(monitorRefreshUsWindow) / monitorRefreshCallsWindow / 1000.0 : 0.0) +
                         " monitor_refresh_max_ms=" + std::to_string(static_cast<double>(monitorRefreshUsMax) / 1000.0) +
                         " monitor_pnp_fallbacks=" + std::to_string(monitorFallbacksWindow) +
-                        (telemetry_.has_client_cadence
-                            ? " vsync_hz=" + std::to_string(telemetry_.client_cadence.vsync_hz) +
-                              " decoded_fps=" + std::to_string(telemetry_.client_cadence.decoded_fps) +
-                              " submitted_fps=" + std::to_string(telemetry_.client_cadence.submitted_fps) +
-                              " low_power=" + std::to_string(telemetry_.client_cadence.low_power_mode)
+                        (traceTelemetry.has_client_cadence
+                            ? " vsync_hz=" + std::to_string(traceTelemetry.client_cadence.vsync_hz) +
+                              " decoded_fps=" + std::to_string(traceTelemetry.client_cadence.decoded_fps) +
+                              " submitted_fps=" + std::to_string(traceTelemetry.client_cadence.submitted_fps) +
+                              " low_power=" + std::to_string(traceTelemetry.client_cadence.low_power_mode)
                             : "") +
-                        " thermal=" + std::to_string(telemetry_.client_thermal_state));
+                        " thermal=" + std::to_string(traceTelemetry.client_thermal_state));
                 }
-            }
             transport_.SendPacket(PacketType::LinkDiagnostics, &diagnostic, sizeof(diagnostic));
             bytesWindow = framesWindow = encodeUsWindow = sendUsWindow = 0;
             captureCallsWindow = captureFreshWindow = captureTimeoutWindow = 0;

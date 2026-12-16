@@ -23,6 +23,7 @@ foreach ($name in "tetherxdr_transport_loopback", "tetherxdr_gpu_smoke") {
 }
 
 $probe = Get-Command ffprobe -ErrorAction SilentlyContinue
+if (-not $probe) { throw "ffprobe is required for HEVC verification." }
 if ($probe) {
     foreach ($name in "base_single", "base_dual", "chroma_dual") {
         $stream = Join-Path $streams "$name.hevc"

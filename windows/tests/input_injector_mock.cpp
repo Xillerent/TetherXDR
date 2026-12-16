@@ -119,6 +119,8 @@ inline BOOL WINAPI ClientPoint(HWND, LPPOINT point) { point->x -= -2420; return 
 #define QueryFullProcessImageNameW mock::QueryImage
 #define CloseHandle mock::Close
 #define GetAsyncKeyState mock::AsyncKeyState
+inline BOOL WINAPI MockCursorInfo(PCURSORINFO ci) { ci->flags = CURSOR_SHOWING; return TRUE; }
+#define GetCursorInfo MockCursorInfo
 #define GetCursorPos mock::GetCursor
 #define GetClientRect mock::ClientRect
 #define ScreenToClient mock::ClientPoint
@@ -251,7 +253,13 @@ int main() {
     injector.SetTargetMonitorRect(RECT{1000, 200, 2000, 1000});
     check(mock::systemCursor.x == 1000 && mock::systemCursor.y == 600,
           "active mouse mode clamps cursor onto a newly selected monitor");
+    injector.SetTargetMonitorRect(RECT{-2420, -1668, 0, 0});
+    check(injector.RecenterMouse() == 0 && mock::systemCursor.x == -1210 && mock::systemCursor.y == -834,
+          "recenter targets the active negative-coordinate monitor");
+    check(injector.InjectMouseRelative({50, 34}) && mock::systemCursor.x == -1160 && mock::systemCursor.y == -800,
+          "relative movement still works after recenter");
     check(injector.SetMouseMode(false), "mouse mode can be disabled after centering");
+    check(injector.RecenterMouse() == 1, "recenter is gated by mouse mode");
     injector.SetTargetMonitorRect(RECT{100, 200, 1100, 1000});
 
     PenEventPayload pen{};

@@ -89,5 +89,21 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         second[1][1].close()
 
 
+    async def test_close_terminates_paired_waiting_and_partial_clients(self):
+        host, ipad = await self.paired("a" * 32)
+        waiting = await self.connect("HOST", "b" * 32)
+        partial = await asyncio.open_connection("127.0.0.1", self.port)
+        await asyncio.sleep(0)
+        await asyncio.wait_for(self.relay.close(), 2)
+        for reader, writer in (host, ipad, waiting, partial):
+            self.assertEqual(await asyncio.wait_for(reader.read(), 1), b"")
+            writer.close()
+            await writer.wait_closed()
+        self.assertEqual(self.relay.active_clients, 0)
+        self.assertFalse(self.relay.waiting)
+        self.assertFalse(self.relay.handlers)
+        self.assertFalse(self.relay.writers)
+        await self.relay.close()
+
 if __name__ == "__main__":
     unittest.main()

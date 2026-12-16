@@ -2,12 +2,14 @@
 #include <shlwapi.h>
 #include <timeapi.h>
 #include <cwchar>
+#include <shobjidl.h>
 
 #include "core/logger.h"
 #include "core/engine.h"
 #include "ui/webview_window.h"
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR commandLine, int) {
+    SetCurrentProcessExplicitAppUserModelID(L"TetherXDR.Windows.Host");
     const bool prepareDisplay = std::wcscmp(commandLine, L"--initialize-display") == 0;
     // Only one host process can manage the display topology in a Windows session.
     HANDLE hostInstance = CreateMutexW(nullptr, FALSE, L"Local\\TetherXDRHost");
@@ -19,8 +21,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR commandLine, int) {
     }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    wchar_t exeDir[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exeDir, MAX_PATH);
+    wchar_t exeDir[32768]{};
+    GetModuleFileNameW(nullptr, exeDir, ARRAYSIZE(exeDir));
     PathRemoveFileSpecW(exeDir);
     tetherxdr::Logger::Instance().Init(std::wstring(exeDir) + L"\\tetherxdr.log");
     TXDR_LOG_INFO("=== TetherXDR " TETHERXDR_VERSION_TAG " Starting ===");

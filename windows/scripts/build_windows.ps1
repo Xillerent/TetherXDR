@@ -2,7 +2,9 @@ param(
     [ValidateSet("Debug", "Release")]
     [string]$Config = "Release",
     [switch]$IncludeTests,
-    [string]$BuildDir = ""
+    [string]$BuildDir = "",
+    [switch]$EnableWebRtc,
+    [string]$DependencyDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,7 +51,18 @@ if (Test-Path -LiteralPath $cacheFile) {
 }
 
 $testOption = if ($IncludeTests) { "ON" } else { "OFF" }
-& $cmakeExe -S $winDir -B $buildDir -G "Visual Studio 17 2022" -A x64 "-DTETHERXDR_BUILD_TESTS=$testOption"
+$cmakeArgs = @("-S", $winDir, "-B", $buildDir, "-G", "Visual Studio 17 2022", "-A", "x64", "-DTETHERXDR_BUILD_TESTS=$testOption")
+if ($EnableWebRtc) {
+    $cmakeArgs += "-DTETHERXDR_ENABLE_WEBRTC=ON"
+    if (-not $DependencyDir) { $DependencyDir = Join-Path $winDir "out\webrtc" }
+    $DependencyDir = [IO.Path]::GetFullPath($DependencyDir)
+    $toolchain = Join-Path $DependencyDir "vcpkg\scripts\buildsystems\vcpkg.cmake"
+    $channel = Join-Path $DependencyDir "libdatachannel-src"
+    if ((Test-Path -LiteralPath $toolchain) -and (Test-Path -LiteralPath $channel)) {
+        $cmakeArgs += @("-DCMAKE_TOOLCHAIN_FILE=$toolchain", "-DVCPKG_TARGET_TRIPLET=x64-windows-static-md", "-DFETCHCONTENT_SOURCE_DIR_LIBDATACHANNEL=$channel")
+    } else { throw "WebRTC dependencies missing under $DependencyDir" }
+} else { $cmakeArgs += "-DTETHERXDR_ENABLE_WEBRTC=OFF" }
+& $cmakeExe @cmakeArgs
 if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed (exit $LASTEXITCODE)." }
 & $cmakeExe --build $buildDir --config $Config --parallel
 if ($LASTEXITCODE -ne 0) { throw "CMake build failed (exit $LASTEXITCODE)." }

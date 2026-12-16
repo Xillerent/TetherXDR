@@ -1,9 +1,12 @@
 #pragma once
 
 #include <windows.h>
+#include <memory>
+#include <string>
 #include <wrl/client.h>
 #include <WebView2.h>
 #include "core/engine.h"
+#include "files/usb_files.h"
 
 namespace tetherxdr {
 
@@ -23,6 +26,9 @@ private:
     void PushTelemetryToUi();
     void ResizeWebView();
 
+    std::shared_ptr<int> lifetime_ = std::make_shared<int>(0);
+    std::wstring ui_url_;
+    UsbFiles files_;
     HINSTANCE hinst_;
     TetherEngine& engine_;
     HWND hwnd_ = nullptr;

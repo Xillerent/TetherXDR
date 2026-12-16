@@ -1,3 +1,4 @@
+#include <cmath>
 #include "transport/webrtc_host.h"
 #include "transport/wireless_crypto.h"
 
@@ -272,8 +273,33 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
                                                     : std::chrono::steady_clock::time_point{};
         std::unique_lock lock(mu);
         if (closed.load()) return;
-        if (bytes.size() < sizeof(PacketHeader) || bytes.size() > kMessageLimit ||
-            queued + bytes.size() > kQueueLimit || packets.size() >= 256) {
+        if (bytes.size() < sizeof(PacketHeader) || bytes.size() > kMessageLimit) {
+            lock.unlock();
+            SignalClosed();
+            return;
+        }
+        // Replace only adjacent absolute motion with unchanged buttons.
+        // Button transitions, relative deltas and control packets remain ordered.
+        if (!packets.empty() && bytes.size() == sizeof(PacketHeader) + sizeof(MouseEventPayload) &&
+            packets.back().bytes.size() == bytes.size()) {
+            PacketHeader current{}, previous{};
+            MouseEventPayload next{}, prior{};
+            std::memcpy(&current, bytes.data(), sizeof(current));
+            std::memcpy(&previous, packets.back().bytes.data(), sizeof(previous));
+            std::memcpy(&next, bytes.data() + sizeof(current), sizeof(next));
+            std::memcpy(&prior, packets.back().bytes.data() + sizeof(previous), sizeof(prior));
+            if (current.magic == kProtocolMagic && previous.magic == kProtocolMagic &&
+                current.version == kProtocolVersion && previous.version == kProtocolVersion &&
+                current.payload_size == sizeof(next) && previous.payload_size == sizeof(prior) &&
+                current.type == static_cast<uint16_t>(PacketType::InputMouse) &&
+                previous.type == current.type && next.buttons == prior.buttons &&
+                std::isfinite(next.x) && std::isfinite(next.y) &&
+                std::isfinite(prior.x) && std::isfinite(prior.y)) {
+                packets.back() = QueuedPacket{std::move(bytes), enqueuedAt};
+                return;
+            }
+        }
+        if (queued + bytes.size() > kQueueLimit || packets.size() >= 256) {
             lock.unlock();
             SignalClosed();
             return;
@@ -306,6 +332,7 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
     };
     std::deque<QueuedPacket> packets;
     size_t queued = 0;
+    bool video_open_seen = false; // protected by WiredTransport's send lock
     uint64_t first_capture = 0; // protected by WiredTransport's send lock
 };
 
@@ -362,6 +389,10 @@ bool WebRtcSession::SendVideo(const VideoFrameMeta& meta, const uint8_t* data, s
         s.keyframe.store(true);
         return true;
     }
+    if (!s.video_open_seen) {
+        s.video_open_seen = true;
+        s.keyframe.store(true);
+    }
     try {
         if (!s.first_capture) s.first_capture = meta.capture_qpc_us;
         const auto relative = meta.capture_qpc_us >= s.first_capture ? meta.capture_qpc_us - s.first_capture : 0;
@@ -376,7 +407,9 @@ bool WebRtcSession::SendVideo(const VideoFrameMeta& meta, const uint8_t* data, s
 
 bool WebRtcSession::ConsumeKeyframeRequest() {
     const auto now = std::chrono::steady_clock::now();
-    if (now - impl_->last_keyframe_request < 750ms || !impl_->keyframe.exchange(false)) return false;
+    if (impl_->last_keyframe_request != std::chrono::steady_clock::time_point{} &&
+        now - impl_->last_keyframe_request < 750ms) return false;
+    if (!impl_->keyframe.exchange(false)) return false;
     impl_->last_keyframe_request = now;
     return true;
 }

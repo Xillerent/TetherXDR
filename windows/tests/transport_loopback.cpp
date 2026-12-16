@@ -240,6 +240,50 @@ bool RunSession(WiredTransport& transport, SharedState& state, int malformed, bo
     std::lock_guard<std::mutex> lock(state.mutex);
     return helloOk && mediaOk && disconnectObserved && !state.callbackSendFailed && state.serverError.empty();
 }
+bool DisconnectInterruptsBlockedSend() {
+    uint16_t port = 0;
+    SocketGuard listener(MakeListener(port));
+    if (listener.value == INVALID_SOCKET) return false;
+    std::atomic<bool> release{false};
+    std::thread server([&] {
+        SocketGuard client(AcceptWithTimeout(listener.value));
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!release.load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(5ms);
+        // Intentionally do not read, so a large send encounters backpressure.
+    });
+    WiredTransport transport;
+    std::atomic<unsigned> disconnects{0};
+    transport.SetDisconnectCallback([&] { ++disconnects; });
+    AppConfig config{};
+    config.transport_mode = TransportMode::WiredNic;
+    config.wired_nic_ip = "127.0.0.1";
+    config.tcp_port = port;
+    std::string active;
+    if (!transport.Connect(config, active)) {
+        release.store(true);
+        server.join();
+        return false;
+    }
+    std::vector<uint8_t> payload(16u * 1024u * 1024u, 0x5a);
+    std::atomic<bool> started{false};
+    std::thread sender([&] {
+        started.store(true);
+        transport.SendPacket(PacketType::Ping, payload.data(), static_cast<uint32_t>(payload.size()));
+    });
+    while (!started.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(100ms);
+    const auto start = std::chrono::steady_clock::now();
+    transport.Disconnect();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    release.store(true);
+    sender.join();
+    server.join();
+    // A slow machine may add scheduling delay; the peer holds the connection
+    // for five seconds, so waiting for peer close must still fail this check.
+    return elapsed < 3s && !transport.IsConnected() && disconnects.load() == 0;
+}
+
 }
 
 int main() {
@@ -272,7 +316,8 @@ int main() {
         const bool first = RunSession(transport, state, 1, true);
         const bool second = RunSession(transport, state, 2, false);
         const bool third = RunSession(transport, state, 0, false);
-        if (!first || !second || !third) {
+        const bool blockedSend = DisconnectInterruptsBlockedSend();
+        if (!first || !second || !third || !blockedSend) {
             std::lock_guard<std::mutex> lock(state.mutex);
             std::cerr << "transport loopback test failed";
             if (!state.serverError.empty()) std::cerr << ": " << state.serverError;

@@ -273,7 +273,7 @@ void WirelessAcceptor::Listen(std::stop_token stop) {
         if (peer == INVALID_SOCKET) continue;
         ConfigureConnectedSocket(peer, viaRelay);
         auto crypto = std::make_unique<WirelessCrypto>();
-        if (!crypto->Accept(peer, key_) || stop.stop_requested()) {
+        if (!crypto->Accept(peer, key_, stop) || stop.stop_requested()) {
             Close(peer);
             continue;
         }

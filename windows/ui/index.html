@@ -358,6 +358,27 @@
     input[type=checkbox]::after { display:none; }
     .theme-option[aria-pressed=true] .theme-name::after { color:Highlight; }
   }
+  #page-files .card { padding:14px 18px; }
+  #page-files .section-heading { margin:0 0 5px; }
+  #page-files .file-help { padding:1px 0; font-size:12px; color:var(--muted); line-height:1.48; }
+  #page-files .file-actions { padding:8px 0; }
+  #page-files .file-row { display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:6px; }
+  #page-files .file-row h2 { margin:0; }
+  #filesPairForm { padding:12px 0 6px; border:0; }
+  #filesPairForm > div { flex:1; }
+  #filesError:empty { display:none; }
+  #filesError { color:#ab3626; }
+  #filesRoots:empty { display:none; }
+  .file-status { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .file-badge { border:1px solid var(--card-border); background:var(--button); border-radius:999px; padding:5px 12px; font-size:12px; font-weight:650; color:var(--accent); }
+  .file-actions { display:flex; flex-wrap:wrap; gap:8px; padding:10px 0 14px; }
+  .file-root { display:flex; gap:12px; align-items:center; justify-content:space-between; padding:12px 0; border-top:1px solid var(--card-border); }
+  .file-root > div { min-width:0; overflow-wrap:anywhere; }
+  .file-root small { display:block; margin-top:4px; }
+  .file-help { padding:12px 0; line-height:1.6; }
+  .file-help p { margin:5px 0; }
+  #fileCode { width: min(100%, 240px); font-family:monospace; letter-spacing:.08em; }
+  #filesError { color:var(--warn); min-height:1.4em; display:block; }
 </style>
 </head>
 <body>
@@ -413,6 +434,7 @@
         <button class="nav-item" type="button" data-page="display" aria-controls="page-display"><svg class="icon" aria-hidden="true"><use href="#i-display"/></svg><span data-i18n="nav_display">画面与编码</span></button>
         <button class="nav-item" type="button" data-page="wired" aria-controls="page-wired"><svg class="icon" aria-hidden="true"><use href="#i-wired"/></svg><span data-i18n="nav_wired">有线与外设</span></button>
         <button class="nav-item" type="button" data-page="wireless" aria-controls="page-wireless"><svg class="icon" aria-hidden="true"><use href="#i-wireless"/></svg><span data-i18n="nav_wireless">无线连接</span></button>
+        <button class="nav-item" type="button" data-page="files" aria-controls="page-files"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7h7l2 2h9v11H3zM3 7V4h7l2 3h8v2"/></svg><span data-i18n="files_nav">文件传输</span></button>
         <button class="nav-item" type="button" data-page="themes" aria-controls="page-themes"><svg class="icon" aria-hidden="true"><use href="#i-themes"/></svg><span data-i18n="page_themes">外观</span></button>
       </details>
     </nav>
@@ -654,12 +676,49 @@
       <small data-i18n="bind_scope">此选项将 WebRTC 媒体套接字绑定到所选本机 IPv4；实际出口仍由 Windows 路由（包括 TUN/VPN 路由）决定，不会修改系统路由。</small>
       <div class="row"><label for="webrtcUser" data-i18n="remote_user">TURN 用户名</label><input id="webrtcUser" type="text" maxlength="256" autocomplete="off" spellcheck="false"></div>
       <div class="row"><label for="webrtcPass" data-i18n="remote_pass">TURN 密码</label><input id="webrtcPass" type="password" maxlength="256" autocomplete="off"></div>
+      <div class="row"><label for="webrtcClearPass" data-i18n="remote_clear_pass">清除已保存的 TURN 密码</label><input id="webrtcClearPass" type="checkbox"></div>
+      <small data-i18n="remote_pass_help">密码留空会保留已保存的密码。</small>
       <div class="row"><label for="webrtcForce" data-i18n="remote_force">仅用 TURN（测试中继）</label><input id="webrtcForce" type="checkbox"></div>
       <button class="btn" onclick="applyWebRtc()" data-i18n="remote_apply">应用 WebRTC 设置</button>
       <small id="webrtcStatus" role="status"></small>
       </fieldset>
     </details>
   </div>
+  </section>
+  <section class="page" id="page-files" hidden>
+    <div class="page-head settings"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2 2h9v11H3zM3 7V4h7l2 3h8v2"/></svg><h1 data-i18n="files_nav">文件传输</h1></div>
+    <div class="card">
+      <div class="file-row"><h2 class="section-heading" data-i18n="files_connection">设备与连接</h2>
+      <div class="file-status"><span class="file-badge" id="filesConnection">—</span><small id="filesBytes"></small></div></div>
+      <form id="filesPairForm" class="row">
+        <div><label for="fileCode" data-i18n="files_code">iPad 配对码</label><small data-i18n="files_code_help">在 iPad 的“有线文件”中查看 16 位码。</small></div>
+        <input id="fileCode" type="password" maxlength="16" autocomplete="off" spellcheck="false" pattern="[0-9A-F]{16}" required aria-label="Pairing code">
+        <button class="btn primary" type="submit" data-i18n="files_pair">配对</button>
+      </form>
+      <div class="file-actions" id="filesManage">
+        <button class="btn primary" id="filesEnable" type="button" onclick="fileToggle()"></button>
+        <button class="btn" id="filesForget" type="button" onclick="fileSend({cmd:'files_forget'})" data-i18n="files_forget">忘记设备</button>
+      </div>
+      <small id="filesError" role="status" aria-live="polite"></small>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h2 class="section-heading" data-i18n="files_folders">共享目录</h2>
+      <small data-i18n="files_folder_help">选择允许 iPad 访问的 Windows 文件夹。</small>
+      <div class="file-actions">
+        <button class="btn" onclick="fileAdd(false,false)" data-i18n="files_read">添加只读目录</button>
+        <button class="btn" onclick="fileAdd(true,false)" data-i18n="files_write">添加读写目录</button>
+        <button class="btn" id="filesSync" onclick="fileAdd(true,true)" data-i18n="files_sync">添加同步目录</button>
+      </div>
+      <div id="filesRoots"></div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <h2 class="section-heading" data-i18n="files_guide">在 iPad 上使用</h2>
+      <div class="file-help">
+        <p data-i18n="files_guide1">在 TetherXDR 设置中打开“有线文件”，然后在“文件” App → 浏览中启用 TetherXDR·PC。</p>
+        <p data-i18n="files_guide2">自动同步需要 iPad 主 App 保持前台。同步位置位于“我的 iPad / TetherXDR / Sync”。</p>
+        <p data-i18n="files_guide3">取消共享只移除访问权限，文件会保留。删除操作不会传播到另一端。</p>
+      </div>
+    </div>
   </section>
   <section class="page" id="page-themes" hidden>
     <div class="page-head settings"><svg class="icon" aria-hidden="true"><use href="#i-themes"/></svg><h1 data-i18n="page_themes">外观</h1></div>
@@ -771,6 +830,94 @@ const themes = [
 ];
 let selectedTheme = 'mist';
 
+Object.assign(dict.zh, {
+  files_nav:'文件传输', files_connection:'设备与连接', files_code:'iPad 配对码',
+  files_code_help:'在 iPad 的“有线文件”中查看 16 位码。', files_pair:'配对',
+  files_forget:'忘记设备', files_enable:'启用文件传输', files_disable:'禁用文件传输',
+  files_unpaired:'尚未配对', files_disabled:'已禁用', files_wait:'等待打开文件', files_active:'传输通道已连接',
+  files_folders:'共享目录', files_folder_help:'选择允许 iPad 访问的 Windows 文件夹。',
+  files_read:'添加只读目录', files_write:'添加读写目录', files_sync:'添加同步目录',
+  files_remove:'取消共享', files_ro:'只读', files_rw:'读写', files_sync_label:'同步', files_empty:'暂无共享目录',
+  files_guide:'在 iPad 上使用', files_guide1:'在 TetherXDR 设置中打开“有线文件”，然后在“文件” App → 浏览中启用 TetherXDR·PC。',
+  files_guide2:'自动同步需要 iPad 主 App 保持前台。同步位置位于“我的 iPad / TetherXDR / Sync”。',
+  files_guide3:'取消共享只移除访问权限，文件会保留。删除操作不会传播到另一端。',
+  files_invalid:'配对码格式无效。', files_key:'配对码不匹配。', files_folder:'无法使用所选目录。',
+  files_auth:'设备未授权。', files_io:'文件操作失败。',
+  remote_clear_pass:'清除已保存的 TURN 密码', remote_pass_help:'密码留空会保留已保存的密码。'
+});
+Object.assign(dict.en, {
+  files_nav:'File transfer', files_connection:'Device and connection', files_code:'iPad pairing code',
+  files_code_help:'Find the 16-character code in TetherXDR → Wired Files on iPad.', files_pair:'Pair',
+  files_forget:'Forget device', files_enable:'Enable file transfer', files_disable:'Disable file transfer',
+  files_unpaired:'Not paired', files_disabled:'Disabled', files_wait:'Waiting for a file to open', files_active:'Transfer channel connected',
+  files_folders:'Shared folders', files_folder_help:'Choose Windows folders that iPad may access.',
+  files_read:'Add read-only folder', files_write:'Add read/write folder', files_sync:'Add sync folder',
+  files_remove:'Stop sharing', files_ro:'Read only', files_rw:'Read/write', files_sync_label:'Sync', files_empty:'No shared folders',
+  files_guide:'Using files on iPad', files_guide1:'Enable Wired Files in TetherXDR settings, then enable TetherXDR·PC in Files → Browse.',
+  files_guide2:'Automatic sync requires the iPad main app in the foreground. The sync location is On My iPad / TetherXDR / Sync.',
+  files_guide3:'Stopping sharing removes access and keeps files. Deletions do not propagate to the other device.',
+  files_invalid:'Invalid pairing code format.', files_key:'Pairing code does not match.', files_folder:'The selected folder could not be used.',
+  files_auth:'Device is not authorized.', files_io:'File operation failed.',
+  remote_clear_pass:'Clear saved TURN password', remote_pass_help:'Leave the password blank to keep the saved password.'
+});
+let filesState = null;
+function fileSend(message) {
+  window.chrome?.webview?.postMessage(JSON.stringify(message));
+}
+function fileToggle() {
+  if (filesState?.paired) fileSend({cmd:'files_enable', enabled:!filesState.enabled});
+}
+function fileAdd(write, sync) {
+  if (sync && (!write || filesState?.roots?.some(root => root.sync))) return;
+  fileSend({cmd:'files_add', write, sync});
+}
+function renderFiles() {
+  const d = dict[lang], state = filesState;
+  const byId = id => document.getElementById(id);
+  byId('filesConnection').textContent = !state ? '—' : !state.paired ? d.files_unpaired :
+    !state.enabled ? d.files_disabled : state.connected ? d.files_active : d.files_wait;
+  byId('filesBytes').textContent = state && Number.isFinite(state.bytes) && state.bytes > 0
+    ? new Intl.NumberFormat(lang === 'zh' ? 'zh-CN' : 'en-US').format(state.bytes) + ' B' : '';
+  byId('filesEnable').textContent = state?.enabled ? d.files_disable : d.files_enable;
+  byId('filesManage').style.display = state?.paired ? 'flex' : 'none';
+  byId('filesEnable').disabled = !state?.paired;
+  byId('filesForget').disabled = !state?.paired;
+  byId('filesSync').disabled = !!state?.roots?.some(root => root.sync);
+  const errors = {invalid:d.files_invalid,key:d.files_key,folder:d.files_folder,auth:d.files_auth,io:d.files_io};
+  byId('filesError').textContent = errors[state?.error] || '';
+  const list = byId('filesRoots');
+  list.replaceChildren();
+  const roots = Array.isArray(state?.roots) ? state.roots : [];
+  if (!roots.length) {
+    const empty = document.createElement('small');
+    empty.textContent = d.files_empty;
+    list.append(empty);
+  }
+  for (const root of roots) {
+    if (typeof root.id !== 'string') continue;
+    const row = document.createElement('div'); row.className = 'file-root';
+    const copy = document.createElement('div');
+    const name = document.createElement('strong'); name.textContent = root.name || root.id;
+    const path = document.createElement('small'); path.textContent = root.path || '';
+    const mode = document.createElement('small');
+    mode.textContent = root.sync ? d.files_sync_label : root.write ? d.files_rw : d.files_ro;
+    copy.append(name, path, mode);
+    const remove = document.createElement('button'); remove.className = 'btn'; remove.textContent = d.files_remove;
+    remove.addEventListener('click', () => fileSend({cmd:'files_remove', id:root.id}));
+    row.append(copy, remove); list.append(row);
+  }
+  document.querySelectorAll('#page-files .file-actions button[onclick^="fileAdd"]').forEach(button => {
+    button.disabled = button.id === 'filesSync' && !!state?.roots?.some(root => root.sync);
+  });
+}
+window.chrome?.webview?.addEventListener('message', event => {
+  let data = event.data;
+  if (typeof data === 'string') { try { data = JSON.parse(data); } catch { return; } }
+  if (!data || data.event !== 'files') return;
+  filesState = {...data, roots:Array.isArray(data.roots) ? data.roots : []};
+  if (filesState.paired && document.activeElement !== document.getElementById('fileCode')) document.getElementById('fileCode').value = '';
+  renderFiles();
+});
 function splitColors(theme) {
   return [150, 210].map(offset => 'hsl(' + (theme.hue + offset) % 360 + ' 44% 55%)');
 }
@@ -897,6 +1044,7 @@ function showPage(item) {
     );
   }
   document.getElementById('work').scrollTop = 0;
+  if (destination === 'page-files') fileSend({cmd:'files_status'});
 }
 
 window.setAcrylicAvailable = function(enabled) {
@@ -1008,8 +1156,33 @@ function toggleLang() {
   validateWiredPort();
   if (lastTelemetry) window.updateTelemetry(lastTelemetry);
   updateResolutionInfo();
-  pushConfig();
+  renderFiles();
+  if (configLoaded) pushConfig();
 }
+
+let configLoaded = false;
+window.setConfig = function(cfg) {
+  const byId = id => document.getElementById(id);
+  if (!cfg || !Number.isFinite(cfg.width) || !Number.isFinite(cfg.height)) return;
+  configLoaded = false;
+  const resolution = [cfg.width,cfg.height,cfg.refresh_hz].join('x');
+  const select = byId('selRes');
+  if (![...select.options].some(option => option.value === resolution)) select.add(new Option(resolution, resolution));
+  select.value = resolution;
+  byId('selChroma').value = String(cfg.chroma_mode);
+  byId('selColor').value = String(cfg.color_space);
+  byId('rngBitrate').value = String(cfg.bitrate_mbps);
+  byId('lblBitrate').textContent = String(cfg.bitrate_mbps);
+  byId('selTx').value = String(cfg.transport_mode);
+  byId('chkMirror').checked = !!cfg.mirror_mode;
+  byId('chkPen').checked = !!cfg.pen_input_enabled;
+  byId('chkOled').checked = !!cfg.oled_protect;
+  byId('txtIp').value = cfg.wired_nic_ip || '';
+  if (['zh','en'].includes(cfg.language) && cfg.language !== lang) toggleLang();
+  updateDisplayPlacementControl();
+  updateResolutionInfo();
+  configLoaded = true;
+};
 
 function pushConfig() {
   const parts = document.getElementById('selRes').value.split('x').map(Number);
@@ -1071,6 +1244,7 @@ function applyWebRtc() {
     cmd: 'update_webrtc', signaling: read('webrtcSignal'), stun: read('webrtcStun'),
     turn: read('webrtcTurn'), turn_user: encodeURIComponent(read('webrtcUser')),
     turn_password: encodeURIComponent(document.getElementById('webrtcPass').value),
+    clear_password: document.getElementById('webrtcClearPass').checked,
     bind_ipv4: bindIpv4,
     relay_only: document.getElementById('webrtcForce').checked
   }));
@@ -1110,7 +1284,9 @@ window.setWebRtcSettings = function(settings) {
   document.getElementById('webrtcStun').value = settings.stun || '';
   document.getElementById('webrtcTurn').value = settings.turn || '';
   document.getElementById('webrtcUser').value = settings.turn_user || '';
-  document.getElementById('webrtcPass').value = settings.turn_password || '';
+  document.getElementById('webrtcPass').value = '';
+  document.getElementById('webrtcPass').placeholder = settings.has_password ? '••••••••' : '';
+  document.getElementById('webrtcClearPass').checked = false;
   document.getElementById('webrtcForce').checked = !!settings.relay_only;
 };
 
@@ -1131,6 +1307,8 @@ window.webRtcConfigured = function(error) {
     status.textContent = zh ? '无法保存 WebRTC 设置。请重试。' : 'Could not save WebRTC settings. Try again.';
     return;
   }
+  document.getElementById('webrtcPass').value = '';
+  document.getElementById('webrtcClearPass').checked = false;
   status.textContent = document.getElementById('webrtcSignal').value.trim()
     ? (zh ? '已应用并保存，等待已配对的 iPad。' : 'Settings applied and saved. Waiting for a paired iPad.')
     : (zh ? '设置已保存。WebRTC 已关闭。' : 'Settings saved. WebRTC is off.');
@@ -1141,6 +1319,17 @@ window.wirelessConfigured = function(error, addresses) {
   const relay = document.getElementById('txtRelay').value.trim();
   const zh = lang === 'zh';
   const status = document.getElementById('wirelessError');
+  if (error) {
+    let saved = {enabled:false, relay:''};
+    try {
+      const previous = JSON.parse(localStorage.getItem('tetherxdr.wireless'));
+      if (previous) saved = previous;
+    } catch {}
+    document.getElementById('chkWireless').checked = saved.enabled === true;
+    document.getElementById('txtRelay').value = typeof saved.relay === 'string' ? saved.relay : '';
+    document.getElementById('wirelessPairing').disabled = !saved.enabled;
+    document.getElementById('webrtcConfiguration').disabled = !saved.enabled;
+  }
   if (error === 'address') {
     status.textContent = zh ? '请输入主机名或 IPv4 地址，可加 :端口。' : 'Enter a hostname or IPv4 address with an optional :port.';
     return;
@@ -1293,8 +1482,19 @@ document.addEventListener('DOMContentLoaded', () => {
   document.querySelectorAll('.nav-item').forEach(item => item.addEventListener('click', () => showPage(item)));
   document.getElementById('wiredPortForm').addEventListener('submit', applyWiredPortSettings);
   document.getElementById('wiredPortForm').addEventListener('input', validateWiredPort);
+  document.getElementById('filesPairForm').addEventListener('submit', event => {
+    event.preventDefault();
+    const input = document.getElementById('fileCode');
+    const code = input.value.trim().toUpperCase();
+    if (!/^[0-9A-F]{16}$/.test(code)) { document.getElementById('filesError').textContent = dict[lang].files_invalid; return; }
+    fileSend({cmd:'files_pair', code});
+    input.value = '';
+  });
+  document.getElementById('fileCode').addEventListener('input', event => { event.target.value = event.target.value.toUpperCase(); });
+  renderFiles();
   updateResolutionInfo();
   updateDisplayPlacementControl();
+  sendAction('get_config');
   sendAction('get_display_placement');
   sendAction('get_audio_preference');
   sendAction('get_webrtc_support');

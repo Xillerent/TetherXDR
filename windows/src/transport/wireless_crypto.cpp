@@ -19,6 +19,11 @@ constexpr uint32_t kMinPlaintext = 32;
 constexpr uint32_t kMaxPlaintext = 32u * 1024u * 1024u + 32u;
 constexpr ULONG kMaxRecord = kMaxPlaintext + static_cast<uint32_t>(kTagBytes);
 
+template <size_t N> struct WipeArray final {
+    std::array<uint8_t, N>& value;
+    ~WipeArray() { SecureZeroMemory(value.data(), value.size()); }
+};
+
 struct Alg final {
     BCRYPT_ALG_HANDLE h = nullptr;
     ~Alg() { if (h) BCryptCloseAlgorithmProvider(h, 0); }
@@ -99,17 +104,19 @@ bool WriteExact(SOCKET s, const void* src, size_t size) {
     return true;
 }
 
-bool ReadExactDeadline(SOCKET s, void* dst, size_t size, DWORD durationMs) {
+bool ReadExactDeadline(SOCKET s, void* dst, size_t size, DWORD durationMs, std::stop_token stop = {}) {
     const ULONGLONG deadline = GetTickCount64() + durationMs;
     auto* p = static_cast<char*>(dst);
     size_t offset = 0;
     while (offset < size) {
         const ULONGLONG now = GetTickCount64();
-        if (now >= deadline) return false;
-        const DWORD remain = static_cast<DWORD>(deadline - now);
+        if (stop.stop_requested() || now >= deadline) return false;
+        const DWORD remain = std::min<DWORD>(static_cast<DWORD>(deadline - now), 100);
         fd_set readSet; FD_ZERO(&readSet); FD_SET(s, &readSet);
         timeval tv{static_cast<long>(remain / 1000), static_cast<long>((remain % 1000) * 1000)};
-        if (select(0, &readSet, nullptr, nullptr, &tv) <= 0) return false;
+        const int ready = select(0, &readSet, nullptr, nullptr, &tv);
+        if (ready < 0) return false;
+        if (!ready) continue;
         const int n = recv(s, p + offset, static_cast<int>(std::min<size_t>(size - offset, INT_MAX)), 0);
         if (n <= 0) return false;
         offset += static_cast<size_t>(n);
@@ -117,17 +124,19 @@ bool ReadExactDeadline(SOCKET s, void* dst, size_t size, DWORD durationMs) {
     return true;
 }
 
-bool WriteExactDeadline(SOCKET s, const void* src, size_t size, DWORD durationMs) {
+bool WriteExactDeadline(SOCKET s, const void* src, size_t size, DWORD durationMs, std::stop_token stop = {}) {
     const ULONGLONG deadline = GetTickCount64() + durationMs;
     const auto* p = static_cast<const char*>(src);
     size_t offset = 0;
     while (offset < size) {
         const ULONGLONG now = GetTickCount64();
-        if (now >= deadline) return false;
-        const DWORD remain = static_cast<DWORD>(deadline - now);
+        if (stop.stop_requested() || now >= deadline) return false;
+        const DWORD remain = std::min<DWORD>(static_cast<DWORD>(deadline - now), 100);
         fd_set writeSet; FD_ZERO(&writeSet); FD_SET(s, &writeSet);
         timeval tv{static_cast<long>(remain / 1000), static_cast<long>((remain % 1000) * 1000)};
-        if (select(0, nullptr, &writeSet, nullptr, &tv) <= 0) return false;
+        const int ready = select(0, nullptr, &writeSet, nullptr, &tv);
+        if (ready < 0) return false;
+        if (!ready) continue;
         const int n = send(s, p + offset, static_cast<int>(std::min<size_t>(size - offset, INT_MAX)), 0);
         if (n <= 0) return false;
         offset += static_cast<size_t>(n);
@@ -236,17 +245,20 @@ WirelessCrypto::~WirelessCrypto() {
 
 std::string WirelessCrypto::GeneratePairingKey() {
     std::array<uint8_t, kKeyBytes> bytes{};
+    WipeArray<kKeyBytes> wipe{bytes};
     if (!Random(bytes.data(), static_cast<ULONG>(bytes.size()))) return {};
     return Hex(bytes.data(), bytes.size());
 }
 
 bool WirelessCrypto::IsPairingKey(const std::string& key) {
     std::array<uint8_t, kKeyBytes> decoded{};
+    WipeArray<kKeyBytes> wipe{decoded};
     return DecodeKey(key, decoded);
 }
 
 std::string WirelessCrypto::PairingHmac(const std::string& hexKey, std::string_view input) {
     std::array<uint8_t, kKeyBytes> raw{};
+    WipeArray<kKeyBytes> wipeRaw{raw};
     std::array<uint8_t, 32> digest{};
     if (input.size() > std::numeric_limits<ULONG>::max() || !DecodeKey(hexKey, raw)) return {};
     const bool ok = Hmac(raw.data(), static_cast<ULONG>(raw.size()),
@@ -264,6 +276,7 @@ bool WirelessCrypto::VerifyPairingHmac(const std::string& hexKey, std::string_vi
 
 std::string WirelessCrypto::RelayRoom(const std::string& hexKey) {
     std::array<uint8_t, kKeyBytes> raw{};
+    WipeArray<kKeyBytes> wipeRaw{raw};
     if (!DecodeKey(hexKey, raw)) return {};
     constexpr char label[] = "TetherXDR W1 relay room";
     std::array<uint8_t, 32> digest{};
@@ -271,11 +284,12 @@ std::string WirelessCrypto::RelayRoom(const std::string& hexKey) {
     return Hex(digest.data(), 16);
 }
 
-bool WirelessCrypto::Accept(SOCKET socket, const std::string& hexKey) {
+bool WirelessCrypto::Accept(SOCKET socket, const std::string& hexKey, std::stop_token stop) {
     accepted_ = false;
     key_host_to_ipad_.clear(); key_ipad_to_host_.clear();
     if (socket == INVALID_SOCKET) return false;
     std::array<uint8_t, kKeyBytes> raw{};
+    WipeArray<kKeyBytes> wipeRaw{raw};
     if (!DecodeKey(hexKey, raw)) return false;
     const ULONGLONG handshakeDeadline = GetTickCount64() + 2500;
     auto handshakeRemaining = [&]() -> DWORD {
@@ -283,7 +297,7 @@ bool WirelessCrypto::Accept(SOCKET socket, const std::string& hexKey) {
         return now >= handshakeDeadline ? 0 : static_cast<DWORD>(handshakeDeadline - now);
     };
     std::array<uint8_t, 36> clientHello{};
-    if (!ReadExactDeadline(socket, clientHello.data(), clientHello.size(), handshakeRemaining()) || std::memcmp(clientHello.data(), "TXW1", 4) != 0) return false;
+    if (!ReadExactDeadline(socket, clientHello.data(), clientHello.size(), handshakeRemaining(), stop) || std::memcmp(clientHello.data(), "TXW1", 4) != 0) return false;
     std::array<uint8_t, 32> c{}, h{};
     std::memcpy(c.data(), clientHello.data() + 4, c.size());
     if (!Random(h.data(), static_cast<ULONG>(h.size()))) return false;
@@ -299,9 +313,9 @@ bool WirelessCrypto::Accept(SOCKET socket, const std::string& hexKey) {
     std::memcpy(hostHello.data(), "TXW1", 4);
     std::memcpy(hostHello.data() + 4, h.data(), h.size());
     std::memcpy(hostHello.data() + 36, proof.data(), proof.size());
-    if (!WriteExactDeadline(socket, hostHello.data(), hostHello.size(), handshakeRemaining())) return false;
+    if (!WriteExactDeadline(socket, hostHello.data(), hostHello.size(), handshakeRemaining(), stop)) return false;
     std::array<uint8_t, 32> peerProof{};
-    if (!ReadExactDeadline(socket, peerProof.data(), peerProof.size(), handshakeRemaining())) return false;
+    if (!ReadExactDeadline(socket, peerProof.data(), peerProof.size(), handshakeRemaining(), stop)) return false;
     constexpr char ipadLabel[] = "TetherXDR W1 iPad proof";
     std::memcpy(transcript.data(), ipadLabel, sizeof(ipadLabel) - 1);
     std::memcpy(transcript.data() + sizeof(ipadLabel) - 1, c.data(), c.size());
@@ -312,6 +326,7 @@ bool WirelessCrypto::Accept(SOCKET socket, const std::string& hexKey) {
         !ConstantTimeEqual(peerProof.data(), expected.data(), expected.size())) return false;
 
     std::array<uint8_t, 32> hostToIpad{}, ipadToHost{};
+    WipeArray<32> wipeHostKey{hostToIpad}, wipeIpadKey{ipadToHost};
     if (!Derive(raw, "TetherXDR W1 host to iPad", c, h, hostToIpad) ||
         !Derive(raw, "TetherXDR W1 iPad to host", c, h, ipadToHost)) return false;
     key_host_to_ipad_.assign(hostToIpad.begin(), hostToIpad.end());

@@ -306,7 +306,10 @@ bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t 
     }
     // Own the API module for the lifetime of both sessions. The static is intentionally
     // process-lived because session objects hold its function table.
-    static ApiHolder api;
+    // Keep the module loaded until process exit. Windows releases it without
+    // invoking FreeLibrary from a static destructor under the loader lock.
+    static ApiHolder* const apiHolder = new ApiHolder();
+    auto& api = *apiHolder;
     if (!api.module && !api.Load(last_error_)) return false;
     base_ = std::make_unique<NvencSession>();
     // Allocate the target bitrate in proportion to coded pixels; the two streams sum to
@@ -353,7 +356,13 @@ bool DualNvEncEngine::SetBitrateKbps(uint32_t bitrateKbps) {
     if (dual_) {
         const uint32_t chromaRate = static_cast<uint32_t>(std::min<uint64_t>(total * 2ULL / 3ULL, UINT32_MAX));
         if (!chroma_->ReconfigureBitrate(chromaRate, last_error_)) {
-            last_error_ = "Chroma NVENC bitrate reconfiguration failed after base stream changed: " + last_error_;
+            const auto chromaError = last_error_;
+            const uint64_t oldTotal = static_cast<uint64_t>(bitrate_kbps_) * 1000ULL;
+            const auto oldBase = static_cast<uint32_t>(std::min<uint64_t>(oldTotal / 3ULL, UINT32_MAX));
+            std::string rollbackError;
+            const bool restored = base_->ReconfigureBitrate(oldBase, rollbackError);
+            last_error_ = "Chroma NVENC bitrate reconfiguration failed: " + chromaError +
+                (restored ? "; base bitrate restored." : "; base rollback failed: " + rollbackError);
             return false;
         }
     }

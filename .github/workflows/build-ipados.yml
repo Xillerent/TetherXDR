@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   build-ipados-ipa:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -36,8 +36,15 @@ jobs:
 
       - name: Show Xcode version
         run: |
+          sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Type check USB transport and Files extension
+        working-directory: ipados
+        run: |
+          xcrun --sdk iphoneos swiftc -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios18.0 -swift-version 5 -application-extension -typecheck Shared/USBFileLink.swift FileProvider/FileProviderExtension.swift
+          xcrun --sdk iphoneos swiftc -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios18.0 -swift-version 5 -typecheck Shared/USBFileLink.swift Sources/App/USBFolderSync.swift
 
       - name: Read release metadata
         id: release

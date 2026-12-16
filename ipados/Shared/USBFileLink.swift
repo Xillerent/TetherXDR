@@ -95,7 +95,7 @@ final class USBFileLink: @unchecked Sendable {
             setsockopt(socketFD, SOL_SOCKET, opt, &timeout, socklen_t(MemoryLayout<timeval>.size))
         }
         setsockopt(socketFD, SOL_SOCKET, SO_NOSIGPIPE, &one, intSize)
-        setsockopt(socketFD, IPPROTO_TCP, TCP_NODELAY, &one, intSize)
+        setsockopt(socketFD, Int32(IPPROTO_TCP), TCP_NODELAY, &one, intSize)
         let host = try read(32)
         var rng = SystemRandomNumberGenerator()
         let pad = Data((0..<32).map { _ in UInt8.random(in: .min ... .max, using: &rng) })

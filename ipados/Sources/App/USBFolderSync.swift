@@ -25,7 +25,18 @@ final class USBFolderSync: ObservableObject {
         var writable: Bool
         var sync: Bool
     }
-    private enum Failure: Error { case invalid, stopped, changed, noRoot }
+    private enum Failure: LocalizedError {
+        case invalid, stopped, changed, noRoot, unsafeLink, typeConflict, baseline
+        var errorDescription: String? {
+            switch self {
+            case .unsafeLink: return "同步目录含符号链接 / Symbolic link in sync directory"
+            case .typeConflict: return "文件与目录同名冲突 / File and folder name conflict"
+            case .baseline: return "同步基线无法保存或读取 / Cannot read or save sync state"
+            case .changed: return "文件在同步期间发生变化 / File changed during sync"
+            default: return "同步暂停 / Sync paused"
+            }
+        }
+    }
 
     func setForeground(_ value: Bool) {
         lock.lock()
@@ -82,7 +93,7 @@ final class USBFolderSync: ObservableObject {
             } catch {
                 self.link?.disconnect()
                 self.link = nil
-                self.publish("同步暂停，将自动重试 / Sync paused; retrying")
+                self.publish(error.localizedDescription + " · 重试 / Retrying")
             }
             if self.current() == generation { self.scheduleLater(generation) }
         }
@@ -132,17 +143,34 @@ final class USBFolderSync: ObservableObject {
         }) else { throw Failure.noRoot }
         let docs = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         let local = docs.appendingPathComponent("Sync", isDirectory: true)
+        try rejectLink(local)
         try fm.createDirectory(at: local, withIntermediateDirectories: true)
+        try rejectLink(local)
         let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         try fm.createDirectory(at: support, withIntermediateDirectories: true)
         let rootID = SHA256.hash(data: Data((token + "/" + remote).utf8)).map { String(format: "%02x", $0) }.joined()
         let stateURL = support.appendingPathComponent("usb-sync-" + rootID + ".json")
-        var stamps = (try? Data(contentsOf: stateURL)).flatMap { try? JSONDecoder().decode([String: Stamp].self, from: $0) } ?? [:]
-        defer { if let data = try? JSONEncoder().encode(stamps) { try? data.write(to: stateURL, options: .atomic) } }
-        try reconcile(local, remote: remote, relative: "", stamps: &stamps, generation: generation)
+        var stamps: [String: Stamp] = [:]
+        if fm.fileExists(atPath: stateURL.path) {
+            do { stamps = try JSONDecoder().decode([String: Stamp].self, from: Data(contentsOf: stateURL)) }
+            catch { throw Failure.baseline }
+        }
+        try reconcile(local, remote: remote, relative: "", stamps: &stamps, stateURL: stateURL, generation: generation)
+    }
+
+    private func rejectLink(_ url: URL) throws {
+        if (try? fm.destinationOfSymbolicLink(atPath: url.path)) != nil { throw Failure.unsafeLink }
+        if fm.fileExists(atPath: url.path),
+           try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true { throw Failure.unsafeLink }
+    }
+
+    private func save(_ stamps: [String: Stamp], to url: URL) throws {
+        do { try JSONEncoder().encode(stamps).write(to: url, options: .atomic) }
+        catch { throw Failure.baseline }
     }
 
     private func hash(_ url: URL) throws -> String {
+        try rejectLink(url)
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         var digest = SHA256()
@@ -151,29 +179,31 @@ final class USBFolderSync: ObservableObject {
     }
 
     private func reconcile(_ local: URL, remote: String, relative: String,
-                           stamps: inout [String: Stamp], generation: UInt64) throws {
+                           stamps: inout [String: Stamp], stateURL: URL, generation: UInt64) throws {
         try check(generation)
         let remoteItems = try list(remote, generation: generation)
         let localItems = try fm.contentsOfDirectory(at: local, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         var locals: [String: (URL, Bool)] = [:]
         for url in localItems where validName(url.lastPathComponent) {
             let props = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            if props.isSymbolicLink != true { locals[url.lastPathComponent] = (url, props.isDirectory == true) }
+            if props.isSymbolicLink == true { throw Failure.unsafeLink }
+            locals[url.lastPathComponent] = (url, props.isDirectory == true)
         }
         for name in Set(locals.keys).union(remoteItems.keys).sorted() {
             try check(generation)
             let path = relative.isEmpty ? name : relative + "/" + name
             let remotePath = remote + "/" + name
             let url = local.appendingPathComponent(name)
+            try rejectLink(url)
             let item = remoteItems[name]
             let own = locals[name]
             if item?.dir == true || own?.1 == true {
-                guard !(item != nil && item?.dir == false), !(own != nil && own?.1 == false) else { continue }
+                guard !(item != nil && item?.dir == false), !(own != nil && own?.1 == false) else { throw Failure.typeConflict }
                 if item == nil {
                     _ = try request(["op": "mkdir", "path": remotePath], generation: generation)
                 }
                 if own == nil { try fm.createDirectory(at: url, withIntermediateDirectories: false) }
-                try reconcile(url, remote: remotePath, relative: path, stamps: &stamps, generation: generation)
+                try reconcile(url, remote: remotePath, relative: path, stamps: &stamps, stateURL: stateURL, generation: generation)
                 continue
             }
             if let item, !item.writable { continue }
@@ -183,33 +213,55 @@ final class USBFolderSync: ObservableObject {
                 let localChanged = stamp?.hash != localHash
                 let remoteChanged = stamp?.version != item.version
                 if !localChanged && !remoteChanged { continue }
+                var synchronizedHash = localHash
                 if localChanged && remoteChanged {
-                    // Preserve local bytes before accepting the remote version.
-                    let ext = url.pathExtension
-                    let base = url.deletingPathExtension().lastPathComponent
-                    let conflict = local.appendingPathComponent(base + " (conflict " + UUID().uuidString + ")" + (ext.isEmpty ? "" : "." + ext))
-                    try fm.copyItem(at: url, to: conflict)
-                    try download(remotePath, to: url, entry: item, expectedHash: localHash, generation: generation)
+                    // Stage the remote bytes first. If a previous attempt already
+                    // installed them, refresh the baseline without another conflict copy.
+                    let staged = local.appendingPathComponent(".usb-stage-" + UUID().uuidString)
+                    defer { try? fm.removeItem(at: staged) }
+                    try download(remotePath, to: staged, entry: item, expectedHash: nil, generation: generation)
+                    let remoteHash = try hash(staged)
+                    synchronizedHash = remoteHash
+                    if remoteHash != localHash {
+                        let ext = url.pathExtension
+                        let base = url.deletingPathExtension().lastPathComponent
+                        let suffix = String(localHash.prefix(16))
+                        let conflict = local.appendingPathComponent(base + " (conflict " + suffix + ")" + (ext.isEmpty ? "" : "." + ext))
+                        try rejectLink(conflict)
+                        if fm.fileExists(atPath: conflict.path) {
+                            guard try hash(conflict) == localHash else { throw Failure.changed }
+                        } else {
+                            try fm.copyItem(at: url, to: conflict)
+                        }
+                        guard try hash(conflict) == localHash, try hash(url) == localHash else { throw Failure.changed }
+                        _ = try fm.replaceItemAt(url, withItemAt: staged)
+                    }
                 } else if localChanged {
                     let version = try upload(url, to: remotePath, version: item.version, expectedHash: localHash, generation: generation)
                     stamps[path] = Stamp(hash: localHash, version: version)
+                    try save(stamps, to: stateURL)
                     continue
                 } else {
-                    try download(remotePath, to: url, entry: item, expectedHash: localHash, generation: generation)
+                    synchronizedHash = try download(remotePath, to: url, entry: item, expectedHash: localHash, generation: generation)
                 }
-                stamps[path] = Stamp(hash: try hash(url), version: item.version)
+                stamps[path] = Stamp(hash: synchronizedHash, version: item.version)
+                try save(stamps, to: stateURL)
             } else if let item {
                 // A missing local file may be a deletion. Restore it.
-                try download(remotePath, to: url, entry: item, expectedHash: nil, generation: generation)
-                stamps[path] = Stamp(hash: try hash(url), version: item.version)
+                let receivedHash = try download(remotePath, to: url, entry: item, expectedHash: nil, generation: generation)
+                stamps[path] = Stamp(hash: receivedHash, version: item.version)
+                try save(stamps, to: stateURL)
             } else if let localHash {
                 let version = try upload(url, to: remotePath, version: "", expectedHash: localHash, generation: generation)
                 stamps[path] = Stamp(hash: localHash, version: version)
+                try save(stamps, to: stateURL)
             }
         }
     }
 
-    private func download(_ path: String, to url: URL, entry: Entry, expectedHash: String?, generation: UInt64) throws {
+    @discardableResult
+    private func download(_ path: String, to url: URL, entry: Entry, expectedHash: String?, generation: UInt64) throws -> String {
+        try rejectLink(url)
         guard entry.size >= 0 else { throw Failure.invalid }
         let temp = url.deletingLastPathComponent().appendingPathComponent(".usb-" + UUID().uuidString)
         guard fm.createFile(atPath: temp.path, contents: nil) else { throw Failure.invalid }
@@ -224,7 +276,9 @@ final class USBFolderSync: ObservableObject {
             offset += Int64(bytes.count)
         }
         try file.synchronize()
+        let receivedHash = try hash(temp)
         try check(generation)
+        try rejectLink(url)
         if fm.fileExists(atPath: url.path) {
             guard let expectedHash, try hash(url) == expectedHash else { throw Failure.changed }
             _ = try fm.replaceItemAt(url, withItemAt: temp)
@@ -232,6 +286,7 @@ final class USBFolderSync: ObservableObject {
             guard expectedHash == nil else { throw Failure.changed }
             try fm.moveItem(at: temp, to: url)
         }
+        return receivedHash
     }
 
     private func upload(_ url: URL, to path: String, version: String, expectedHash: String, generation: UInt64) throws -> String {

@@ -1,6 +1,7 @@
 import Foundation
 import FileProvider
 import UniformTypeIdentifiers
+import CryptoKit
 
 private typealias ID = NSFileProviderItemIdentifier
 private let queue = DispatchQueue(label: "com.tetherxdr.files.serial", qos: .userInitiated)
@@ -63,7 +64,22 @@ private final class Listing: NSObject, NSFileProviderEnumerator {
     let path: String
     private var previous = [ID: String]()
     private var anchor = NSFileProviderSyncAnchor(Data(UUID().uuidString.utf8))
-    init(_ path: String, _ link: USBFileLink) { self.path = path; self.link = link }
+    private let key: String
+    init(_ path: String, _ link: USBFileLink, key: String) {
+        self.path = path
+        self.link = link
+        self.key = key
+        super.init()
+        if let state = UserDefaults.standard.dictionary(forKey: key),
+           let saved = state["anchor"] as? Data, let values = state["versions"] as? [String: String] {
+            anchor = NSFileProviderSyncAnchor(saved)
+            previous = Dictionary(uniqueKeysWithValues: values.map { (ID(rawValue: $0.key), $0.value) })
+        }
+    }
+    private func persist() {
+        let values = Dictionary(uniqueKeysWithValues: previous.map { ($0.key.rawValue, $0.value) })
+        UserDefaults.standard.set(["anchor":anchor.rawValue, "versions":values] as [String:Any], forKey: key)
+    }
     func invalidate() {}
     private func entries() throws -> [Entry] {
         let (reply, _) = try link.request(["op": "list", "path": path])
@@ -75,6 +91,7 @@ private final class Listing: NSObject, NSFileProviderEnumerator {
             do {
                 let entries = try self.entries()
                 self.previous = Dictionary(entries.map { ($0.itemIdentifier, $0.version) }, uniquingKeysWith: { _, b in b })
+                self.persist()
                 observer.didEnumerate(entries)
                 observer.finishEnumerating(upTo: nil)
             } catch { observer.finishEnumeratingWithError(mapError(error)) }
@@ -93,6 +110,7 @@ private final class Listing: NSObject, NSFileProviderEnumerator {
                 observer.didUpdate(all.filter { self.previous[$0.itemIdentifier] != $0.version })
                 self.previous = latest
                 self.anchor = NSFileProviderSyncAnchor(Data(UUID().uuidString.utf8))
+                self.persist()
                 observer.finishEnumeratingChanges(upTo: self.anchor, moreComing: false)
             } catch { observer.finishEnumeratingWithError(mapError(error)) }
         }
@@ -110,7 +128,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     func invalidate() { queue.async { self.link.disconnect() } }
     func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
                     request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
-        Listing(try decode(containerItemIdentifier), link)
+        let token = domain.identifier.rawValue + "/" + containerItemIdentifier.rawValue
+        let key = "listing." + Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString()
+        return Listing(try decode(containerItemIdentifier), link, key: key)
     }
     private func stat(_ path: String) throws -> Entry {
         if path.isEmpty { return Entry("", [:]) }

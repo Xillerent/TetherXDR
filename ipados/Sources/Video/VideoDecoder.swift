@@ -15,6 +15,7 @@ final class HevcStreamDecoder {
     private var currentHeight: UInt16 = 0
     private var currentOutputPixelFormat: OSType?
     private var lastLoggedOutputPixelFormat: OSType?
+    private var awaitingRandomAccess = false
 
     func reset() {
         if let s = session {
@@ -28,6 +29,7 @@ final class HevcStreamDecoder {
         pps = nil
         currentOutputPixelFormat = nil
         lastLoggedOutputPixelFormat = nil
+        awaitingRandomAccess = false
     }
 
     deinit {
@@ -53,12 +55,14 @@ final class HevcStreamDecoder {
         if nalUnits.isEmpty { return nil }
 
         var paramSetsUpdated = false
+        var hasRandomAccess = false
         var sliceNals: [Data] = []
         sliceNals.reserveCapacity(nalUnits.count)
 
         for nal in nalUnits {
             guard !nal.isEmpty else { continue }
             let nalType = (nal[nal.startIndex] >> 1) & 0x3F
+            if (16...23).contains(nalType) { hasRandomAccess = true }
             switch nalType {
             case 32: // VPS
                 if vps != nal { vps = nal; paramSetsUpdated = true }
@@ -73,6 +77,10 @@ final class HevcStreamDecoder {
             }
         }
 
+        if awaitingRandomAccess {
+            guard hasRandomAccess else { return nil }
+            awaitingRandomAccess = false
+        }
         if paramSetsUpdated || session == nil || currentOutputPixelFormat != outputPixelFormat {
             guard recreateSessionIfReady(outputPixelFormat: outputPixelFormat) else { return nil }
         }
@@ -158,6 +166,7 @@ final class HevcStreamDecoder {
             if let failed = session { VTDecompressionSessionInvalidate(failed) }
             session = nil
             formatDescription = nil
+            awaitingRandomAccess = true
             return nil
         }
 
@@ -306,6 +315,8 @@ final class DualVideoDecoderCoordinator {
         completion: @escaping () -> Void,
         onReady: (_ base: CVPixelBuffer, _ chroma: CVPixelBuffer?, _ meta: TxdrVideoFrameMeta, _ decodeUs: UInt32) -> Void
     ) {
+        guard meta.codec == .hevc8Bit || meta.codec == .hevc10Bit,
+              meta.width > 0, meta.height > 0 else { completion(); return }
         let outputPixelFormat = decodedPixelFormat(for: meta)
         if meta.chromaMode == .dualHw444BaseY && !meta.flags.contains(.pairEnd) {
             baseQueue.async {

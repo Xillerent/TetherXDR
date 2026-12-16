@@ -26,6 +26,7 @@ final class WiredStreamServer {
     private var wirelessRetry: DispatchWorkItem?
     private var wirelessDeadline: DispatchWorkItem?
     private var lastPeerPacketUs: UInt64 = 0
+    private var lastVideoRecoveryRequestUs: UInt64 = 0
     private var recoverExtendedOnHandshake = false
     private var canSendPackets = false
     private let videoReceiveBudget = VideoReceiveBudget(capacity: 4)
@@ -733,9 +734,28 @@ final class WiredStreamServer {
         })
     }
 
+    private func validIncomingHeader(_ header: TxdrPacketHeader) -> Bool {
+        guard header.version == TxdrProtocol.version else { return false }
+        let length = Int(header.payloadSize)
+        switch TxdrPacketType(rawValue: header.type) {
+        case .videoFrame:
+            return length > TxdrProtocol.videoMetaSize && length <= 32 * 1024 * 1024
+        case .audioPacket:
+            return length > TxdrProtocol.audioMetaSize && length <= 1024 * 1024
+        case .helloAck:
+            return length >= TxdrProtocol.helloAckSize && length <= 4096
+        case .ping, .pong, .setupStatus, .inputTextResult, .mouseRecenterStatus,
+             .hostDisconnectAck, .displayState, .desktopCapturePaused, .audioPreference:
+            return length <= 4096
+        default:
+            // Preserve the existing bound for extensible and unknown packets.
+            return length <= 32 * 1024 * 1024
+        }
+    }
+
     private func receiveHeader(on conn: NWConnection, generation: UInt64) {
         guard activeConnection === conn, activeGeneration == generation,
-              !receivePending, pendingDisconnect != nil || videoReceiveBudget.canReceive(generation) else { return }
+              !receivePending else { return }
         receivePending = true
         if let wirelessCrypto {
             wirelessCrypto.receive(on: conn) { [weak self] record, byteCount in
@@ -744,6 +764,7 @@ final class WiredStreamServer {
                 self.receivePending = false
                 guard let record, record.count >= TxdrProtocol.headerSize,
                       let header = TxdrPacketHeader(data: Data(record.prefix(TxdrProtocol.headerSize))),
+                      self.validIncomingHeader(header),
                       Int(header.payloadSize) == record.count - TxdrProtocol.headerSize else { conn.cancel(); return }
                 self.handlePacket(header: header, payload: Data(record.dropFirst(TxdrProtocol.headerSize)), generation: generation)
                 self.receiveHeader(on: conn, generation: generation)
@@ -759,7 +780,8 @@ final class WiredStreamServer {
                 conn.cancel()
                 return
             }
-            guard let data = content, let header = TxdrPacketHeader(data: data) else {
+            guard let data = content, let header = TxdrPacketHeader(data: data),
+                  self.validIncomingHeader(header) else {
                 conn.cancel()
                 return
             }
@@ -788,7 +810,7 @@ final class WiredStreamServer {
                 return
             }
             let ticket = self.handlePacket(header: header, payload: payload, generation: generation)
-            if ticket != nil && !self.videoReceiveBudget.canReceive(generation) { return }
+            _ = ticket // Video admission is bounded independently of control reception.
             self.receiveHeader(on: conn, generation: generation)
         }
     }
@@ -887,8 +909,16 @@ final class WiredStreamServer {
 
         case .videoFrame:
             guard !backgrounded, payload.count > TxdrProtocol.videoMetaSize,
-                  let meta = TxdrVideoFrameMeta(data: payload),
-                  let ticket = videoReceiveBudget.reserve(generation) else { return nil }
+                  [TxdrVideoCodec.hevc8Bit.rawValue, TxdrVideoCodec.hevc10Bit.rawValue].contains(payload[payload.startIndex + 8]),
+                  let meta = TxdrVideoFrameMeta(data: payload), meta.width > 0, meta.height > 0 else { return nil }
+            guard let ticket = videoReceiveBudget.reserve(generation) else {
+                let now = MonotonicClock.nowMicros()
+                if now &- lastVideoRecoveryRequestUs >= 1_000_000 {
+                    lastVideoRecoveryRequestUs = now
+                    sendPacket(type: .keyframeReq, payload: Data())
+                }
+                return nil
+            }
             let nalData = payload.subdata(in: TxdrProtocol.videoMetaSize..<payload.count)
             var transferUs: UInt32 = 0
             if hasClockSync {

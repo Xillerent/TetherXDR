@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   build-ipados-ipa:
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -36,7 +36,6 @@ jobs:
 
       - name: Show Xcode version
         run: |
-          sudo xcode-select --switch /Applications/Xcode_26.3.app/Contents/Developer
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
@@ -188,9 +187,9 @@ jobs:
             -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/CursorTests.xcresult" \
             ENABLE_TESTABILITY=YES CODE_SIGN_STYLE=Automatic
           container=$(xcrun simctl get_app_container "$device" com.tetherxdr.ipad data)
-          cp "$container/Documents/Build49-Pencil.png" "$RUNNER_TEMP/PencilCursor.png"
+          cp "$container/Documents/PencilCursor.png" "$RUNNER_TEMP/PencilCursor.png"
           cp "$container/Documents/GameControls.png" "$RUNNER_TEMP/GameControls.png"
-          for screenshot in MappingSettings GameMappingSettings ProtectedDesktop MouseMode MouseModeSettings; do
+          for screenshot in MappingSettings GameMappingSettings ProtectedDesktop MouseMode MouseModeSettings ResetMouse USBFiles; do
             cp "$container/Documents/$screenshot.png" "$RUNNER_TEMP/$screenshot.png"
           done
 
@@ -206,6 +205,8 @@ jobs:
             ${{ runner.temp }}/ProtectedDesktop.png
             ${{ runner.temp }}/MouseMode.png
             ${{ runner.temp }}/MouseModeSettings.png
+            ${{ runner.temp }}/ResetMouse.png
+            ${{ runner.temp }}/USBFiles.png
           if-no-files-found: error
           retention-days: 7
 

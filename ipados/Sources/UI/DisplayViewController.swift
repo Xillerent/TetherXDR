@@ -206,6 +206,14 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var backgroundGeneration: UInt64 = 0
     private let telemetry = TelemetryState()
     private let statsLock = NSLock()
+    // Decoder and renderer only mutate this snapshot while holding statsLock.
+    // UIKit's telemetry object stays on the main thread.
+    private let mediaSnapshot = TelemetryState()
+    private var pendingVideoStats = false
+    private var pendingOutputStats = false
+    private var lastDecodedID: UInt32?
+    private var missingFrames: UInt32 = 0
+    private var mediaEpoch: UInt64 = 0
     private var lastPixelFormat: OSType = 0
     private var presentedFramesInWindow: Int = 0
     private var webRTCFramesInWindow: Int = 0
@@ -603,7 +611,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         mouseRecenterTimeout = nil
         let message: String
         switch status {
-        case 0: message = mouseRecenterText("鼠标已居中", "Mouse centered")
+        case 0:
+            if presentedViewController != nil { dismiss(animated: true) }
+            return
         case 1: message = mouseRecenterText("鼠标重置不可用", "Mouse reset unavailable")
         case 2: message = mouseRecenterText("鼠标移动失败", "Mouse movement failed")
         case 3: message = mouseRecenterText("鼠标已居中，系统光标隐藏", "Mouse centered; system cursor is hidden")
@@ -1534,6 +1544,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         telemetry.connected = false
         updateDisplayLinks()
         statsLock.lock()
+        mediaEpoch &+= 1
+        lastDecodedID = nil
+        missingFrames = 0
+        pendingVideoStats = false
+        pendingOutputStats = false
         presentedFramesInWindow = 0
         webRTCFramesInWindow = 0
         webRTCPresentationUsInWindow = 0
@@ -1561,6 +1576,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         hostSupportsMouseSideButtons = false
         hostSupportsMouseRelative = false
         hostSupportsMouseRecenter = false
+        mouseRecenterTimeout?.cancel()
+        mouseRecenterTimeout = nil
         mouseRecenterTimeout?.cancel()
         mouseRecenterTimeout = nil
         hostSupportsMouseMode = false
@@ -1630,13 +1647,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         renderer?.onFramePresented = { [weak self] renderUs, outputFlags, outputWidth, outputHeight in
             guard let self else { return }
             self.statsLock.lock()
-            if !self.connectionPreferences.webRTC {
-                self.presentedFramesInWindow += 1
-                self.lastRenderUs = renderUs
-                self.telemetry.presentedOutputFlags = outputFlags
-                self.telemetry.presentedWidth = outputWidth
-                self.telemetry.presentedHeight = outputHeight
-            }
+            self.presentedFramesInWindow += 1
+            self.lastRenderUs = renderUs
+            self.mediaSnapshot.presentedOutputFlags = outputFlags
+            self.mediaSnapshot.presentedWidth = outputWidth
+            self.mediaSnapshot.presentedHeight = outputHeight
+            self.pendingOutputStats = true
             self.statsLock.unlock()
         }
 
@@ -1648,9 +1664,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             self.statsLock.unlock()
         }
 
-        server.onConnectionStateChanged = { [weak self] connected, msg in
+        let connectionStatus: (Bool, String, Bool) -> Void = { [weak self] connected, msg, fromRTC in
             DispatchQueue.main.async {
-                guard let self, !self.manuallyDisconnected else { return }
+                guard let self, !self.manuallyDisconnected, self.connectionPreferences.webRTC == fromRTC else { return }
                 self.telemetry.connected = connected
                 self.updateDisplayLinks()
                 self.telemetry.statusText = msg
@@ -1665,6 +1681,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.refreshLocalizedTexts()
             }
         }
+
+        server.onConnectionStateChanged = { connected, message in connectionStatus(connected, message, false) }
+        webRTC.onStatus = { connected, message in connectionStatus(connected, message, true) }
 
         server.onSetupFailure = { [weak self] stage, code in
             DispatchQueue.main.async {
@@ -1790,9 +1809,18 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 completion()
                 return
             }
+            self.statsLock.lock()
+            let epoch = self.mediaEpoch
+            self.statsLock.unlock()
             self.decodeQueue.async {
                 self.decoder.processVideoPacket(meta: meta, payload: payload, completion: completion) { baseBuf, chromaBuf, frameMeta, decodeUs in
                     self.statsLock.lock()
+                    guard self.mediaEpoch == epoch else { self.statsLock.unlock(); return }
+                    if let previous = self.lastDecodedID {
+                        let distance = frameMeta.frameId &- previous
+                        if distance > 1 && distance < 10000 { self.missingFrames &+= distance - 1 }
+                    }
+                    self.lastDecodedID = frameMeta.frameId
                     self.decodedFramesInWindow += 1
                     self.statsLock.unlock()
                     self.noteRemoteVideoFrame()
@@ -1807,19 +1835,21 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     self.lastDecodeUs = decodeUs
                     self.lastPixelFormat = CVPixelBufferGetPixelFormatType(baseBuf)
                     self.lastTransferUs = transferUs
-                    self.telemetry.captureMs = Double(frameMeta.captureUs) / 1000.0
-                    self.telemetry.convertMs = Double(frameMeta.convertUs) / 1000.0
-                    self.telemetry.encodeMs = Double(frameMeta.encodeUs) / 1000.0
-                    self.telemetry.transferMs = Double(transferUs) / 1000.0
-                    self.telemetry.decodeMs = Double(decodeUs) / 1000.0
-                    self.telemetry.bitrateMbps = Double(frameMeta.bitrateKbps) / 1000.0
-                    self.telemetry.isHardwareDecode = self.decoder.isHardwareAccelerated
-                    self.telemetry.colorSpace = frameMeta.colorSpace
-                    self.telemetry.chromaMode = frameMeta.chromaMode
-                    self.telemetry.codec = frameMeta.codec
-                    self.telemetry.decodedWidth = UInt16(clamping: CVPixelBufferGetWidth(baseBuf))
-                    self.telemetry.decodedHeight = UInt16(clamping: CVPixelBufferGetHeight(baseBuf))
-                    self.telemetry.renderedChroma444 = chromaBuf != nil
+                    guard self.mediaEpoch == epoch else { self.statsLock.unlock(); return }
+                    self.pendingVideoStats = true
+                    self.mediaSnapshot.captureMs = Double(frameMeta.captureUs) / 1000.0
+                    self.mediaSnapshot.convertMs = Double(frameMeta.convertUs) / 1000.0
+                    self.mediaSnapshot.encodeMs = Double(frameMeta.encodeUs) / 1000.0
+                    self.mediaSnapshot.transferMs = Double(transferUs) / 1000.0
+                    self.mediaSnapshot.decodeMs = Double(decodeUs) / 1000.0
+                    self.mediaSnapshot.bitrateMbps = Double(frameMeta.bitrateKbps) / 1000.0
+                    self.mediaSnapshot.isHardwareDecode = self.decoder.isHardwareAccelerated
+                    self.mediaSnapshot.colorSpace = frameMeta.colorSpace
+                    self.mediaSnapshot.chromaMode = frameMeta.chromaMode
+                    self.mediaSnapshot.codec = frameMeta.codec
+                    self.mediaSnapshot.decodedWidth = UInt16(clamping: CVPixelBufferGetWidth(baseBuf))
+                    self.mediaSnapshot.decodedHeight = UInt16(clamping: CVPixelBufferGetHeight(baseBuf))
+                    self.mediaSnapshot.renderedChroma444 = chromaBuf != nil
                     self.statsLock.unlock()
                 }
             }
@@ -1856,12 +1886,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             DispatchQueue.main.async { self?.updateDesktopCaptureState(state) }
         }
 
-        webRTC.onStatus = { [weak self] connected, message in
-            DispatchQueue.main.async {
-                guard let self, self.connectionPreferences.webRTC else { return }
-                self.server.onConnectionStateChanged?(connected, message)
-            }
-        }
         server.onMouseRecenterStatus = { [weak self] status in
             DispatchQueue.main.async { [weak self] in
                 guard let self, !self.connectionPreferences.webRTC, self.mouseRecenterTimeout != nil else { return }
@@ -2087,6 +2111,30 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             self.statsLock.lock()
             let elapsed = now - self.lastHudSampleTime
             let isWebRTC = self.connectionPreferences.webRTC
+            let dropped = self.missingFrames
+            self.missingFrames = 0
+            if !isWebRTC && self.pendingOutputStats {
+                self.telemetry.presentedOutputFlags = self.mediaSnapshot.presentedOutputFlags
+                self.telemetry.presentedWidth = self.mediaSnapshot.presentedWidth
+                self.telemetry.presentedHeight = self.mediaSnapshot.presentedHeight
+            }
+            if !isWebRTC && self.pendingVideoStats {
+                self.telemetry.captureMs = self.mediaSnapshot.captureMs
+                self.telemetry.convertMs = self.mediaSnapshot.convertMs
+                self.telemetry.encodeMs = self.mediaSnapshot.encodeMs
+                self.telemetry.transferMs = self.mediaSnapshot.transferMs
+                self.telemetry.decodeMs = self.mediaSnapshot.decodeMs
+                self.telemetry.bitrateMbps = self.mediaSnapshot.bitrateMbps
+                self.telemetry.isHardwareDecode = self.mediaSnapshot.isHardwareDecode
+                self.telemetry.colorSpace = self.mediaSnapshot.colorSpace
+                self.telemetry.chromaMode = self.mediaSnapshot.chromaMode
+                self.telemetry.codec = self.mediaSnapshot.codec
+                self.telemetry.decodedWidth = self.mediaSnapshot.decodedWidth
+                self.telemetry.decodedHeight = self.mediaSnapshot.decodedHeight
+                self.telemetry.renderedChroma444 = self.mediaSnapshot.renderedChroma444
+            }
+            self.pendingOutputStats = false
+            self.pendingVideoStats = false
             let webRTCReceiveFps = Double(self.webRTCFramesInWindow) / max(elapsed, 0.001)
             let rates = MeasuredDisplayRates(
                 vsyncCallbacks: self.vsyncCallbacksInWindow,
@@ -2140,7 +2188,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     decodeUs: decodeUs,
                     renderUs: renderUs,
                     transferUs: transferUs,
-                    droppedFrames: 0,
+                    droppedFrames: isWebRTC ? 0 : dropped,
                     decoderIsHw: isHw ? 1 : 0,
                     thermalState: UInt8(ProcessInfo.processInfo.thermalState.rawValue),
                     outputFlags: outputFlags,

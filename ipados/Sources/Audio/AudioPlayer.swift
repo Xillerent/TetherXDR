@@ -5,27 +5,19 @@ import AudioToolbox
 /// Low-latency lock-free 48kHz 16-bit stereo PCM audio output via AudioUnit RemoteIO.
 final class LowLatencyAudioPlayer {
     private var audioUnit: AudioComponentInstance?
-    private let ringCapacityBytes = 48000 * 4 * 1 // 1 second ring capacity
-    private var ringBuffer: UnsafeMutablePointer<UInt8>
-    private var readIdx: Int = 0
-    private var writeIdx: Int = 0
-    private let lock = NSLock()
-    // Lifecycle calls can come from the network queue and from UIKit. The
-    // real-time render callback uses only the short-lived ring-buffer lock.
-    private let lifecycleLock = NSLock()
+    private let ring = AudioRenderRing()
+    // AudioUnit lifecycle and producer writes are serialized off the network queue.
+    private let lifecycleQueue = DispatchQueue(label: "com.tetherxdr.audio.lifecycle", qos: .userInitiated)
+    private let lifecycleKey = DispatchSpecificKey<UInt8>()
     private var isRunning = false
 
-    // Keep latency around ~12ms (~2304 bytes @ 48kHz stereo 16-bit)
-    private let maxBufferedBytes = 48000 * 4 / 25 // 40ms ceiling before trimming drift
-
     init() {
-        ringBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: ringCapacityBytes)
-        ringBuffer.initialize(repeating: 0, count: ringCapacityBytes)
+        lifecycleQueue.setSpecific(key: lifecycleKey, value: 1)
     }
 
     deinit {
-        stop()
-        ringBuffer.deallocate()
+        if DispatchQueue.getSpecific(key: lifecycleKey) != nil { stopOnQueue() }
+        else { lifecycleQueue.sync { stopOnQueue() } }
     }
 
     private func start() {
@@ -36,6 +28,9 @@ final class LowLatencyAudioPlayer {
         try? session.setPreferredSampleRate(48000)
         try? session.setPreferredIOBufferDuration(0.005) // 5ms hardware buffer
         try? session.setActive(true)
+        defer {
+            if !isRunning { try? session.setActive(false, options: [.notifyOthersOnDeactivation]) }
+        }
 
         var desc = AudioComponentDescription(
             componentType: kAudioUnitType_Output,
@@ -72,10 +67,10 @@ final class LowLatencyAudioPlayer {
 
         var cb = AURenderCallbackStruct(
             inputProc: { inRefCon, _, _, _, inNumberFrames, ioData in
-                let player = Unmanaged<LowLatencyAudioPlayer>.fromOpaque(inRefCon).takeUnretainedValue()
-                return player.renderAudio(numFrames: inNumberFrames, ioData: ioData)
+                let ring = Unmanaged<AudioRenderRing>.fromOpaque(inRefCon).takeUnretainedValue()
+                return ring.renderAudio(numFrames: inNumberFrames, ioData: ioData)
             },
-            inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
+            inputProcRefCon: Unmanaged.passUnretained(ring).toOpaque()
         )
 
         let callbackStatus = AudioUnitSetProperty(
@@ -96,27 +91,59 @@ final class LowLatencyAudioPlayer {
     }
 
     func stop() {
-        lifecycleLock.lock()
-        defer { lifecycleLock.unlock() }
+        lifecycleQueue.async { [weak self] in self?.stopOnQueue() }
+    }
+
+    private func stopOnQueue() {
         guard isRunning, let au = audioUnit else { return }
         AudioOutputUnitStop(au)
         AudioUnitUninitialize(au)
         AudioComponentInstanceDispose(au)
         audioUnit = nil
         isRunning = false
+        ring.clear()
+        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+    }
+
+    func enqueuePCM(_ data: Data) {
+        guard !data.isEmpty else { return }
+        lifecycleQueue.async { [weak self] in self?.enqueueOnQueue(data) }
+    }
+
+    private func enqueueOnQueue(_ data: Data) {
+        if !isRunning { start() }
+        guard isRunning else { return }
+
+        ring.append(data)
+    }
+}
+
+private final class AudioRenderRing {
+    private let ringCapacityBytes = 48000 * 4
+    private let maxBufferedBytes = 48000 * 4 / 25
+    private let ringBuffer: UnsafeMutablePointer<UInt8>
+    private var readIdx = 0
+    private var writeIdx = 0
+    private let lock = NSLock()
+
+    init() {
+        ringBuffer = .allocate(capacity: 48000 * 4)
+        ringBuffer.initialize(repeating: 0, count: 48000 * 4)
+    }
+
+    deinit {
+        ringBuffer.deinitialize(count: ringCapacityBytes)
+        ringBuffer.deallocate()
+    }
+
+    func clear() {
         lock.lock()
         readIdx = 0
         writeIdx = 0
         lock.unlock()
     }
 
-    func enqueuePCM(_ data: Data) {
-        lifecycleLock.lock()
-        defer { lifecycleLock.unlock() }
-        guard !data.isEmpty else { return }
-        if !isRunning { start() }
-        guard isRunning else { return }
-
+    func append(_ data: Data) {
         lock.lock()
         defer { lock.unlock() }
 
@@ -130,11 +157,12 @@ final class LowLatencyAudioPlayer {
 
         data.withUnsafeBytes { raw in
             guard let src = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-            let count = min(data.count, ringCapacityBytes - 1)
+            let count = min(data.count, maxBufferedBytes) & ~3
+            let source = src.advanced(by: data.count - count)
             let firstPart = min(count, ringCapacityBytes - writeIdx)
-            ringBuffer.advanced(by: writeIdx).update(from: src, count: firstPart)
+            ringBuffer.advanced(by: writeIdx).update(from: source, count: firstPart)
             if count > firstPart {
-                ringBuffer.update(from: src.advanced(by: firstPart), count: count - firstPart)
+                ringBuffer.update(from: source.advanced(by: firstPart), count: count - firstPart)
             }
             writeIdx = (writeIdx + count) % ringCapacityBytes
         }
@@ -145,13 +173,17 @@ final class LowLatencyAudioPlayer {
         return diff >= 0 ? diff : (diff + ringCapacityBytes)
     }
 
-    private func renderAudio(numFrames: UInt32, ioData: UnsafeMutablePointer<AudioBufferList>?) -> OSStatus {
+    func renderAudio(numFrames: UInt32, ioData: UnsafeMutablePointer<AudioBufferList>?) -> OSStatus {
         guard let bufferList = ioData else { return noErr }
-        let bytesNeeded = Int(numFrames) * 4
         let outBuf = bufferList.pointee.mBuffers
+        let bytesNeeded = min(Int(numFrames) * 4, Int(outBuf.mDataByteSize))
         guard let dst = outBuf.mData?.assumingMemoryBound(to: UInt8.self) else { return noErr }
 
-        lock.lock()
+        // The real-time thread must never wait for the producer.
+        guard lock.try() else {
+            memset(dst, 0, bytesNeeded)
+            return noErr
+        }
         let avail = availableBytesLocked()
         let toCopy = min(bytesNeeded, avail)
         if toCopy > 0 {

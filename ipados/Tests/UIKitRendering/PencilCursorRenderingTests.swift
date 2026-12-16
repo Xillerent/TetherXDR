@@ -137,7 +137,7 @@ final class PencilCursorRenderingTests: XCTestCase {
                       "The custom cursor should return above video after recovery")
 
         let documents = try XCTUnwrap(FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first)
-        let evidenceURL = documents.appendingPathComponent("Build49-Pencil.png")
+        let evidenceURL = documents.appendingPathComponent("PencilCursor.png")
         try XCTUnwrap(evidence.pngData()).write(to: evidenceURL, options: .atomic)
         let attachment = XCTAttachment(contentsOfFile: evidenceURL)
         attachment.name = "Build49 DisplayViewController Pencil cursor after recovery"

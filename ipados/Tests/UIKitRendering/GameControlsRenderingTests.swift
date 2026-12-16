@@ -250,7 +250,7 @@ final class GameControlsRenderingTests: XCTestCase {
         mouseMode.isEnabled = true
         let settings = XDRSettingsView(chinese: true, keyboardNeedsHostUpdate: false, mouseNeedsHostUpdate: false,
             mouseModeNeedsHostUpdate: false, canArrangeMouseButtons: true,
-            canResetPencil: true,
+            canResetPencil: true, canResetMouse: true,
             values: .init(appearance: .dark, pencilCursor: .load(), followsSystemGlass: true, glassTransparency: 0.5,
                           hudVisible: true, hudMetrics: .load(), oledProtectEnabled: false, lowLatencyPCMAudio: false,
                           lightweightStreamOverlays: true, inputCaptureEnabled: true, palmRejectionEnabled: true,
@@ -272,6 +272,12 @@ final class GameControlsRenderingTests: XCTestCase {
         try saveScreenshot(window, file: "GameMappingSettings.png")
         window.rootViewController = UIHostingController(rootView: NavigationStack { settings.mouseModeCustomization })
         try saveScreenshot(window, file: "MouseModeSettings.png")
+        window.rootViewController = UIHostingController(rootView: NavigationStack {
+            Form { settings.mouseModeSection }.navigationTitle("鼠标模式")
+        })
+        try saveScreenshot(window, file: "ResetMouse.png")
+        window.rootViewController = UIHostingController(rootView: NavigationStack { USBFilesSettingsView(chinese: true) })
+        try saveScreenshot(window, file: "USBFiles.png")
     }
 
     func testProtectedDesktopShowsLocalActionCard() throws {

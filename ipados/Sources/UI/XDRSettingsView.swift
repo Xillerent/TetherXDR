@@ -300,7 +300,7 @@ struct XDRSettingsView: View {
         })
     }
 
-    private var mouseModeSection: some View {
+    var mouseModeSection: some View {
         Section {
             option("鼠标模式", "Mouse Mode", isOn: $values.mouseMode.isEnabled)
                 .accessibilityIdentifier("mouseMode.enabled")
@@ -436,7 +436,7 @@ private struct PerformanceHUDSettingsView: View {
     private func text(_ zh: String, _ en: String) -> String { chinese ? zh : en }
 }
 
-private struct USBFilesSettingsView: View {
+struct USBFilesSettingsView: View {
     let chinese: Bool
     @AppStorage(USBFolderSync.enabledKey) private var automatic = false
     @ObservedObject private var sync = USBFolderSync.shared

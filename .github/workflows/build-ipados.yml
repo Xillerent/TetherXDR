@@ -27,7 +27,7 @@ permissions:
 jobs:
   build-ipados-ipa:
     runs-on: macos-26-intel
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -152,6 +152,63 @@ jobs:
         working-directory: ipados
         run: xcodegen generate
 
+      - name: Compile unsigned iPadOS app
+        working-directory: ipados
+        run: |
+          xcodebuild \
+            -project TetherXDR.xcodeproj \
+            -scheme TetherXDR \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath ./DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO
+
+      - name: Verify built app and extensions
+        working-directory: ipados
+        run: |
+          APP_PATH=$(find ./DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          test -n "$APP_PATH"
+          test -n "$(find "$APP_PATH/PlugIns" -maxdepth 1 -name '*.appex' -print -quit)"
+          python3 - "$APP_PATH/Info.plist" <<'PY'
+          import json
+          import plistlib
+          import sys
+          from pathlib import Path
+
+          version = json.loads(Path("../release-version.json").read_text())
+          plist = plistlib.loads(Path(sys.argv[1]).read_bytes())
+          expected = (version["version"], version["displayVersion"], str(version["buildNumber"]))
+          actual = (plist["CFBundleShortVersionString"], plist["TetherXDRReleaseVersion"], plist["CFBundleVersion"])
+          if actual != expected:
+              sys.exit(f"iPadOS release version/build {actual} does not match {expected}")
+          PY
+      - name: Package unsigned IPA
+        if: github.event_name != 'pull_request'
+        working-directory: ipados
+        run: |
+          rm -rf Payload TetherXDR-iPad-unsigned.ipa
+          mkdir -p Payload
+          APP_PATH=$(find ./DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: Built .app bundle not found!"
+            exit 1
+          fi
+          cp -R "$APP_PATH" Payload/
+          zip -qry TetherXDR-iPad-unsigned.ipa Payload
+          ls -lh TetherXDR-iPad-unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TetherXDR-iPad-unsigned-${{ steps.release.outputs.version_tag }}
+          path: ipados/TetherXDR-iPad-unsigned.ipa
+          retention-days: 30
+
       - name: Test cursor rendering on iPad Simulator
         working-directory: ipados
         run: |
@@ -209,60 +266,3 @@ jobs:
             ${{ runner.temp }}/USBFiles.png
           if-no-files-found: error
           retention-days: 7
-
-      - name: Compile unsigned iPadOS app
-        working-directory: ipados
-        run: |
-          xcodebuild \
-            -project TetherXDR.xcodeproj \
-            -scheme TetherXDR \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination "generic/platform=iOS" \
-            -derivedDataPath ./DerivedData \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            AD_HOC_CODE_SIGNING_ALLOWED=NO
-
-      - name: Verify built app and extensions
-        working-directory: ipados
-        run: |
-          APP_PATH=$(find ./DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
-          test -n "$APP_PATH"
-          test -n "$(find "$APP_PATH/PlugIns" -maxdepth 1 -name '*.appex' -print -quit)"
-          python3 - "$APP_PATH/Info.plist" <<'PY'
-          import json
-          import plistlib
-          import sys
-          from pathlib import Path
-
-          version = json.loads(Path("../release-version.json").read_text())
-          plist = plistlib.loads(Path(sys.argv[1]).read_bytes())
-          expected = (version["version"], version["displayVersion"], str(version["buildNumber"]))
-          actual = (plist["CFBundleShortVersionString"], plist["TetherXDRReleaseVersion"], plist["CFBundleVersion"])
-          if actual != expected:
-              sys.exit(f"iPadOS release version/build {actual} does not match {expected}")
-          PY
-      - name: Package unsigned IPA
-        if: github.event_name != 'pull_request'
-        working-directory: ipados
-        run: |
-          rm -rf Payload TetherXDR-iPad-unsigned.ipa
-          mkdir -p Payload
-          APP_PATH=$(find ./DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
-          if [ -z "$APP_PATH" ]; then
-            echo "ERROR: Built .app bundle not found!"
-            exit 1
-          fi
-          cp -R "$APP_PATH" Payload/
-          zip -qry TetherXDR-iPad-unsigned.ipa Payload
-          ls -lh TetherXDR-iPad-unsigned.ipa
-
-      - name: Upload Unsigned IPA Artifact
-        if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: TetherXDR-iPad-unsigned-${{ steps.release.outputs.version_tag }}
-          path: ipados/TetherXDR-iPad-unsigned.ipa
-          retention-days: 30

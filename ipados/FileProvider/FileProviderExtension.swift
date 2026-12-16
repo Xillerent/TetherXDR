@@ -153,7 +153,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             do {
                 let item = try self.stat(decode(itemIdentifier))
                 guard !item.dir, let manager = NSFileProviderManager(for: self.domain) else { throw fpError(.noSuchItem) }
-                if let requestedVersion, requestedVersion.contentVersion != item.itemVersion.contentVersion { throw fpError(.versionNoLongerAvailable) }
+                if let requestedVersion, requestedVersion.contentVersion != item.itemVersion.contentVersion { throw CocoaError(.fileReadUnknown) }
                 let url = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
                 partial = url
                 guard FileManager.default.createFile(atPath: url.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
@@ -207,7 +207,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             do {
                 let path = try join(decode(itemTemplate.parentItemIdentifier), itemTemplate.filename)
                 let item: Entry
-                if itemTemplate.contentType.conforms(to: .folder) {
+                if itemTemplate.contentType?.conforms(to: .folder) == true {
                     _ = try self.link.request(["op":"mkdir","path":path])
                     item = try self.stat(path)
                 } else { item = try self.upload(path, url, "", p) }

@@ -61,7 +61,7 @@ final class LowLatencyAudioPlayer {
             mReserved: 0
         )
 
-        AudioUnitSetProperty(
+        let formatStatus = AudioUnitSetProperty(
             au,
             kAudioUnitProperty_StreamFormat,
             kAudioUnitScope_Input,
@@ -78,7 +78,7 @@ final class LowLatencyAudioPlayer {
             inputProcRefCon: Unmanaged.passUnretained(self).toOpaque()
         )
 
-        AudioUnitSetProperty(
+        let callbackStatus = AudioUnitSetProperty(
             au,
             kAudioUnitProperty_SetRenderCallback,
             kAudioUnitScope_Input,
@@ -87,7 +87,7 @@ final class LowLatencyAudioPlayer {
             UInt32(MemoryLayout<AURenderCallbackStruct>.size)
         )
 
-        if AudioUnitInitialize(au) == noErr && AudioOutputUnitStart(au) == noErr {
+        if formatStatus == noErr && callbackStatus == noErr && AudioUnitInitialize(au) == noErr && AudioOutputUnitStart(au) == noErr {
             audioUnit = au
             isRunning = true
         } else {

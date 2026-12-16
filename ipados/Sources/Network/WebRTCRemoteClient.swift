@@ -41,6 +41,8 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     var onPacket: ((TxdrPacketHeader, Data) -> Void)?
     var onVideoTrack: ((RTCVideoTrack?) -> Void)?
     var onHelloAck: ((TxdrHelloAck) -> Void)?
+    var onSetupFailure: ((UInt32, UInt32) -> Void)?
+    var onMouseRecenterStatus: ((UInt8) -> Void)?
     var onDisplayTargets: (([TxdrDisplayTarget]) -> Void)?
     var onDisplayTargetStatus: ((TxdrDisplayTargetStatus) -> Void)?
     var onDisplayState: ((TxdrDisplayPowerState) -> Void)?
@@ -102,12 +104,19 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
                                           decoderFactory: WebRTCDecoderFactory())
     }
 
+    private let signalingSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration)
+    }()
+
     func connect(pairingKey: String, settings: Settings) {
         disconnect()
         guard let decodedKey = Self.decodePairingKey(pairingKey) else {
             onStatus?(false, "Invalid pairing key")
             return
         }
+        reconnectEnabled = true
         self.key = decodedKey
         self.settings = settings
         backgrounded = false
@@ -202,6 +211,8 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         // Each event represents only the current step, so recovery never warps the pointer.
         if hasInputQueueHeadroom { send(type: .inputMouseRelative, payload: movement.encode()) }
     }
+
+    func sendMouseRecenter() { send(type: .inputMouseRecenter, payload: Data()) }
 
     func sendMouseMode(_ enabled: Bool) {
         send(type: .inputMouseMode, payload: TxdrMouseMode(enabled: enabled).encode())
@@ -375,7 +386,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         let timeout = DispatchWorkItem { [weak self] in self?.finishText(false) }
         textTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: timeout)
-        send(type: .inputText, payload: payload)
+        if !send(type: .inputText, payload: payload) { finishText(false) }
     }
 
     private func finishText(_ accepted: Bool) {
@@ -415,7 +426,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             request.httpMethod = "PUT"
             request.httpBody = Data(nonce.utf8)
             request.timeoutInterval = 10
-            let (_, response) = try await URLSession.shared.data(for: request)
+            let (_, response) = try await signalingSession.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 204 else { throw Self.error("Room request failed") }
             onStatus?(false, "Waiting for Windows offer")
 
@@ -426,7 +437,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
                 try Task.checkCancellation()
                 var poll = URLRequest(url: offerURL)
                 poll.timeoutInterval = 5
-                let (body, response) = try await URLSession.shared.data(for: poll)
+                let (body, response) = try await signalingSession.data(for: poll)
                 let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                 if code == 200 { found = body; break }
                 guard code == 404 else { throw Self.error("Offer poll failed (HTTP \(code))") }
@@ -467,10 +478,10 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             answerRequest.httpMethod = "PUT"
             answerRequest.httpBody = body
             answerRequest.timeoutInterval = 10
-            let (_, answerResponse) = try await URLSession.shared.data(for: answerRequest)
+            let (_, answerResponse) = try await signalingSession.data(for: answerRequest)
             guard (answerResponse as? HTTPURLResponse)?.statusCode == 204 else { throw Self.error("Answer submission failed") }
             if !helloAcknowledged {
-                onStatus?(false, "Negotiated · waiting for reliable control channel")
+                onStatus?(false, "Negotiated 路 waiting for reliable control channel")
                 scheduleReconnect(after: 8)
             }
         } catch is CancellationError {
@@ -564,7 +575,9 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             supportsInputText = ack.supportsInputText
             supportsMouseInput = ack.supportsMouseInput
             onHelloAck?(ack)
-            onStatus?(true, "Connected · \(icePathLabel)")
+            onStatus?(true, "Connected 路 \(icePathLabel)")
+        case .setupStatus:
+            if payload.count == 8 { onSetupFailure?(payload.readLE(UInt32.self, at: 0), payload.readLE(UInt32.self, at: 4)) }
         case .displayTargets:
             if supportsDisplayTargets, let targets = TxdrDisplayTarget.decodeList(payload) { onDisplayTargets?(targets) }
         case .displayTargetStatus:
@@ -575,13 +588,17 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             if let state = TxdrDesktopCaptureState(payload: payload) { onDesktopCaptureState?(state) }
         case .linkDiagnostics:
             if let diagnostics = TxdrLinkDiagnostics(data: payload) { onLinkDiagnostics?(diagnostics) }
+        case .mouseRecenterStatus:
+            if payload.count == 1 { onMouseRecenterStatus?(payload[payload.startIndex]) }
         case .inputTextResult:
             if payload.count == 9, payload.readLE(UInt64.self, at: 0) == inputTextSequence { finishText(payload[payload.startIndex + 8] == 0) }
         case .hostDisconnectAck:
-            if payload.count == 4 {
+            if payload.count == 4, onDisconnectAck != nil {
                 let callback = onDisconnectAck
                 onDisconnectAck = nil
-                callback?(payload.readLE(UInt16.self, at: 0) == 0)
+                let removed = payload.readLE(UInt16.self, at: 0) == 0
+                disconnect()
+                callback?(removed)
             }
         case .ping:
             guard payload.count >= TxdrProtocol.pingPongSize else { return }
@@ -630,7 +647,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             guard self.reconnectEnabled, !self.backgrounded else { return }
             self.reconnectAttempt += 1
             self.resetConnection()
-            self.onStatus?(false, "Reconnecting WebRTC · \(self.reconnectAttempt)/6")
+            self.onStatus?(false, "Reconnecting WebRTC 路 \(self.reconnectAttempt)/6")
             self.signalingTask = Task { @MainActor [weak self] in await self?.runSignaling() }
         }
         reconnectWork = work
@@ -672,12 +689,12 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         if helloAcknowledged, control?.readyState == .open,
            state != .failed, state != .closed {
             if state == .connected || state == .completed { cancelReconnect() }
-            onStatus?(true, "Connected · \(icePathLabel)")
+            onStatus?(true, "Connected 路 \(icePathLabel)")
             return
         }
         let label: String
         switch state {
-        case .connected, .completed: label = "Connected · \(icePathLabel)"
+        case .connected, .completed: label = "Connected 路 \(icePathLabel)"
         case .checking: label = "Checking ICE path"
         case .failed: label = "ICE failed"
         case .disconnected: label = "ICE disconnected"

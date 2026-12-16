@@ -155,6 +155,9 @@ final class HevcStreamDecoder {
         }
 
         if decodeStatus != noErr {
+            if let failed = session { VTDecompressionSessionInvalidate(failed) }
+            session = nil
+            formatDescription = nil
             return nil
         }
 

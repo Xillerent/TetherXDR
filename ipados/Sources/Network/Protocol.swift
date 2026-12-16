@@ -51,6 +51,8 @@ enum TxdrPacketType: UInt16 {
     case inputMouse = 0x003A
     case inputMouseRelative = 0x003B
     case inputMouseMode = 0x003C
+    case inputMouseRecenter = 0x003E
+    case mouseRecenterStatus = 0x003F
     case inputMouseWheel = 0x003D
     case clientStats  = 0x0040
     case setupStatus = 0x0052
@@ -217,6 +219,7 @@ struct TxdrHelloAck {
     var supportsMouseSideButtons: Bool
     var supportsMouseRelative: Bool
     var supportsMouseMode: Bool
+    var supportsMouseRecenter: Bool
     var targetBitrateKbps: UInt32
     var hostTimeUs: UInt64
 
@@ -241,6 +244,7 @@ struct TxdrHelloAck {
         self.supportsMouseSideButtons = features & 128 != 0
         self.supportsMouseRelative = headerFlags & 1 != 0
         self.supportsMouseMode = headerFlags & 2 != 0
+        self.supportsMouseRecenter = headerFlags & 4 != 0
         self.targetBitrateKbps = data.readLE(UInt32.self, at: 12)
         self.hostTimeUs = data.readLE(UInt64.self, at: 16)
     }

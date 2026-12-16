@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct XDRSettingsValues: Equatable {
     var appearance: XDRAppAppearance
@@ -26,7 +27,7 @@ struct XDRSettingsValues: Equatable {
 struct XDRSettingsView: View {
     enum Action {
         case editHudPosition, editKeyboardPosition, editGamePosition, editMouseButtonPositions
-        case requestKeyframe, resetPencil, switchLanguage, close
+        case requestKeyframe, resetPencil, resetMouse, switchLanguage, close
         case editKeyboardButton(UUID?, (VirtualKeyboardLayout) -> Void)
     }
 
@@ -36,6 +37,7 @@ struct XDRSettingsView: View {
     let mouseModeNeedsHostUpdate: Bool
     let canArrangeMouseButtons: Bool
     let canResetPencil: Bool
+    let canResetMouse: Bool
     @State var values: XDRSettingsValues
     @State private var globalPencilPressurePercent = GlobalPencilPressureSettings.load()
     @State private var wiredPortDraft = ""
@@ -162,6 +164,14 @@ struct XDRSettingsView: View {
                 mouseModeSection
 
                 Section {
+                    NavigationLink {
+                        USBFilesSettingsView(chinese: chinese)
+                    } label: {
+                        Label(text("有线文件", "Wired Files"), systemImage: "folder")
+                    }
+                }
+
+                Section {
                     option("低延迟音频（48 kHz PCM）", "Low-Latency Audio (48 kHz PCM)",
                            isOn: $values.lowLatencyPCMAudio)
                 } header: {
@@ -227,6 +237,9 @@ struct XDRSettingsView: View {
         }
         .onAppear { wiredPortDraft = String(values.wiredPortSettings.preferredPort) }
         .onChange(of: values.wiredPortSettings.automatic) { _, automatic in
+            if !automatic, let port = Int(wiredPortDraft), (1...65535).contains(port) {
+                values.wiredPortSettings.preferredPort = UInt16(port)
+            }
             if automatic && values.wiredPortSettings.preferredPort == TxdrProtocol.wiredPortRendezvousPort {
                 wiredPortAutoFallbackNotice = true
                 values.wiredPortSettings.preferredPort = TxdrProtocol.defaultTcpPort
@@ -291,6 +304,11 @@ struct XDRSettingsView: View {
         Section {
             option("鼠标模式", "Mouse Mode", isOn: $values.mouseMode.isEnabled)
                 .accessibilityIdentifier("mouseMode.enabled")
+            Button { onAction(.resetMouse) } label: {
+                Label(text("重置鼠标", "Reset Mouse"), systemImage: "cursorarrow.motionlines")
+            }
+            .disabled(!values.mouseMode.isEnabled || !canResetMouse)
+            .accessibilityIdentifier("mouseMode.reset")
             NavigationLink {
                 mouseModeCustomization
             } label: {
@@ -416,4 +434,57 @@ private struct PerformanceHUDSettingsView: View {
     }
 
     private func text(_ zh: String, _ en: String) -> String { chinese ? zh : en }
+}
+
+private struct USBFilesSettingsView: View {
+    let chinese: Bool
+    @AppStorage(USBFolderSync.enabledKey) private var automatic = false
+    @ObservedObject private var sync = USBFolderSync.shared
+    @State private var token = USBFiles.token
+    @State private var notice = ""
+    @State private var registering = false
+
+    private func text(_ zh: String, _ en: String) -> String { chinese ? zh : en }
+
+    var body: some View {
+        Form {
+            Section {
+                Text(text("首次启用 Apple 文件位置后，在 Windows 文件传输中输入配对码。之后可自动连接。",
+                          "Enable the Apple Files location, then enter the pairing code in Windows File Transfer once. Future connections are automatic."))
+                Button {
+                    registering = true
+                    USBFiles.enable { error in
+                        DispatchQueue.main.async {
+                            registering = false
+                            token = USBFiles.token
+                            if let error { notice = error.localizedDescription }
+                            else { notice = text("文件位置已启用", "Files location enabled") }
+                            sync.settingsChanged()
+                        }
+                    }
+                } label: {
+                    Text(text("启用 Apple 文件位置", "Enable Apple Files Location"))
+                }
+                .disabled(registering)
+                if let token {
+                    Text(token).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                    Button(text("复制配对码", "Copy Pairing Code")) {
+                        UIPasteboard.general.string = token
+                        notice = text("配对码已复制", "Pairing code copied")
+                    }
+                }
+                if !notice.isEmpty { Text(notice).font(.footnote) }
+            }
+            Section {
+                Toggle(text("自动同步", "Automatic Sync"), isOn: $automatic)
+                    .disabled(token == nil)
+                    .onChange(of: automatic) { _, _ in sync.settingsChanged() }
+                if !sync.status.isEmpty { Text(sync.status).font(.footnote) }
+            } footer: {
+                Text(text("仅在前台同步本 App 的 Documents/Sync 与 Windows 首个授权同步文件夹。删除不会同步。",
+                          "Syncs Documents/Sync with the first authorized Windows sync folder while in the foreground. Deletions are never propagated."))
+            }
+        }
+        .navigationTitle(text("有线文件", "Wired Files"))
+    }
 }

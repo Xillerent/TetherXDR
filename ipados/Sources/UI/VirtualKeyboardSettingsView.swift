@@ -338,7 +338,7 @@ struct VirtualKeyboardButtonEditor: View {
             revised.buttons.append(VirtualKeyboardButton(usages: usages,
                 x: position.x, y: position.y, size: size,
                 customLabel: label.isEmpty ? nil : label, cornerRadius: cornerRadius))
-            revised.isEnabled = true
+            // Preserve the current enable state when editing the layout.
         }
         onSave(revised)
     }

@@ -19,7 +19,7 @@ on:
       version_tag:
         description: "Release version label (e.g. v1.0)"
         required: false
-        default: "v1.0"
+        default: "v1.0.0"
 
 permissions:
   contents: read
@@ -137,7 +137,10 @@ jobs:
           "$RUNNER_TEMP/video-pixel-tests" Tests/Fixtures/m4-sdr-bars.hevc
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          git clone --depth 1 --branch 2.42.0 https://github.com/yonaskolb/XcodeGen.git "$RUNNER_TEMP/XcodeGen"
+          swift build --package-path "$RUNNER_TEMP/XcodeGen" -c release --product xcodegen
+          echo "$RUNNER_TEMP/XcodeGen/.build/release" >> "$GITHUB_PATH"
 
       - name: Generate Xcode project
         working-directory: ipados
@@ -214,17 +217,12 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             AD_HOC_CODE_SIGNING_ALLOWED=NO
 
-      - name: Package unsigned IPA
-        if: github.event_name != 'pull_request'
+      - name: Verify built app and extensions
         working-directory: ipados
         run: |
-          rm -rf Payload TetherXDR-iPad-unsigned.ipa
-          mkdir -p Payload
           APP_PATH=$(find ./DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
-          if [ -z "$APP_PATH" ]; then
-            echo "ERROR: Built .app bundle not found!"
-            exit 1
-          fi
+          test -n "$APP_PATH"
+          test -n "$(find "$APP_PATH/PlugIns" -maxdepth 1 -name '*.appex' -print -quit)"
           python3 - "$APP_PATH/Info.plist" <<'PY'
           import json
           import plistlib
@@ -238,6 +236,17 @@ jobs:
           if actual != expected:
               sys.exit(f"iPadOS release version/build {actual} does not match {expected}")
           PY
+      - name: Package unsigned IPA
+        if: github.event_name != 'pull_request'
+        working-directory: ipados
+        run: |
+          rm -rf Payload TetherXDR-iPad-unsigned.ipa
+          mkdir -p Payload
+          APP_PATH=$(find ./DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "ERROR: Built .app bundle not found!"
+            exit 1
+          fi
           cp -R "$APP_PATH" Payload/
           zip -qry TetherXDR-iPad-unsigned.ipa Payload
           ls -lh TetherXDR-iPad-unsigned.ipa

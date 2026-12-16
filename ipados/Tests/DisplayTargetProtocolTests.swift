@@ -28,6 +28,12 @@ struct DisplayTargetProtocolTests {
         precondition(TxdrHelloAck(data: audioAck)?.audioEnabled == false)
         audioAck[9] = 1
         precondition(TxdrHelloAck(data: audioAck)?.audioEnabled == true)
+        precondition(TxdrPacketType.inputMouseRecenter.rawValue == 0x003E)
+        precondition(TxdrPacketType.mouseRecenterStatus.rawValue == 0x003F)
+        let recenterAck = Data(repeating: 0, count: TxdrProtocol.helloAckSize)
+        precondition(TxdrHelloAck(data: recenterAck, headerFlags: 0)?.supportsMouseRecenter == false)
+        precondition(TxdrHelloAck(data: recenterAck, headerFlags: 4)?.supportsMouseRecenter == true)
+        precondition(TxdrHelloAck(data: recenterAck, headerFlags: 2)?.supportsMouseRecenter == false)
         var mouseAck = Data(repeating: 0, count: TxdrProtocol.helloAckSize)
         precondition(TxdrHelloAck(data: mouseAck)?.supportsMouseInput == false)
         precondition(TxdrHelloAck(data: mouseAck)?.supportsMouseSideButtons == false)

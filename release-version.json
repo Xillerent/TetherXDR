@@ -1,8 +1,8 @@
 {
-  "version": "1.0",
-  "versionTag": "v1.0",
-  "displayVersion": "v1.0 正式版",
-  "buildNumber": 68,
+  "version": "1.0.0",
+  "versionTag": "v1.0.0",
+  "displayVersion": "1.0.0",
+  "buildNumber": 69,
   "major": 1,
   "minor": 0,
   "patch": 0,

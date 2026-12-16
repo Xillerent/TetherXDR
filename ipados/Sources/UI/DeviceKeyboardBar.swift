@@ -12,6 +12,7 @@ final class DeviceKeyboardBar: UIView, UITextFieldDelegate {
     private let statusLabel = UILabel()
     private var chinese = true
     private var sending = false
+    private var sendGeneration: UInt64 = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -82,6 +83,9 @@ final class DeviceKeyboardBar: UIView, UITextFieldDelegate {
     }
 
     func close() {
+        sendGeneration &+= 1
+        sending = false
+        updateButtons()
         field.resignFirstResponder()
         isHidden = true
         setStatus(nil)
@@ -127,11 +131,13 @@ final class DeviceKeyboardBar: UIView, UITextFieldDelegate {
             return
         }
         sending = true
+        sendGeneration &+= 1
+        let generation = sendGeneration
         updateButtons()
         setStatus(nil)
         onSendText(text) { [weak self] accepted in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.sendGeneration == generation else { return }
                 self.sending = false
                 if accepted {
                     if self.field.text == text { self.field.text = nil }

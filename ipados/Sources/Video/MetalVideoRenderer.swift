@@ -111,6 +111,10 @@ final class MetalVideoRenderer {
             return
         }
         oledBlackMode = enabled
+        if enabled {
+            latestBaseBuffer = nil
+            latestChromaBuffer = nil
+        }
         let queued = renderSubmissionGate.markPending(invalidatesInFlight: true)
         pendingSnapshots.removeAll()
         pendingSnapshots[queued.generation] = FrameSnapshot(
@@ -127,6 +131,7 @@ final class MetalVideoRenderer {
         pendingSnapshots.removeAll()
         renderSubmissionGate.reset()
         frameLock.unlock()
+        if let textureCache { CVMetalTextureCacheFlush(textureCache, 0) }
     }
 
     func setOledPixelShift(_ enabled: Bool) {
@@ -143,6 +148,7 @@ final class MetalVideoRenderer {
         fullRange: Bool
     ) {
         frameLock.lock()
+        guard !oledBlackMode else { frameLock.unlock(); return }
         latestBaseBuffer = baseBuffer
         latestChromaBuffer = chromaBuffer
         latestColorSpace = colorSpace
@@ -219,6 +225,7 @@ final class MetalVideoRenderer {
                 guard let y = makeTexture(from: base, planeIndex: 0, cache: cache),
                       let uv = makeTexture(from: base, planeIndex: 1, cache: cache) else {
                     enc.endEncoding()
+                    if let generation { discardInvalidFrame(generation) }
                     return
                 }
                 cvMetalTextures.append(contentsOf: [y.cvTexture, uv.cvTexture])
@@ -227,6 +234,7 @@ final class MetalVideoRenderer {
                 if uniforms.chromaMode == 1, let cBuf = chromaBuf {
                     guard let chroma = makeTexture(from: cBuf, planeIndex: 0, cache: cache) else {
                         enc.endEncoding()
+                        if let generation { discardInvalidFrame(generation) }
                         return
                     }
                     cvMetalTextures.append(chroma.cvTexture)
@@ -332,6 +340,13 @@ final class MetalVideoRenderer {
                 onFrameSubmitted?(UInt32(clamping: Int(elapsed)))
             }
         }
+    }
+
+    private func discardInvalidFrame(_ generation: UInt64) {
+        frameLock.lock()
+        renderSubmissionGate.discard(generation: generation)
+        pendingSnapshots.removeValue(forKey: generation)
+        frameLock.unlock()
     }
 
     private func makeTexture(from pixelBuffer: CVPixelBuffer, planeIndex: Int, cache: CVMetalTextureCache) -> (texture: MTLTexture, cvTexture: CVMetalTexture)? {

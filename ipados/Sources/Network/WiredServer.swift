@@ -58,6 +58,7 @@ final class WiredStreamServer {
     var onConnectionStateChanged: ((Bool, String) -> Void)?
     var onSetupFailure: ((UInt32, UInt32) -> Void)?
     var onHelloAck: ((TxdrHelloAck) -> Void)?
+    var onMouseRecenterStatus: ((UInt8) -> Void)?
     var onLinkDiagnostics: ((TxdrLinkDiagnostics) -> Void)?
     var onVideoPacket: ((TxdrVideoFrameMeta, Data, UInt32, @escaping () -> Void) -> Void)?
     var onAudioPacket: ((TxdrAudioMeta, Data) -> Void)?
@@ -672,6 +673,8 @@ final class WiredStreamServer {
         sendPacket(type: .inputMouseRelative, payload: movement.encode())
     }
 
+    func sendMouseRecenter() { sendPacket(type: .inputMouseRecenter, payload: Data()) }
+
     func sendMouseMode(_ enabled: Bool) {
         sendPacket(type: .inputMouseMode, payload: TxdrMouseMode(enabled: enabled).encode())
     }
@@ -855,6 +858,8 @@ final class WiredStreamServer {
                 onDisplayTargetStatus?(status)
             }
 
+        case .mouseRecenterStatus:
+            if payload.count == 1 { onMouseRecenterStatus?(payload[payload.startIndex]) }
         case .inputTextResult:
             if payload.count == 9, payload.readLE(UInt64.self, at: 0) == pendingText?.sequence {
                 finishText(payload[payload.startIndex + 8] == 0)

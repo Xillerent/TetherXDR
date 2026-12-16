@@ -253,6 +253,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var hostSupportsMouseButtonOnly = false
     private var hostSupportsMouseSideButtons = false
     private var hostSupportsMouseRelative = false
+    private var hostSupportsMouseRecenter = false
+    private var mouseRecenterTimeout: DispatchWorkItem?
     private var hostSupportsMouseMode = false
     private var mouseModeSettings = MouseModeSettings.load()
     private var lastMouseModeSent: Bool?
@@ -584,7 +586,37 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         updateMouseMode()
     }
 
+    private func resetRemoteMouse() {
+        guard telemetry.connected, !manuallyDisconnected, !hostInputPaused, hostSupportsMouseRecenter,
+              supportsMouseMode, mouseModeSettings.isEnabled, metalTouchView.mouseTrackpadEnabled else { return }
+        mouseRecenterTimeout?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in self?.showMouseRecenterResult(nil) }
+        mouseRecenterTimeout = timeout
+        if connectionPreferences.webRTC { webRTC.sendMouseRecenter() } else { server.sendMouseRecenter() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: timeout)
+    }
+
+    private func mouseRecenterText(_ zh: String, _ en: String) -> String { isChinese ? zh : en }
+
+    private func showMouseRecenterResult(_ status: UInt8?) {
+        mouseRecenterTimeout?.cancel()
+        mouseRecenterTimeout = nil
+        let message: String
+        switch status {
+        case 0: message = mouseRecenterText("鼠标已居中", "Mouse centered")
+        case 1: message = mouseRecenterText("鼠标重置不可用", "Mouse reset unavailable")
+        case 2: message = mouseRecenterText("鼠标移动失败", "Mouse movement failed")
+        case 3: message = mouseRecenterText("鼠标已居中，系统光标隐藏", "Mouse centered; system cursor is hidden")
+        default: message = mouseRecenterText("鼠标重置未确认", "Mouse reset not confirmed")
+        }
+        let alert = UIAlertController(title: message, message: nil, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: mouseRecenterText("确定", "OK"), style: .default))
+        let presenter = presentedViewController ?? self
+        if !(presenter is UIAlertController) { presenter.present(alert, animated: true) }
+    }
+
     private func setupMouseMode() {
+
         mouseModeOverlay.frame = view.bounds
         mouseModeOverlay.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         mouseModeOverlay.localize(chinese: isChinese)
@@ -987,6 +1019,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                                    mouseModeNeedsHostUpdate: telemetry.connected && !supportsMouseMode,
                                    canArrangeMouseButtons: supportsMouseMode && telemetry.connected && !hostInputPaused,
                                    canResetPencil: telemetry.connected && !manuallyDisconnected,
+                                   canResetMouse: telemetry.connected && !manuallyDisconnected && !hostInputPaused && hostSupportsMouseRecenter && supportsMouseMode,
                                    values: values, onChange: { [weak self] latest in
             self?.applySettings(latest)
         }, onAction: { [weak self] action in
@@ -1004,6 +1037,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.showKeyboardButtonEditor(id, updateSettings: updateSettings)
             case .requestKeyframe:
                 self.sendKeyframeRequest()
+            case .resetMouse:
+                self.resetRemoteMouse()
             case .resetPencil:
                 self.dismiss(animated: true) { [weak self] in self?.resetInputForwarding() }
             case .switchLanguage:
@@ -1276,7 +1311,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let timeout = DispatchWorkItem { [weak self, weak state] in
             guard let self, self.pendingDisplayRequest == request else { return }
             self.pendingDisplayRequest = nil
-            self.waitingForDisplaySnapshot = true
+            self.waitingForDisplaySnapshot = false
+            self.updateInputForwarding()
             state?.pending = false
             state?.timedOut = true
             self.requestDisplayTargets()
@@ -1524,6 +1560,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         hostSupportsMouseButtonOnly = false
         hostSupportsMouseSideButtons = false
         hostSupportsMouseRelative = false
+        hostSupportsMouseRecenter = false
+        mouseRecenterTimeout?.cancel()
+        mouseRecenterTimeout = nil
         hostSupportsMouseMode = false
         keyboardHostLocked = false
         desktopCapturePaused = false
@@ -1679,6 +1718,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.hostSupportsMouseButtonOnly = ack.supportsMouseButtonOnly
                 self.hostSupportsMouseSideButtons = ack.supportsMouseSideButtons
                 self.hostSupportsMouseRelative = ack.supportsMouseRelative
+                self.hostSupportsMouseRecenter = ack.supportsMouseRecenter
                 self.hostSupportsMouseMode = ack.supportsMouseMode
                 self.updateInputForwarding()
                 if ack.transportActive >= 3 && ack.streamWidth > 0 && ack.streamHeight > 0 {
@@ -1779,7 +1819,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     self.telemetry.codec = frameMeta.codec
                     self.telemetry.decodedWidth = UInt16(clamping: CVPixelBufferGetWidth(baseBuf))
                     self.telemetry.decodedHeight = UInt16(clamping: CVPixelBufferGetHeight(baseBuf))
-                    self.telemetry.renderedChroma444 = chromaBuf != nil || frameMeta.chromaMode == .singleStream444
+                    self.telemetry.renderedChroma444 = chromaBuf != nil
                     self.statsLock.unlock()
                 }
             }
@@ -1822,6 +1862,19 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.server.onConnectionStateChanged?(connected, message)
             }
         }
+        server.onMouseRecenterStatus = { [weak self] status in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.connectionPreferences.webRTC, self.mouseRecenterTimeout != nil else { return }
+                self.showMouseRecenterResult(status)
+            }
+        }
+        webRTC.onMouseRecenterStatus = { [weak self] status in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.connectionPreferences.webRTC, self.mouseRecenterTimeout != nil else { return }
+                self.showMouseRecenterResult(status)
+            }
+        }
+        webRTC.onSetupFailure = { [weak self] stage, code in self?.server.onSetupFailure?(stage, code) }
         webRTC.onHelloAck = { [weak self] ack in self?.server.onHelloAck?(ack) }
         webRTC.onDisplayTargets = { [weak self] targets in self?.server.onDisplayTargets?(targets) }
         webRTC.onDisplayTargetStatus = { [weak self] status in self?.server.onDisplayTargetStatus?(status) }
@@ -1909,6 +1962,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let visible = connectionPreferences.webRTC && webRTCVideoTrack != nil && !isOledBlackActive
         webRTCVideoView.isHidden = !visible
         webRTCDrawableProxy?.setVisible(visible)
+        webRTCMetalView?.isPaused = !visible || displayLinksSuspended || webRTCLowLatencyMode
     }
 
     private func installWebRTCMetalViewObserver() {
@@ -1935,6 +1989,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         webRTCLowLatencyMode = enabled
         webRTCDrawRequestLock.unlock()
         webRTCMetalView?.isPaused = enabled
+        updateDisplayLinks()
         if enabled, webRTCVideoTrack != nil {
             requestWebRTCFrameDraw(generation: webRTCPresentationGeneration)
         }
@@ -1998,8 +2053,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private func updateDisplayLinks() {
         let usesWiredLink = wiredDisplayLink != nil && telemetry.connected &&
             !connectionPreferences.wireless && !connectionPreferences.webRTC
-        displayLink?.isPaused = displayLinksSuspended || usesWiredLink
+        let standardWebRTC = connectionPreferences.webRTC && !webRTCLowLatencyMode
+        displayLink?.isPaused = displayLinksSuspended || usesWiredLink || standardWebRTC || !telemetry.connected
         wiredDisplayLink?.isPaused = displayLinksSuspended || !usesWiredLink
+        webRTCMetalView?.isPaused = displayLinksSuspended || !connectionPreferences.webRTC || webRTCVideoTrack == nil || isOledBlackActive || webRTCLowLatencyMode
     }
 
     func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {

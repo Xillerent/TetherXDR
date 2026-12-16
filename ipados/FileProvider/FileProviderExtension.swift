@@ -1,0 +1,225 @@
+import Foundation
+import FileProvider
+import UniformTypeIdentifiers
+
+private typealias ID = NSFileProviderItemIdentifier
+private let queue = DispatchQueue(label: "com.tetherxdr.files.serial", qos: .userInitiated)
+private func fpError(_ code: NSFileProviderError.Code) -> NSError {
+    NSError(domain: NSFileProviderErrorDomain, code: code.rawValue)
+}
+private func mapError(_ error: Error) -> Error {
+    if let e = error as? URLError {
+        return fpError(e.code == .userAuthenticationRequired ? .notAuthenticated : .serverUnreachable)
+    }
+    if let e = error as? CocoaError, e.code == .fileNoSuchFile { return fpError(.noSuchItem) }
+    return error
+}
+private func identifier(_ path: String) -> ID {
+    path.isEmpty ? .rootContainer : ID(rawValue: Data(path.utf8).base64EncodedString().replacingOccurrences(of: "/", with: "_"))
+}
+private func decode(_ id: ID) throws -> String {
+    if id == .rootContainer || id == .workingSet { return "" }
+    guard let d = Data(base64Encoded: id.rawValue.replacingOccurrences(of: "_", with: "/")),
+          let path = String(data: d, encoding: .utf8), !path.isEmpty else { throw fpError(.noSuchItem) }
+    return path
+}
+private func join(_ parent: String, _ name: String) throws -> String {
+    guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\") else {
+        throw CocoaError(.fileWriteInvalidFileName)
+    }
+    return parent.isEmpty ? name : parent + "/" + name
+}
+private final class Entry: NSObject, NSFileProviderItem {
+    let path: String
+    let dir: Bool
+    let write: Bool
+    let length: Int64
+    let version: String
+    let timestamp: Double
+    init(_ path: String, _ info: [String: Any]) {
+        self.path = path
+        dir = info["dir"] as? Bool ?? true
+        write = info["write"] as? Bool ?? false
+        length = (info["size"] as? NSNumber)?.int64Value ?? 0
+        version = info["version"] as? String ?? "1"
+        timestamp = info["modified"] as? Double ?? 0
+    }
+    var itemIdentifier: ID { identifier(path) }
+    var parentItemIdentifier: ID { identifier(path.split(separator: "/").dropLast().joined(separator: "/")) }
+    var filename: String { path.isEmpty ? "TetherXDR · PC" : (path as NSString).lastPathComponent }
+    var contentType: UTType { dir ? .folder : UTType(filenameExtension: (filename as NSString).pathExtension) ?? .data }
+    var documentSize: NSNumber? { dir ? nil : NSNumber(value: length) }
+    var contentModificationDate: Date? { timestamp == 0 ? nil : Date(timeIntervalSince1970: timestamp) }
+    var capabilities: NSFileProviderItemCapabilities {
+        if dir { return write ? [.allowsReading, .allowsContentEnumerating, .allowsAddingSubItems] : [.allowsReading, .allowsContentEnumerating] }
+        return write ? [.allowsReading, .allowsWriting] : [.allowsReading] }
+    var itemVersion: NSFileProviderItemVersion {
+        let v = Data(version.utf8)
+        return NSFileProviderItemVersion(contentVersion: v, metadataVersion: v)
+    }
+}
+private final class Listing: NSObject, NSFileProviderEnumerator {
+    let link: USBFileLink
+    let path: String
+    private var previous = [ID: String]()
+    private var anchor = NSFileProviderSyncAnchor(Data(UUID().uuidString.utf8))
+    init(_ path: String, _ link: USBFileLink) { self.path = path; self.link = link }
+    func invalidate() {}
+    private func entries() throws -> [Entry] {
+        let (reply, _) = try link.request(["op": "list", "path": path])
+        guard let items = reply["items"] as? [[String: Any]] else { throw CocoaError(.fileReadCorruptFile) }
+        return try items.map { Entry(try join(path, $0["name"] as? String ?? ""), $0) }
+    }
+    func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
+        queue.async {
+            do {
+                let entries = try self.entries()
+                self.previous = Dictionary(entries.map { ($0.itemIdentifier, $0.version) }, uniquingKeysWith: { _, b in b })
+                observer.didEnumerate(entries)
+                observer.finishEnumerating(upTo: nil)
+            } catch { observer.finishEnumeratingWithError(mapError(error)) }
+        }
+    }
+    func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
+        queue.async { completionHandler(self.anchor) }
+    }
+    func enumerateChanges(for observer: NSFileProviderChangeObserver, from syncAnchor: NSFileProviderSyncAnchor) {
+        queue.async {
+            guard syncAnchor == self.anchor else { observer.finishEnumeratingWithError(fpError(.syncAnchorExpired)); return }
+            do {
+                let all = try self.entries()
+                let latest = Dictionary(all.map { ($0.itemIdentifier, $0.version) }, uniquingKeysWith: { _, b in b })
+                observer.didDeleteItems(withIdentifiers: self.previous.keys.filter { latest[$0] == nil })
+                observer.didUpdate(all.filter { self.previous[$0.itemIdentifier] != $0.version })
+                self.previous = latest
+                self.anchor = NSFileProviderSyncAnchor(Data(UUID().uuidString.utf8))
+                observer.finishEnumeratingChanges(upTo: self.anchor, moreComing: false)
+            } catch { observer.finishEnumeratingWithError(mapError(error)) }
+        }
+    }
+}
+
+final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
+    private let link: USBFileLink
+    private let domain: NSFileProviderDomain
+    required init(domain: NSFileProviderDomain) {
+        self.domain = domain
+        link = USBFileLink(port: 27425, token: USBFiles.code(domain.identifier.rawValue))
+        super.init()
+    }
+    func invalidate() { queue.async { self.link.disconnect() } }
+    func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
+                    request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
+        Listing(try decode(containerItemIdentifier), link)
+    }
+    private func stat(_ path: String) throws -> Entry {
+        if path.isEmpty { return Entry("", [:]) }
+        return Entry(path, try link.request(["op": "stat", "path": path]).0)
+    }
+    func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest,
+              completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
+        let p = Progress(totalUnitCount: 1)
+        queue.async {
+            do { let entry = try self.stat(decode(identifier)); p.completedUnitCount = 1; completionHandler(entry, nil) }
+            catch { completionHandler(nil, mapError(error)) }
+        }
+        return p
+    }
+    func fetchContents(for itemIdentifier: NSFileProviderItemIdentifier, version requestedVersion: NSFileProviderItemVersion?,
+                       request: NSFileProviderRequest, completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
+        let p = Progress(totalUnitCount: 1)
+        queue.async {
+            var partial: URL?
+            do {
+                let item = try self.stat(decode(itemIdentifier))
+                guard !item.dir, let manager = NSFileProviderManager(for: self.domain) else { throw fpError(.noSuchItem) }
+                if let requestedVersion, requestedVersion.contentVersion != item.itemVersion.contentVersion { throw fpError(.versionNoLongerAvailable) }
+                let url = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
+                partial = url
+                guard FileManager.default.createFile(atPath: url.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+                let file = try FileHandle(forWritingTo: url)
+                defer { try? file.close() }
+                p.totalUnitCount = max(1, item.length)
+                var offset: Int64 = 0
+                while offset < item.length {
+                    if p.isCancelled { throw CocoaError(.userCancelled) }
+                    let (_, chunk) = try self.link.request(["op":"read", "path":item.path, "offset":offset, "version":item.version])
+                    guard !chunk.isEmpty, offset + Int64(chunk.count) <= item.length else { throw CocoaError(.fileReadCorruptFile) }
+                    try file.write(contentsOf: chunk)
+                    offset += Int64(chunk.count)
+                    p.completedUnitCount = offset
+                }
+                try file.synchronize()
+                try file.close()
+                p.completedUnitCount = p.totalUnitCount
+                completionHandler(url, item, nil)
+            } catch {
+                if let partial { try? FileManager.default.removeItem(at: partial) }
+                completionHandler(nil, nil, mapError(error))
+            }
+        }
+        return p
+    }
+    private func upload(_ path: String, _ source: URL?, _ version: String, _ p: Progress) throws -> Entry {
+        let file = try source.map { try FileHandle(forReadingFrom: $0) }
+        defer { try? file?.close() }
+        let total = Int64(try file?.seekToEnd() ?? 0)
+        try file?.seek(toOffset: 0)
+        p.totalUnitCount = max(1, total)
+        var offset: Int64 = 0
+        repeat {
+            if p.isCancelled { throw CocoaError(.userCancelled) }
+            let chunk = try file?.read(upToCount: 1048576) ?? Data()
+            let next = offset + Int64(chunk.count)
+            guard next <= total, next > offset || total == 0 else { throw CocoaError(.fileReadCorruptFile) }
+            _ = try link.request(["op":"write","path":path,"offset":offset,"total":total,"version":version,"final":next == total], data: chunk)
+            offset = next
+            p.completedUnitCount = offset
+        } while offset < total
+        p.completedUnitCount = p.totalUnitCount
+        return try stat(path)
+    }
+    func createItem(basedOn itemTemplate: NSFileProviderItem, fields: NSFileProviderItemFields, contents url: URL?,
+                    options: NSFileProviderCreateItemOptions, request: NSFileProviderRequest,
+                    completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
+        let p = Progress(totalUnitCount: 1)
+        queue.async {
+            do {
+                let path = try join(decode(itemTemplate.parentItemIdentifier), itemTemplate.filename)
+                let item: Entry
+                if itemTemplate.contentType.conforms(to: .folder) {
+                    _ = try self.link.request(["op":"mkdir","path":path])
+                    item = try self.stat(path)
+                } else { item = try self.upload(path, url, "", p) }
+                p.completedUnitCount = p.totalUnitCount
+                completionHandler(item, [], false, nil)
+            } catch { completionHandler(nil, [], false, mapError(error)) }
+        }
+        return p
+    }
+    func modifyItem(_ item: NSFileProviderItem, baseVersion version: NSFileProviderItemVersion,
+                    changedFields: NSFileProviderItemFields, contents newContents: URL?, options: NSFileProviderModifyItemOptions,
+                    request: NSFileProviderRequest, completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
+        let p = Progress(totalUnitCount: 1)
+        queue.async {
+            do {
+                let path = try decode(item.itemIdentifier)
+                guard !changedFields.contains(.filename), !changedFields.contains(.parentItemIdentifier) else { throw CocoaError(.fileWriteNoPermission) }
+                let result: Entry
+                if changedFields.contains(.contents) {
+                    guard let newContents, let base = String(data: version.contentVersion, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
+                    result = try self.upload(path, newContents, base, p)
+                } else { result = try self.stat(path) }
+                p.completedUnitCount = p.totalUnitCount
+                completionHandler(result, [], false, nil)
+            } catch { completionHandler(nil, [], false, mapError(error)) }
+        }
+        return p
+    }
+    func deleteItem(identifier: NSFileProviderItemIdentifier, baseVersion version: NSFileProviderItemVersion,
+                    options: NSFileProviderDeleteItemOptions, request: NSFileProviderRequest,
+                    completionHandler: @escaping (Error?) -> Void) -> Progress {
+        completionHandler(CocoaError(.fileWriteNoPermission))
+        return Progress(totalUnitCount: 0)
+    }
+}

@@ -214,7 +214,7 @@ final class VirtualKeyboardOverlay: UIView {
         let travelY = max(0, area.height - min(area.height, size * CGFloat(layout.buttons[index].heightScale)))
         if travelX > 0 { layout.buttons[index].x = min(max(layout.buttons[index].x + Double(delta.x / travelX), 0), 1) }
         if travelY > 0 { layout.buttons[index].y = min(max(layout.buttons[index].y + Double(delta.y / travelY), 0), 1) }
-        layoutSubviews()
+        layoutIfNeeded()
         layout.save()
         onLayoutChanged?(layout)
     }
@@ -258,7 +258,7 @@ final class VirtualKeyboardOverlay: UIView {
         layout.buttons[index].x = travelX > 0 ? min(max(Double(originX / travelX), 0), 1) : 0
         layout.buttons[index].y = travelY > 0 ? min(max(Double(originY / travelY), 0), 1) : 0
         setNeedsLayout()
-        layoutSubviews()
+        layoutIfNeeded()
         layout.save()
         onLayoutChanged?(layout)
     }
@@ -267,7 +267,7 @@ final class VirtualKeyboardOverlay: UIView {
         guard editing else { return }
         selectedButtonID = buttonID
         setNeedsLayout()
-        layoutSubviews()
+        layoutIfNeeded()
     }
 
     private func activate(_ button: VirtualKeyboardButton) -> Bool {

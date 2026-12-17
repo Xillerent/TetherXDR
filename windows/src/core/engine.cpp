@@ -891,6 +891,13 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             telemetry_.has_client_cadence = payload.size() >= sizeof(st) + sizeof(ClientCadenceStats);
             if (telemetry_.has_client_cadence) {
                 std::memcpy(&telemetry_.client_cadence, payload.data() + sizeof(st), sizeof(ClientCadenceStats));
+                const auto& cadence = telemetry_.client_cadence;
+                if (telemetry_.connected && !transport_.IsWireless() &&
+                    wired_decode_recovery_.NeedsKeyframe(MonotonicClock::NowMicros(), telemetry_.host_fps,
+                                                         cadence.vsync_hz, cadence.decoded_fps, st.fps)) {
+                    idr_requested_.store(true);
+                    TXDR_LOG_WARN("Wired decode stalled while host was sending video; requesting fresh HEVC reference frames.");
+                }
             }
             telemetry_.has_client_decode_queue_wait = payload.size() >= sizeof(st) + sizeof(ClientCadenceStats) + sizeof(ClientDecodeQueueStats);
             telemetry_.client_decode_queue_wait_us = 0;
@@ -976,6 +983,7 @@ void TetherEngine::HandleClientDisconnected() {
     telemetry_.connected = false;
     telemetry_.status_text = "Waiting for iPad";
     telemetry_.active_transport = "None";
+    wired_decode_recovery_ = {};
     telemetry_.wired_port = 0;
     telemetry_.has_client_stats = false;
     has_client_webrtc_stats_ = false;

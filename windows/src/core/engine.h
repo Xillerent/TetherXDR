@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/config.h"
+#include "core/wired_decode_recovery.h"
 #include "vdd/vdd_manager.h"
 #include "capture/dxgi_capture.h"
 #include "encode/nvenc_encoder.h"
@@ -106,6 +107,7 @@ private:
     std::atomic<bool> host_disconnect_requested_{false};
     std::atomic<bool> reconnect_requested_{false};
     std::atomic<bool> reconfig_requested_{false};
+    WiredDecodeRecovery wired_decode_recovery_; // guarded by tel_mu_
     std::atomic<bool> idr_requested_{false};
     std::atomic<bool> suspended_or_locked_{false};
     std::atomic<bool> desktop_input_paused_{false};

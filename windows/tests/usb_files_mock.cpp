@@ -4,6 +4,12 @@
 #include <fstream>
 namespace tetherxdr {
 int testFiles(){
+    BulkWindow bulk;
+    require(bulk.update(false,false)==Chunk);
+    require(bulk.update(true,true)==Slice && bulk.update(true,true)==Slice);
+    require(bulk.update(true,true)==4*Slice);
+    require(bulk.update(true,false)==Slice && bulk.update(true,true)==Slice);
+    require(bulk.update(false,false)==Chunk);
     auto root=fs::temp_directory_path()/(L"txdr-test-"+guid());
     fs::create_directories(root/L"同步");
     struct Cleanup { fs::path path; ~Cleanup(){std::error_code e;fs::remove_all(path,e);} } cleanup{root};

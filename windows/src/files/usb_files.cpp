@@ -31,6 +31,16 @@ using namespace std::chrono_literals;
 using Bytes = std::vector<uint8_t>;
 using Str = std::wstring;
 constexpr size_t Chunk = 1048576;
+constexpr size_t Slice = 128 * 1024;
+struct BulkWindow {
+    unsigned stable = 0;
+    size_t update(bool connected, bool headroom) {
+        // React on the first congested sample, expand after three healthy samples.
+        if (!connected || !headroom) stable = 0;
+        else if (stable < 3) ++stable;
+        return !connected ? Chunk : stable == 3 ? 4 * Slice : Slice;
+    }
+};
 constexpr wchar_t ConfigKey[] = L"Software\\TetherXDR\\USBFiles";
 constexpr wchar_t Credential[] = L"TetherXDR.USBFiles.v1";
 struct Root { Str id, name; fs::path path; bool write, sync; };
@@ -343,7 +353,8 @@ struct UsbFiles::State {
     std::mutex mutex,publish;
     std::atomic<int> connected{0};
     std::atomic<uint64_t> bytes{0};
-    std::atomic<bool> streaming{false};
+    BulkWindow window; // UI thread
+    std::atomic<size_t> chunkLimit{Chunk};
     std::atomic<unsigned> epoch{0};
     Str error,previous;
     SOCKET active[2]{INVALID_SOCKET,INVALID_SOCKET};
@@ -411,14 +422,15 @@ struct UsbFiles::State {
                         Bytes body(static_cast<size_t>(count)); transfer(sock,body.data(),body.size(),false);
                         if(stop.stop_requested() || currentEpoch!=epoch.load()) break;
                         JsonObject reply;
-                        if(streaming && text(req,L"op")==L"read" &&
-                           (!req.HasKey(L"length") || integer(req,L"length")>128*1024))
-                            number(req,L"length",128*1024);
+                        auto limit=chunkLimit.load();
+                        if(text(req,L"op")==L"read" &&
+                           (!req.HasKey(L"length") || integer(req,L"length")>limit))
+                            number(req,L"length",static_cast<double>(limit));
                         try { reply=session.perform(snapshot,index!=0,req,body,epoch,currentEpoch); }
                         catch(const Issue& ex){ body.clear(); field(reply,L"error",ex.code); }
                         catch(...){ body.clear(); field(reply,L"error",L"io"); }
                         if(currentEpoch!=epoch.load()) break;
-                        number(reply,L"uploadChunk",streaming ? 128*1024 : Chunk);
+                        number(reply,L"uploadChunk",static_cast<double>(limit));
                         number(reply,L"bytes",static_cast<double>(body.size()));
                         auto out=winrt::to_string(reply.Stringify());
                         require(out.size()<=8*1024*1024);
@@ -427,13 +439,16 @@ struct UsbFiles::State {
                         // Never enqueue a whole MiB ahead of interactive video on usbmux.
                         // Pace only bulk payloads. Directory and status requests stay responsive.
                         for(size_t pos=0;pos<body.size();){
-                            const auto n=std::min<size_t>(body.size()-pos,streaming ? 128*1024 : Chunk);
+                            limit=chunkLimit.load();
+                            const auto n=std::min<size_t>(body.size()-pos,limit==Chunk ? Chunk : Slice);
                             transfer(sock,body.data()+pos,n,true);
                             pos+=n;
-                            if(streaming && n==128*1024) std::this_thread::sleep_for(index?16ms:8ms);
+                            if(limit!=Chunk && n==Slice)
+                                std::this_thread::sleep_for(limit==Slice ? (index?16ms:8ms) : 1ms);
                         }
                         {std::lock_guard guard(mutex); if(epoch.load()==currentEpoch) bytes.fetch_add(count+body.size());}
-                        if(streaming && count) std::this_thread::sleep_for(std::chrono::milliseconds(count/(index?8192:16384)));
+                        if(limit!=Chunk && count)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(count/(limit==Slice ? (index?8192:16384) : Slice)));
                     }
                 } catch(const Issue& e) {
                     if(Str(e.code)==L"auth"){std::lock_guard guard(mutex);error=L"auth";}
@@ -447,7 +462,9 @@ struct UsbFiles::State {
 };
 UsbFiles::UsbFiles():state_(std::make_unique<State>()){}
 UsbFiles::~UsbFiles()=default;
-void UsbFiles::SetStreaming(bool value){state_->streaming=value;}
+void UsbFiles::SetStreaming(bool connected, bool headroom){
+    state_->chunkLimit.store(state_->window.update(connected,headroom));
+}
 void UsbFiles::ClearCache(){
     auto& s=*state_;std::lock_guard guard(s.mutex);
     s.cancelLocked();s.bytes.store(0);s.error.clear();

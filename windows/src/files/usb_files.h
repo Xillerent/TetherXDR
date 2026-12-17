@@ -11,7 +11,7 @@ public:
     ~UsbFiles();
     void Command(HWND owner, const std::wstring& json);
     std::wstring Status(bool force = false);
-    void SetStreaming(bool value);
+    void SetStreaming(bool connected, bool headroom);
     void ClearCache();
 };
 }

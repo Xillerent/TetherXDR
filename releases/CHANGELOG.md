@@ -2,6 +2,12 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v1.0.4 正式版 · Build 73 · 2026-12-17
+
+本次合并 v1.0.0 至 v1.0.4。改进有线副屏的帧呈现、文件同步速度和空闲连接状态。支持单个文件共享、逐项同步进度、重建 Apple 文件位置及共享目录内改名。
+
+[完整更新说明](../docs/v1.0.4.md) · [下载双端安装包与校验文件](https://github.com/Xillerent/TetherXDR/releases/tag/v1.0.4)
+
 ## v1.0 正式版 · Build 68 · 2026-12-14
 
 - Windows 将新版控制面板、USB 断线恢复、画面采集等待和无线动态码率调整纳入正式版。Windows 安装包基于本地 Build 67。

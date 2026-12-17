@@ -19,7 +19,7 @@ on:
       version_tag:
         description: "Release version label (e.g. v1.0)"
         required: false
-        default: "v1.0.3"
+        default: "v1.0.4"
 
 permissions:
   contents: read
@@ -42,7 +42,9 @@ jobs:
       - name: Type check USB transport and Files extension
         working-directory: ipados
         run: |
-          xcrun --sdk iphoneos swiftc -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios18.0 -swift-version 5 -application-extension -typecheck Shared/USBFileLink.swift FileProvider/FileProviderExtension.swift
+          swiftc FileProvider/RenameIndex.swift Tests/RenameIndexTests.swift -o "$RUNNER_TEMP/rename-tests"
+          "$RUNNER_TEMP/rename-tests"
+          xcrun --sdk iphoneos swiftc -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios18.0 -swift-version 5 -application-extension -typecheck Shared/USBFileLink.swift FileProvider/RenameIndex.swift FileProvider/FileProviderExtension.swift
           xcrun --sdk iphoneos swiftc -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios18.0 -swift-version 5 -typecheck Shared/USBFileLink.swift Sources/App/USBFolderSync.swift
 
       - name: Read release metadata

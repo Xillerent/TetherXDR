@@ -560,6 +560,8 @@ struct USBFilesSettingsView: View {
                                       "Unsynced changes in Apple Files and offline copies may be lost. Save important files elsewhere first. Windows originals and SyncRoots are kept."))
                         }
                 }
+                Text(text("“TetherXDR · PC”最外层只列出共享项目。请进入读写目录后新建、粘贴或改名。", "TetherXDR · PC lists shares at the top level. Open a writable folder to create, paste or rename items."))
+                    .font(.footnote).foregroundStyle(.secondary)
                 if let token {
                     Text(token).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                     Button(text("复制配对码", "Copy Pairing Code")) {

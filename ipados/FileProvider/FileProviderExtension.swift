@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 import CryptoKit
 
 private typealias ID = NSFileProviderItemIdentifier
-private let queue = DispatchQueue(label: "com.tetherxdr.files.io", qos: .utility, attributes: .concurrent)
+private let queue = DispatchQueue(label: "com.tetherxdr.files.io", qos: .utility)
 private func fpError(_ code: NSFileProviderError.Code) -> NSError {
     NSError(domain: NSFileProviderErrorDomain, code: code.rawValue)
 }
@@ -15,13 +15,13 @@ private func mapError(_ error: Error) -> Error {
     if let e = error as? CocoaError, e.code == .fileNoSuchFile { return fpError(.noSuchItem) }
     return error
 }
-private func identifier(_ path: String) -> ID {
-    path.isEmpty ? .rootContainer : ID(rawValue: Data(path.utf8).base64EncodedString().replacingOccurrences(of: "/", with: "_"))
+private func identifier(_ path: String, _ index: RenameIndex) -> ID {
+    path.isEmpty ? .rootContainer : ID(rawValue: Data(index.identity(for: path).utf8).base64EncodedString().replacingOccurrences(of: "/", with: "_"))
 }
-private func decode(_ id: ID) throws -> String {
+private func decode(_ id: ID, _ index: RenameIndex) throws -> String {
     if id == .rootContainer || id == .workingSet { return "" }
     guard let d = Data(base64Encoded: id.rawValue.replacingOccurrences(of: "_", with: "/")),
-          let path = String(data: d, encoding: .utf8), !path.isEmpty else { throw fpError(.noSuchItem) }
+          let raw = String(data: d, encoding: .utf8), let path = index.path(for: raw), !path.isEmpty else { throw fpError(.noSuchItem) }
     return path
 }
 private func join(_ parent: String, _ name: String) throws -> String {
@@ -38,7 +38,11 @@ private final class Entry: NSObject, NSFileProviderItem {
     let version: String
     let wireVersion: String
     let timestamp: Double
-    init(_ path: String, _ info: [String: Any]) {
+    let itemIdentifier: ID
+    let parentItemIdentifier: ID
+    init(_ path: String, _ info: [String: Any], _ index: RenameIndex) {
+        itemIdentifier = identifier(path, index)
+        parentItemIdentifier = identifier(path.split(separator: "/").dropLast().joined(separator: "/"), index)
         self.path = path
         dir = info["dir"] as? Bool ?? true
         write = info["write"] as? Bool ?? false
@@ -48,30 +52,37 @@ private final class Entry: NSObject, NSFileProviderItem {
         version = info["rootID"].map { baseVersion + ":" + String(describing: $0) } ?? baseVersion
         timestamp = info["modified"] as? Double ?? 0
     }
-    var itemIdentifier: ID { identifier(path) }
-    var parentItemIdentifier: ID { identifier(path.split(separator: "/").dropLast().joined(separator: "/")) }
     var filename: String { path.isEmpty ? "TetherXDR · PC" : (path as NSString).lastPathComponent }
     var contentType: UTType { dir ? .folder : UTType(filenameExtension: (filename as NSString).pathExtension) ?? .data }
     var documentSize: NSNumber? { dir ? nil : NSNumber(value: length) }
     var contentModificationDate: Date? { timestamp == 0 ? nil : Date(timeIntervalSince1970: timestamp) }
     var capabilities: NSFileProviderItemCapabilities {
-        if dir { return write ? [.allowsReading, .allowsContentEnumerating, .allowsAddingSubItems] : [.allowsReading, .allowsContentEnumerating] }
-        return write ? [.allowsReading, .allowsWriting] : [.allowsReading] }
+        var result: NSFileProviderItemCapabilities = [.allowsReading]
+        if dir { result.insert(.allowsContentEnumerating) }
+        if write {
+            result.insert(dir ? .allowsAddingSubItems : .allowsWriting)
+            if path.contains("/") { result.insert(.allowsRenaming) }
+        }
+        return result
+    }
+    var revision: String { version + (write ? ":rw:" : ":ro:") + filename }
     var itemVersion: NSFileProviderItemVersion {
         let v = Data(version.utf8)
-        return NSFileProviderItemVersion(contentVersion: v, metadataVersion: v)
+        return NSFileProviderItemVersion(contentVersion: v, metadataVersion: Data(revision.utf8))
     }
 }
 private final class Listing: NSObject, NSFileProviderEnumerator {
     private let queue = DispatchQueue(label: "com.tetherxdr.files.listing", qos: .utility)
     let link: USBFileLink
-    let path: String
+    let container: ID
+    let index: RenameIndex
     private var previous = [ID: String]()
     private var anchor = NSFileProviderSyncAnchor(Data(UUID().uuidString.utf8))
     private let key: String
     private var timer: DispatchSourceTimer?
-    init(_ path: String, _ link: USBFileLink, key: String, container: ID, domain: NSFileProviderDomain) {
-        self.path = path
+    init(_ index: RenameIndex, _ link: USBFileLink, key: String, container: ID, domain: NSFileProviderDomain) {
+        self.container = container
+        self.index = index
         self.link = link
         self.key = key
         super.init()
@@ -96,15 +107,16 @@ private final class Listing: NSObject, NSFileProviderEnumerator {
     }
     func invalidate() { timer?.cancel(); timer = nil }
     private func entries() throws -> [Entry] {
+        let path = try decode(container, index)
         let (reply, _) = try link.request(["op": "list", "path": path])
         guard let items = reply["items"] as? [[String: Any]] else { throw CocoaError(.fileReadCorruptFile) }
-        return try items.map { Entry(try join(path, $0["name"] as? String ?? ""), $0) }
+        return try items.map { Entry(try join(path, $0["name"] as? String ?? ""), $0, index) }
     }
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
         queue.async {
             do {
                 let entries = try self.entries()
-                self.previous = Dictionary(entries.map { ($0.itemIdentifier, $0.version) }, uniquingKeysWith: { _, b in b })
+                self.previous = Dictionary(entries.map { ($0.itemIdentifier, $0.revision) }, uniquingKeysWith: { _, b in b })
                 self.persist()
                 observer.didEnumerate(entries)
                 observer.finishEnumerating(upTo: nil)
@@ -119,9 +131,9 @@ private final class Listing: NSObject, NSFileProviderEnumerator {
             guard syncAnchor == self.anchor else { observer.finishEnumeratingWithError(fpError(.syncAnchorExpired)); return }
             do {
                 let all = try self.entries()
-                let latest = Dictionary(all.map { ($0.itemIdentifier, $0.version) }, uniquingKeysWith: { _, b in b })
+                let latest = Dictionary(all.map { ($0.itemIdentifier, $0.revision) }, uniquingKeysWith: { _, b in b })
                 observer.didDeleteItems(withIdentifiers: self.previous.keys.filter { latest[$0] == nil })
-                observer.didUpdate(all.filter { self.previous[$0.itemIdentifier] != $0.version })
+                observer.didUpdate(all.filter { self.previous[$0.itemIdentifier] != $0.revision })
                 self.previous = latest
                 self.anchor = NSFileProviderSyncAnchor(Data(UUID().uuidString.utf8))
                 self.persist()
@@ -134,8 +146,10 @@ private final class Listing: NSObject, NSFileProviderEnumerator {
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     private let link: USBFileLink
     private let domain: NSFileProviderDomain
+    private let index: RenameIndex
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
+        index = RenameIndex(domain.identifier.rawValue)
         link = USBFileLink(port: 27425, token: USBFiles.code(domain.identifier.rawValue))
         super.init()
     }
@@ -144,17 +158,17 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
         let token = domain.identifier.rawValue + "/" + containerItemIdentifier.rawValue
         let key = "listing." + Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString()
-        return Listing(try decode(containerItemIdentifier), link, key: key, container: containerItemIdentifier, domain: domain)
+        return Listing(index, link, key: key, container: containerItemIdentifier, domain: domain)
     }
     private func stat(_ path: String) throws -> Entry {
-        if path.isEmpty { return Entry("", [:]) }
-        return Entry(path, try link.request(["op": "stat", "path": path]).0)
+        if path.isEmpty { return Entry("", [:], index) }
+        return Entry(path, try link.request(["op": "stat", "path": path]).0, index)
     }
     func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest,
               completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
         let p = Progress(totalUnitCount: 1)
         queue.async {
-            do { let entry = try self.stat(decode(identifier)); p.completedUnitCount = 1; completionHandler(entry, nil) }
+            do { let entry = try self.stat(decode(identifier, self.index)); p.completedUnitCount = 1; completionHandler(entry, nil) }
             catch { completionHandler(nil, mapError(error)) }
         }
         return p
@@ -165,7 +179,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         queue.async {
             var partial: URL?
             do {
-                let item = try self.stat(decode(itemIdentifier))
+                let item = try self.stat(decode(itemIdentifier, self.index))
                 guard !item.dir, let manager = NSFileProviderManager(for: self.domain) else { throw fpError(.noSuchItem) }
                 if let requestedVersion, requestedVersion.contentVersion != item.itemVersion.contentVersion { throw CocoaError(.fileReadUnknown) }
                 let url = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
@@ -219,7 +233,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         let p = Progress(totalUnitCount: 1)
         queue.async {
             do {
-                let path = try join(decode(itemTemplate.parentItemIdentifier), itemTemplate.filename)
+                let path = try join(decode(itemTemplate.parentItemIdentifier, self.index), itemTemplate.filename)
                 let item: Entry
                 if itemTemplate.contentType?.conforms(to: .folder) == true {
                     _ = try self.link.request(["op":"mkdir","path":path])
@@ -237,15 +251,27 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         let p = Progress(totalUnitCount: 1)
         queue.async {
             do {
-                let path = try decode(item.itemIdentifier)
-                guard !changedFields.contains(.filename), !changedFields.contains(.parentItemIdentifier) else { throw CocoaError(.fileWriteNoPermission) }
-                let result: Entry
+                let path = try decode(item.itemIdentifier, self.index)
+                let initial = try self.stat(path)
+                guard !changedFields.contains(.parentItemIdentifier) || item.parentItemIdentifier == initial.parentItemIdentifier
+                else { throw CocoaError(.fileWriteNoPermission) }
+                var result = initial
+                if changedFields.contains(.filename) || changedFields.contains(.contents) {
+                    guard initial.write else { throw CocoaError(.fileWriteNoPermission) }
+                    guard version.contentVersion == initial.itemVersion.contentVersion else { throw CocoaError(.fileWriteFileExists) }
+                }
+                if changedFields.contains(.filename), item.filename != initial.filename {
+                    guard let slash = path.lastIndex(of: "/") else { throw CocoaError(.fileWriteNoPermission) }
+                    let destination = try join(String(path[..<slash]), item.filename)
+                    let (info, _) = try self.link.request(["op": "rename", "path": path,
+                                                          "name": item.filename, "version": initial.wireVersion])
+                    self.index.renamed(path, to: destination)
+                    result = Entry(destination, info, self.index)
+                }
                 if changedFields.contains(.contents) {
-                    guard let newContents, let base = String(data: version.contentVersion, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
-                    let original = try self.stat(path)
-                    guard original.version == base, !original.dir, original.write else { throw CocoaError(.fileWriteFileExists) }
-                    result = try self.upload(path, newContents, original.wireVersion, p)
-                } else { result = try self.stat(path) }
+                    guard let newContents, !result.dir else { throw CocoaError(.fileReadCorruptFile) }
+                    result = try self.upload(result.path, newContents, result.wireVersion, p)
+                }
                 p.completedUnitCount = p.totalUnitCount
                 completionHandler(result, [], false, nil)
             } catch { completionHandler(nil, [], false, mapError(error)) }

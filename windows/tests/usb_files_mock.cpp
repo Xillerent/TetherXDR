@@ -4,12 +4,6 @@
 #include <fstream>
 namespace tetherxdr {
 int testFiles(){
-    BulkWindow bulk;
-    require(bulk.update(false,false)==Chunk);
-    require(bulk.update(true,true)==Slice && bulk.update(true,true)==Slice);
-    require(bulk.update(true,true)==4*Slice);
-    require(bulk.update(true,false)==Slice && bulk.update(true,true)==Slice);
-    require(bulk.update(false,false)==Chunk);
     auto root=fs::temp_directory_path()/(L"txdr-test-"+guid());
     fs::create_directories(root/L"同步");
     struct Cleanup { fs::path path; ~Cleanup(){std::error_code e;fs::remove_all(path,e);} } cleanup{root};
@@ -24,12 +18,33 @@ int testFiles(){
     auto reject=[&](Str op,Str path,Str error,Str version=L""){
         Bytes b;try{run(op,path,b,version,0,0,true);}catch(const Issue& e){return error==e.code;}return false;
     };
+    JsonObject report;
+    field(report,L"rootID",L"1"); field(report,L"phase",L"syncing"); field(report,L"current",L"scene.blend");
+    number(report,L"done",42); number(report,L"total",42);
+    number(report,L"filesDone",0); number(report,L"filesTotal",1);
+    require(text(validatedProgress(cfg,report,1,0),L"phase")==L"syncing");
+    auto invalidProgress=[&](int channel){
+        try { validatedProgress(cfg,report,channel,0); } catch(const Issue&) { return true; }
+        return false;
+    };
+    require(invalidProgress(0));
+    field(report,L"phase",L"complete"); require(invalidProgress(1));
+    field(report,L"current",L""); require(invalidProgress(1));
+    number(report,L"filesDone",1);
+    require(text(validatedProgress(cfg,report,1,0),L"phase")==L"complete");
+    field(report,L"rootID",L"2"); require(invalidProgress(1));
+    field(report,L"rootID",L"removed"); require(invalidProgress(1));
+    field(report,L"rootID",L"1"); number(report,L"done",41); require(invalidProgress(1));
+    field(report,L"phase",L"error");
+    require(text(validatedProgress(cfg,report,1,0),L"phase")==L"error");
+    number(report,L"done",43); require(invalidProgress(1));
     Bytes b;
     auto roots=run(L"list",L"",b).GetNamedArray(L"items");
     require(roots.Size()==2 && text(roots.GetObjectAt(0),L"rootID")==L"1");
     JsonObject list;
     field(list,L"op",L"list"); field(list,L"path",L"");
-    require(ex.perform(Config{},true,list,b,epoch,0).GetNamedArray(L"items").Size()==0);
+    auto emptyList=ex.perform(Config{},true,list,b,epoch,0);
+    require(emptyList.GetNamedBoolean(L"progressV1") && emptyList.GetNamedArray(L"items").Size()==0);
     fs::create_directories(root/L"second");
     cfg.roots.push_back({L"3",L"Second",root/L"second",true,true});
     auto syncRoots=ex.perform(cfg,true,list,b,epoch,0).GetNamedArray(L"items");

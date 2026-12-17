@@ -1,4 +1,4 @@
-#include "ui/webview_window.h"
+﻿#include "ui/webview_window.h"
 #include "core/webrtc_settings_store.h"
 #include "core/logger.h"
 
@@ -591,11 +591,6 @@ static double FiniteTelemetry(double value) {
 void WebViewWindow::PushTelemetryToUi() {
     if (!webview_) return;
     auto t = engine_.GetTelemetry();
-    // Measured latency and presentation matter even on a SuperSpeed port.
-    const bool headroom = t.has_client_stats && t.negotiated_rate_mbps >= 5000 &&
-        t.rtt_us > 0 && t.rtt_us < 8000 && t.bitrate_mbps < 120 &&
-        (t.host_fps < 20 || t.fps >= 0.90f * t.host_fps);
-    files_.SetStreaming(t.connected, headroom);
     auto status = files_.Status();
     if (!status.empty()) webview_->PostWebMessageAsJson(status.c_str());
     auto logs = Logger::Instance().GetRecentLines(35);

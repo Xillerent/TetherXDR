@@ -15,6 +15,11 @@ int testFiles(){
         number(req,L"offset",offset);number(req,L"total",total);flag(req,L"final",final);
         return ex.perform(cfg,false,req,data,epoch,0);
     };
+    auto rename=[&](Str path,Str name,Str ver){
+        JsonObject req; field(req,L"op",L"rename"); field(req,L"path",path);
+        field(req,L"name",name); field(req,L"version",ver);
+        Bytes none; return ex.perform(cfg,false,req,none,epoch,0);
+    };
     auto reject=[&](Str op,Str path,Str error,Str version=L""){
         Bytes b;try{run(op,path,b,version,0,0,true);}catch(const Issue& e){return error==e.code;}return false;
     };
@@ -95,6 +100,33 @@ int testFiles(){
     require(reject(L"write",L"Read/test",L"readonly"));
     require(reject(L"read",L"Alien",L"missing"));
     run(L"mkdir",L"Sync/模型",b);
+    // Rename regression coverage uses only this test's temporary shared root.
+    run(L"mkdir",L"Sync/改名前",b);
+    auto dirBefore=run(L"stat",L"Sync/改名前",b);
+    auto dirAfter=rename(L"Sync/改名前",L"改名后",text(dirBefore,L"version"));
+    require(text(dirAfter,L"name")==L"改名后" && fs::is_directory(root/L"同步/改名后"));
+    { std::ofstream out(root/L"同步/改名后/文件.txt",std::ios::binary); out<<"rename"; }
+    auto childBefore=run(L"stat",L"Sync/改名后/文件.txt",b);
+    auto childAfter=rename(L"Sync/改名后/文件.txt",L"新文件.txt",text(childBefore,L"version"));
+    require(text(childAfter,L"name")==L"新文件.txt" && fs::exists(root/L"同步/改名后/新文件.txt") && !fs::exists(root/L"同步/改名后/文件.txt"));
+    auto denyRename=[&](Str from,Str to,Str rev,Str expected) {
+        try { rename(from,to,rev); } catch(const Issue& issue) { return Str(issue.code)==expected; }
+        return false;
+    };
+    const Str renamed=L"Sync/改名后/新文件.txt", rev=text(childAfter,L"version");
+    require(denyRename(renamed,L"../越界",rev,L"invalid"));
+    require(denyRename(renamed,L"sub\\file",rev,L"invalid"));
+    require(denyRename(renamed,L"CON.txt",rev,L"invalid"));
+    require(denyRename(renamed,L"过期.txt",L"stale",L"conflict"));
+    require(denyRename(L"Read/同步",L"禁止",rev,L"readonly"));
+    require(denyRename(L"Sync",L"禁止",rev,L"readonly"));
+    { std::ofstream out(root/L"同步/改名后/占用.txt"); out<<"keep"; }
+    require(denyRename(renamed,L"占用.txt",rev,L"conflict"));
+    require(fs::file_size(root/L"同步/改名后/新文件.txt")==6);
+    cfg.roots.push_back({L"5",L"Exact",root/L"同步/改名后/新文件.txt",true,false,true});
+    require(denyRename(L"Exact",L"禁止",rev,L"readonly"));
+    cfg.roots.pop_back();
+    require(fs::exists(root/L"同步/改名后/新文件.txt") && fs::file_size(root/L"同步/改名后/占用.txt")==4);
     Str file=L"Sync/模型/scene.blend";
     b={1,2,3};run(L"write",file,b,L"",0,5,false);
     require(!fs::exists(root/L"同步/模型/scene.blend"));
@@ -117,7 +149,7 @@ int testFiles(){
     Digest empty{};auto d=proof("0123456789ABCDEF",1,empty,empty);
     require(d!=proof("0123456789ABCDEF",2,empty,empty));
     require(d!=proof("0123456789ABCDE0",1,empty,empty));
-    std::cout<<"USB Files: scoped paths, auth, read/write, atomic publication and conflicts passed\n";
+    std::cout<<"USB Files: scoped paths, auth, read/write, atomic publication, rename boundaries and conflicts passed\n";
     return 0;
 }
 }

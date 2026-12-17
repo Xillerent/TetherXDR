@@ -221,6 +221,26 @@ struct Exchange {
             bytes.resize(n); return reply;
         }
         require(t.root.write,L"readonly");
+        if(op==L"rename"){
+            // Rename only a child in its current parent, never a grant, sibling
+            // outside the grant, hidden staging upload, or replacement target.
+            const auto name=text(request,L"name"), base=text(request,L"version");
+            require(!sync && !t.top && !t.root.file,L"readonly");
+            require(valid(name) && !base.empty(),L"invalid");
+            std::lock_guard guard(publish);
+            require(generation==epoch.load(),L"offline");
+            auto source=resolve(cfg,path,false,false);
+            const auto destination=source.path.parent_path()/name;
+            WIN32_FILE_ATTRIBUTE_DATA attrs{};
+            require(GetFileAttributesExW(source.path.c_str(),GetFileExInfoStandard,&attrs),L"missing");
+            require(!(attrs.dwFileAttributes&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM|FILE_ATTRIBUTE_REPARSE_POINT)),L"readonly");
+            require(version(attrs)==base,L"conflict");
+            if(source.path.filename().wstring()!=name) {
+                // MoveFileEx without REPLACE_EXISTING fails atomically on collision.
+                require(MoveFileExW(source.path.c_str(),destination.c_str(),MOVEFILE_WRITE_THROUGH),L"conflict");
+            }
+            return describe(destination,source.root,false);
+        }
         if(op==L"mkdir"){
             require(CreateDirectoryW(file.c_str(),nullptr),L"conflict");
             return describe(file,t.root,false);

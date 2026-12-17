@@ -461,12 +461,12 @@ struct USBFilesSettingsView: View {
                             token = USBFiles.token
                             preservedPath = UserDefaults.standard.string(forKey: "USBPreservedFilesPath")
                             if let error { notice = error.localizedDescription }
-                            else { notice = enabled ? text("文件位置已启用", "Files location enabled") : text("文件位置已停用，已下载数据保留", "Location disabled; downloaded data preserved") }
+                            else { notice = enabled ? text("文件位置已启用", "Files location enabled") : text("已停用，保留未同步的本地更改", "Location disabled; unsynced changes kept") }
                             sync.settingsChanged()
                         }
                     }))
                 .disabled(registering)
-                Text(text("系统“文件”负责位置显示。", "Apple Files manages location visibility.")).font(.footnote)
+                Text(text("系统“文件”负责位置显示。停用会移除离线副本，保留未同步的更改。", "Visibility is managed by Files. Disabling removes offline copies and keeps unsynced changes.")).font(.footnote)
                 if let preservedPath {
                     Text(text("停用时保留的数据", "Data preserved on removal")).font(.footnote)
                     Text(preservedPath).font(.caption).textSelection(.enabled)

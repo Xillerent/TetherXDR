@@ -55,7 +55,7 @@ enum USBFiles {
                                                   displayName: "TetherXDR · PC")
                 NSFileProviderManager.add(domain, completionHandler: finish)
             } else if let existing {
-                NSFileProviderManager.remove(existing, mode: .preserveDownloadedUserData) { url, error in
+                NSFileProviderManager.remove(existing, mode: .preserveDirtyUserData) { url, error in
                     if let url { UserDefaults.standard.set(url.path, forKey: "USBPreservedFilesPath") }
                     finish(error)
                 }

@@ -117,9 +117,7 @@ Str version(const WIN32_FILE_ATTRIBUTE_DATA& info) {
     length.HighPart=info.nFileSizeHigh; length.LowPart=info.nFileSizeLow;
     return std::to_wstring(stamp.QuadPart)+L"-"+std::to_wstring(length.QuadPart);
 }
-JsonObject describe(const fs::path& p,const Root& root,bool top) {
-    WIN32_FILE_ATTRIBUTE_DATA a{};
-    require(GetFileAttributesExW(p.c_str(),GetFileExInfoStandard,&a),L"missing");
+JsonObject describeData(const fs::path& p,const Root& root,bool top,const WIN32_FILE_ATTRIBUTE_DATA& a) {
     require(!(a.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT),L"readonly");
     JsonObject item;
     field(item,L"name",top?root.name:p.filename().wstring());
@@ -127,9 +125,15 @@ JsonObject describe(const fs::path& p,const Root& root,bool top) {
     flag(item,L"dir",a.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY);
     flag(item,L"write",root.write);
     flag(item,L"sync",top&&root.sync);
+    if(top) field(item,L"rootID",root.id);
     number(item,L"size",a.nFileSizeHigh*4294967296.0+a.nFileSizeLow);
     number(item,L"modified",(a.ftLastWriteTime.dwHighDateTime*4294967296.0+a.ftLastWriteTime.dwLowDateTime)/1e7-11644473600.);
     return item;
+}
+JsonObject describe(const fs::path& p,const Root& root,bool top) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    require(GetFileAttributesExW(p.c_str(),GetFileExInfoStandard,&a),L"missing");
+    return describeData(p,root,top,a);
 }
 Str current(const fs::path& path) {
     WIN32_FILE_ATTRIBUTE_DATA a{};
@@ -156,7 +160,7 @@ struct Exchange {
     Upload upload;
     std::mutex& publish;
     explicit Exchange(std::mutex& m):publish(m){}
-    JsonObject perform(const Config& cfg,bool sync,const JsonObject& request,Bytes& bytes) {
+    JsonObject perform(const Config& cfg,bool sync,const JsonObject& request,Bytes& bytes,const std::atomic<unsigned>& epoch,unsigned generation) {
         auto op=text(request,L"op"), path=text(request,L"path");
         JsonObject reply;
         if(op!=L"write") require(bytes.empty(),L"invalid");
@@ -168,14 +172,19 @@ struct Exchange {
                 }
             } else {
                 auto t=resolve(cfg,path,sync,false);
-                for(auto& child:fs::directory_iterator(t.path,fs::directory_options::skip_permission_denied)){
-                    auto leaf=child.path().filename().wstring();
+                WIN32_FIND_DATAW data{};
+                HANDLE search=FindFirstFileExW((t.path/L"*").c_str(),FindExInfoBasic,&data,FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH);
+                if(search==INVALID_HANDLE_VALUE){require(GetLastError()==ERROR_FILE_NOT_FOUND,L"missing");}
+                struct SearchClose { HANDLE h; ~SearchClose(){if(h!=INVALID_HANDLE_VALUE) FindClose(h);} } close{search};
+                if(search!=INVALID_HANDLE_VALUE) do {
+                    require(epoch.load()==generation,L"offline");
+                    Str leaf=data.cFileName;
                     if(!valid(leaf)) continue;
-                    auto a=GetFileAttributesW(child.path().c_str());
-                    if(a==INVALID_FILE_ATTRIBUTES || (a&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_SYSTEM))) continue;
+                    if(data.dwFileAttributes&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_SYSTEM)) continue;
                     require(items.Size()<16000,L"io");
-                    try { items.Append(describe(child.path(),t.root,false)); } catch(const Issue&) {}
-                }
+                    WIN32_FILE_ATTRIBUTE_DATA a{data.dwFileAttributes,data.ftCreationTime,data.ftLastAccessTime,data.ftLastWriteTime,data.nFileSizeHigh,data.nFileSizeLow};
+                    items.Append(describeData(t.path/leaf,t.root,false,a));
+                } while(FindNextFileW(search,&data));
             }
             reply.Insert(L"items",items); return reply;
         }
@@ -191,7 +200,9 @@ struct Exchange {
             require(current(file)==text(request,L"version"),L"conflict");
             LARGE_INTEGER at{}; at.QuadPart=pos;
             require(SetFilePointerEx(h.value,at,nullptr,FILE_BEGIN));
-            bytes.resize(Chunk); DWORD n=0;
+            auto length=request.HasKey(L"length") ? integer(request,L"length") : Chunk;
+            require(length>0 && length<=Chunk,L"invalid");
+            bytes.resize(static_cast<size_t>(length)); DWORD n=0;
             require(ReadFile(h.value,bytes.data(),static_cast<DWORD>(bytes.size()),&n,nullptr));
             bytes.resize(n); return reply;
         }
@@ -327,8 +338,8 @@ struct NetSocket {
 } // namespace
 
 struct UsbFiles::State {
-    Config cfg=loadConfig();
-    bool paired=!Secret().value.empty();
+    Config cfg;
+    bool paired=false;
     std::mutex mutex,publish;
     std::atomic<int> connected{0};
     std::atomic<uint64_t> bytes{0};
@@ -337,7 +348,16 @@ struct UsbFiles::State {
     Str error,previous;
     SOCKET active[2]{INVALID_SOCKET,INVALID_SOCKET};
     std::jthread workers[2];
+    const bool preview = std::wstring(GetCommandLineW()).ends_with(L" --verify-files-ui");
     State() {
+        if(preview) {
+            paired=true;
+            cfg.enabled=false;
+            bytes=2782182833ULL;
+            return;
+        }
+        cfg=loadConfig();
+        paired=!Secret().value.empty();
         for(int i=0;i<2;i++) workers[i]=std::jthread([this,i](std::stop_token stop){
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             try { serve(stop,i); } catch(...) { std::lock_guard lock(mutex); error=L"io"; }
@@ -362,8 +382,8 @@ struct UsbFiles::State {
             Config snapshot; unsigned currentEpoch;
             {
                 std::lock_guard guard(mutex);
-                if(!cfg.enabled || !paired || cfg.roots.empty()) continue;
-                if(index && std::none_of(cfg.roots.begin(),cfg.roots.end(),[](auto& r){return r.sync;})) continue;
+                if(!cfg.enabled || !paired) continue;
+                // Empty root lists must also reach the iPad after the last share is removed.
                 snapshot=cfg; currentEpoch=epoch.load(); lastEpoch=currentEpoch;
             }
             for(const auto& device:UsbMuxClient::ListUsbDevices()){
@@ -391,23 +411,35 @@ struct UsbFiles::State {
                         Bytes body(static_cast<size_t>(count)); transfer(sock,body.data(),body.size(),false);
                         if(stop.stop_requested() || currentEpoch!=epoch.load()) break;
                         JsonObject reply;
-                        try { reply=session.perform(snapshot,index!=0,req,body); }
+                        if(streaming && text(req,L"op")==L"read" &&
+                           (!req.HasKey(L"length") || integer(req,L"length")>128*1024))
+                            number(req,L"length",128*1024);
+                        try { reply=session.perform(snapshot,index!=0,req,body,epoch,currentEpoch); }
                         catch(const Issue& ex){ body.clear(); field(reply,L"error",ex.code); }
                         catch(...){ body.clear(); field(reply,L"error",L"io"); }
                         if(currentEpoch!=epoch.load()) break;
+                        number(reply,L"uploadChunk",streaming ? 128*1024 : Chunk);
                         number(reply,L"bytes",static_cast<double>(body.size()));
                         auto out=winrt::to_string(reply.Stringify());
                         require(out.size()<=8*1024*1024);
                         size=htonl(static_cast<uint32_t>(out.size()));
                         transfer(sock,&size,4,true); transfer(sock,out.data(),out.size(),true);
-                        transfer(sock,body.data(),body.size(),true);
-                        bytes.fetch_add(count+body.size());
-                        if(streaming && (count||!body.empty())) std::this_thread::sleep_for(index?15ms:6ms);
+                        // Never enqueue a whole MiB ahead of interactive video on usbmux.
+                        // Pace only bulk payloads. Directory and status requests stay responsive.
+                        for(size_t pos=0;pos<body.size();){
+                            const auto n=std::min<size_t>(body.size()-pos,streaming ? 128*1024 : Chunk);
+                            transfer(sock,body.data()+pos,n,true);
+                            pos+=n;
+                            if(streaming && n==128*1024) std::this_thread::sleep_for(index?16ms:8ms);
+                        }
+                        {std::lock_guard guard(mutex); if(epoch.load()==currentEpoch) bytes.fetch_add(count+body.size());}
+                        if(streaming && count) std::this_thread::sleep_for(std::chrono::milliseconds(count/(index?8192:16384)));
                     }
                 } catch(const Issue& e) {
                     if(Str(e.code)==L"auth"){std::lock_guard guard(mutex);error=L"auth";}
                 } catch(...){ std::lock_guard guard(mutex); error=L"io"; }
                 if(authorized) --connected;
+                session.upload.clear();
                 {std::lock_guard guard(mutex);active[index]=INVALID_SOCKET;}
             }
         }
@@ -416,11 +448,17 @@ struct UsbFiles::State {
 UsbFiles::UsbFiles():state_(std::make_unique<State>()){}
 UsbFiles::~UsbFiles()=default;
 void UsbFiles::SetStreaming(bool value){state_->streaming=value;}
+void UsbFiles::ClearCache(){
+    auto& s=*state_;std::lock_guard guard(s.mutex);
+    s.cancelLocked();s.bytes.store(0);s.error.clear();
+}
 void UsbFiles::Command(HWND owner,const Str& json){
     auto& s=*state_;
     try{
         auto req=JsonObject::Parse(json); auto cmd=text(req,L"cmd");
         if(cmd==L"files_status") return;
+        if(s.preview && cmd!=L"files_clear") return;
+        if(cmd==L"files_clear"){ ClearCache(); return; }
         fs::path chosen;
         if(cmd==L"files_add"){ chosen=selectFolder(owner); if(chosen.empty()) return; }
         std::lock_guard guard(s.mutex);
@@ -439,11 +477,13 @@ void UsbFiles::Command(HWND owner,const Str& json){
             Str name=chosen.filename().wstring(); if(name.empty()) name=chosen.root_name().wstring().substr(0,1);
             require(valid(name) && cfg.roots.size()<64,L"folder");
             for(auto& r:cfg.roots){
-                require(!eq(r.name,name) && !eq(r.path.wstring(),chosen.wstring()) && !(sync&&r.sync),L"folder");
+                require(!eq(r.name,name) && !eq(r.path.wstring(),chosen.wstring()),L"folder");
             }
             cfg.roots.push_back({guid(),name,chosen,write,sync});
         }else return;
-        saveConfig(cfg); s.cfg=std::move(cfg);s.cancelLocked();s.error.clear();
+        saveConfig(cfg); s.cfg=std::move(cfg);s.cancelLocked();
+        if(!s.cfg.enabled) s.bytes.store(0);
+        s.error.clear();
     }catch(const Issue& e){ std::lock_guard guard(s.mutex); s.error=e.code; }
     catch(...){ std::lock_guard guard(s.mutex); s.error=L"io"; }
 }
@@ -452,6 +492,7 @@ Str UsbFiles::Status(bool force){
     auto o=encodeConfig(s.cfg);
     field(o,L"event",L"files");flag(o,L"paired",s.paired);flag(o,L"connected",s.connected>0);
     number(o,L"bytes",static_cast<double>(s.bytes.load()));field(o,L"error",s.error);
+    number(o,L"revision",static_cast<double>(s.epoch.load()));
     Str json=o.Stringify().c_str();
     if(!force && s.previous==json) return {};
     return s.previous=json;

@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 import CryptoKit
 
 private typealias ID = NSFileProviderItemIdentifier
-private let queue = DispatchQueue(label: "com.tetherxdr.files.serial", qos: .userInitiated)
+private let queue = DispatchQueue(label: "com.tetherxdr.files.io", qos: .utility, attributes: .concurrent)
 private func fpError(_ code: NSFileProviderError.Code) -> NSError {
     NSError(domain: NSFileProviderErrorDomain, code: code.rawValue)
 }
@@ -42,7 +42,8 @@ private final class Entry: NSObject, NSFileProviderItem {
         dir = info["dir"] as? Bool ?? true
         write = info["write"] as? Bool ?? false
         length = (info["size"] as? NSNumber)?.int64Value ?? 0
-        version = info["version"] as? String ?? "1"
+        let baseVersion = info["version"] as? String ?? "1"
+        version = info["rootID"].map { baseVersion + ":" + String(describing: $0) } ?? baseVersion
         timestamp = info["modified"] as? Double ?? 0
     }
     var itemIdentifier: ID { identifier(path) }
@@ -60,12 +61,14 @@ private final class Entry: NSObject, NSFileProviderItem {
     }
 }
 private final class Listing: NSObject, NSFileProviderEnumerator {
+    private let queue = DispatchQueue(label: "com.tetherxdr.files.listing", qos: .utility)
     let link: USBFileLink
     let path: String
     private var previous = [ID: String]()
     private var anchor = NSFileProviderSyncAnchor(Data(UUID().uuidString.utf8))
     private let key: String
-    init(_ path: String, _ link: USBFileLink, key: String) {
+    private var timer: DispatchSourceTimer?
+    init(_ path: String, _ link: USBFileLink, key: String, container: ID, domain: NSFileProviderDomain) {
         self.path = path
         self.link = link
         self.key = key
@@ -75,12 +78,21 @@ private final class Listing: NSObject, NSFileProviderEnumerator {
             anchor = NSFileProviderSyncAnchor(saved)
             previous = Dictionary(uniqueKeysWithValues: values.map { (ID(rawValue: $0.key), $0.value) })
         }
+        if container != .workingSet,
+           let manager = NSFileProviderManager(for: domain) {
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + 3, repeating: 3, leeway: .seconds(1))
+            timer.setEventHandler { manager.signalEnumerator(for: container) { _ in } }
+            self.timer = timer
+            timer.resume()
+        }
     }
+    deinit { timer?.cancel() }
     private func persist() {
         let values = Dictionary(uniqueKeysWithValues: previous.map { ($0.key.rawValue, $0.value) })
         UserDefaults.standard.set(["anchor":anchor.rawValue, "versions":values] as [String:Any], forKey: key)
     }
-    func invalidate() {}
+    func invalidate() { timer?.cancel(); timer = nil }
     private func entries() throws -> [Entry] {
         let (reply, _) = try link.request(["op": "list", "path": path])
         guard let items = reply["items"] as? [[String: Any]] else { throw CocoaError(.fileReadCorruptFile) }
@@ -125,12 +137,12 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         link = USBFileLink(port: 27425, token: USBFiles.code(domain.identifier.rawValue))
         super.init()
     }
-    func invalidate() { queue.async { self.link.disconnect() } }
+    func invalidate() { link.cancel(); queue.async { self.link.disconnect() } }
     func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
                     request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
         let token = domain.identifier.rawValue + "/" + containerItemIdentifier.rawValue
         let key = "listing." + Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString()
-        return Listing(try decode(containerItemIdentifier), link, key: key)
+        return Listing(try decode(containerItemIdentifier), link, key: key, container: containerItemIdentifier, domain: domain)
     }
     private func stat(_ path: String) throws -> Entry {
         if path.isEmpty { return Entry("", [:]) }
@@ -163,7 +175,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 var offset: Int64 = 0
                 while offset < item.length {
                     if p.isCancelled { throw CocoaError(.userCancelled) }
-                    let (_, chunk) = try self.link.request(["op":"read", "path":item.path, "offset":offset, "version":item.version])
+                    let (_, chunk) = try self.link.request(["op":"read", "path":item.path, "offset":offset, "version":item.version, "length":1048576])
                     guard !chunk.isEmpty, offset + Int64(chunk.count) <= item.length else { throw CocoaError(.fileReadCorruptFile) }
                     try file.write(contentsOf: chunk)
                     offset += Int64(chunk.count)
@@ -189,7 +201,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         var offset: Int64 = 0
         repeat {
             if p.isCancelled { throw CocoaError(.userCancelled) }
-            let chunk = try file?.read(upToCount: 1048576) ?? Data()
+            let chunk = try file?.read(upToCount: link.uploadChunk) ?? Data()
             let next = offset + Int64(chunk.count)
             guard next <= total, next > offset || total == 0 else { throw CocoaError(.fileReadCorruptFile) }
             _ = try link.request(["op":"write","path":path,"offset":offset,"total":total,"version":version,"final":next == total], data: chunk)

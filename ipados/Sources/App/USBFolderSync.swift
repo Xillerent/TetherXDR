@@ -11,9 +11,36 @@ final class USBFolderSync: ObservableObject {
     private let lock = NSLock()
     private var active = false
     private var epoch: UInt64 = 0
-    private var link: USBFileLink? // queue-owned
+    private var link: USBFileLink? // queue-owned, access under lock when cancelling
+    private var seenRoots: Set<String> = []
     private var scheduled = false // queue-owned
     private let fm = FileManager.default
+    private struct CachedHash {
+        let size: Int
+        let modified: Date
+        let hash: String
+    }
+    private var hashes: [String: CachedHash] = [:] // queue-owned
+    private func localHash(_ url: URL) throws -> String {
+        let values = try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+        if let size = values.fileSize, let modified = values.contentModificationDate {
+            if let cached = hashes[url.path], cached.size == size, cached.modified == modified { return cached.hash }
+            let digest = try hash(url)
+            let after = try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            guard after.fileSize == size, after.contentModificationDate == modified else { throw Failure.changed }
+            if hashes.count > 100_000 { hashes.removeAll() }
+            hashes[url.path] = CachedHash(size: size, modified: modified, hash: digest)
+            return digest
+        }
+        return try hash(url)
+    }
+    private func clearLink() {
+        lock.lock()
+        let old = link
+        link = nil
+        lock.unlock()
+        old?.disconnect()
+    }
     private struct Stamp: Codable {
         var hash: String
         var version: String
@@ -24,6 +51,7 @@ final class USBFolderSync: ObservableObject {
         var version: String
         var writable: Bool
         var sync: Bool
+        var rootID: String
     }
     private enum Failure: LocalizedError {
         case invalid, stopped, changed, noRoot, unsafeLink, typeConflict, baseline
@@ -39,14 +67,15 @@ final class USBFolderSync: ObservableObject {
     }
 
     func setForeground(_ value: Bool) {
+        USBFiles.setRefreshing(value)
         lock.lock()
         active = value
         epoch &+= 1
+        link?.cancel()
         lock.unlock()
         queue.async { [weak self] in
             guard let self else { return }
-            self.link?.disconnect()
-            self.link = nil
+            self.clearLink()
             self.scheduled = false
             if value { self.schedule() }
         }
@@ -55,11 +84,11 @@ final class USBFolderSync: ObservableObject {
     func settingsChanged() {
         lock.lock()
         epoch &+= 1
+        link?.cancel()
         lock.unlock()
         queue.async { [weak self] in
             guard let self else { return }
-            self.link?.disconnect()
-            self.link = nil
+            self.clearLink()
             self.scheduled = false
             self.schedule()
         }
@@ -84,15 +113,14 @@ final class USBFolderSync: ObservableObject {
         scheduled = true
         queue.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self else { return }
-            self.scheduled = false
             guard self.current() == generation else { return }
+            self.scheduled = false
             do {
                 try self.sync(generation)
                 self.publish("同步完成 / Sync complete")
             } catch Failure.stopped {
             } catch {
-                self.link?.disconnect()
-                self.link = nil
+                self.clearLink()
                 self.publish(error.localizedDescription + " · 重试 / Retrying")
             }
             if self.current() == generation { self.scheduleLater(generation) }
@@ -101,10 +129,11 @@ final class USBFolderSync: ObservableObject {
 
     private func scheduleLater(_ generation: UInt64) {
         scheduled = true
-        queue.asyncAfter(deadline: .now() + 15) { [weak self] in
+        queue.asyncAfter(deadline: .now() + 2) { [weak self] in
             guard let self else { return }
+            guard self.current() == generation else { return }
             self.scheduled = false
-            if self.current() == generation { self.schedule() }
+            self.schedule()
         }
     }
 
@@ -123,7 +152,8 @@ final class USBFolderSync: ObservableObject {
                   let dir = item["dir"] as? Bool, let version = item["version"] as? String else { continue }
             entries[name] = Entry(dir: dir, size: (item["size"] as? NSNumber)?.int64Value ?? 0,
                                   version: version, writable: item["write"] as? Bool ?? false,
-                                  sync: item["sync"] as? Bool ?? false)
+                                  sync: item["sync"] as? Bool ?? false,
+                                  rootID: item["rootID"] as? String ?? name)
         }
         return entries
     }
@@ -135,27 +165,56 @@ final class USBFolderSync: ObservableObject {
 
     private func sync(_ generation: UInt64) throws {
         guard let token = USBFiles.token, !token.isEmpty else { throw Failure.invalid }
-        if link == nil { link = USBFileLink(port: 27426, token: token) }
+        lock.lock()
+        if epoch == generation && link == nil { link = USBFileLink(port: 27426, token: token) }
+        lock.unlock()
+        try check(generation)
         let roots = try list("", generation: generation)
-        guard let remote = roots.keys.sorted().first(where: {
-            guard let entry = roots[$0] else { return false }
-            return entry.dir && entry.sync && entry.writable
-        }) else { throw Failure.noRoot }
         let docs = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        let local = docs.appendingPathComponent("Sync", isDirectory: true)
-        try rejectLink(local)
-        try fm.createDirectory(at: local, withIntermediateDirectories: true)
-        try rejectLink(local)
+        let base = docs.appendingPathComponent("SyncRoots", isDirectory: true)
+        try rejectLink(base)
+        try fm.createDirectory(at: base, withIntermediateDirectories: true)
+        try rejectLink(base)
         let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         try fm.createDirectory(at: support, withIntermediateDirectories: true)
-        let rootID = SHA256.hash(data: Data((token + "/" + remote).utf8)).map { String(format: "%02x", $0) }.joined()
-        let stateURL = support.appendingPathComponent("usb-sync-" + rootID + ".json")
-        var stamps: [String: Stamp] = [:]
-        if fm.fileExists(atPath: stateURL.path) {
-            do { stamps = try JSONDecoder().decode([String: Stamp].self, from: Data(contentsOf: stateURL)) }
-            catch { throw Failure.baseline }
+        let selected = roots.keys.sorted().filter {
+            guard let entry = roots[$0] else { return false }
+            return entry.dir && entry.sync && entry.writable
         }
-        try reconcile(local, remote: remote, relative: "", stamps: &stamps, stateURL: stateURL, generation: generation)
+        guard !selected.isEmpty else { throw Failure.noRoot }
+        // Materialize every new root before starting a potentially large file.
+        let ordered = selected.filter { !seenRoots.contains(roots[$0]!.rootID) }
+                    + selected.filter { seenRoots.contains(roots[$0]!.rootID) }
+        var targets: [(String, URL, URL)] = []
+        for remote in ordered {
+            try check(generation)
+            guard let entry = roots[remote] else { continue }
+            let rootID = SHA256.hash(data: Data((token + "/" + entry.rootID).utf8)).map { String(format: "%02x", $0) }.joined()
+            let local = base.appendingPathComponent(String(remote.unicodeScalars.prefix(48)) + " [" + String(rootID.prefix(16)) + "]", isDirectory: true)
+            try rejectLink(local)
+            try fm.createDirectory(at: local, withIntermediateDirectories: true)
+            try rejectLink(local)
+            let stateURL = support.appendingPathComponent("usb-sync-" + rootID + ".json")
+            targets.append((remote, local, stateURL))
+        }
+        seenRoots = Set(selected.compactMap { roots[$0]?.rootID })
+        var firstFailure: Error?
+        for (remote, local, stateURL) in targets {
+            try check(generation)
+            do {
+            var stamps: [String: Stamp] = [:]
+            if fm.fileExists(atPath: stateURL.path) {
+                do { stamps = try JSONDecoder().decode([String: Stamp].self, from: Data(contentsOf: stateURL)) }
+                catch { throw Failure.baseline }
+            }
+            try reconcile(local, remote: remote, relative: "", stamps: &stamps, stateURL: stateURL, generation: generation)
+            } catch let error as URLError { throw error }
+            catch {
+                try check(generation)
+                if firstFailure == nil { firstFailure = error }
+            }
+        }
+        if let firstFailure { throw firstFailure }
     }
 
     private func rejectLink(_ url: URL) throws {
@@ -174,7 +233,10 @@ final class USBFolderSync: ObservableObject {
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         var digest = SHA256()
-        while let bytes = try file.read(upToCount: 1_048_576), !bytes.isEmpty { digest.update(data: bytes) }
+        while let bytes = try file.read(upToCount: 131_072), !bytes.isEmpty {
+            guard current() != nil else { throw Failure.stopped }
+            digest.update(data: bytes)
+        }
         return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
@@ -207,7 +269,7 @@ final class USBFolderSync: ObservableObject {
                 continue
             }
             if let item, !item.writable { continue }
-            let localHash = try own.map { try hash($0.0) }
+            let localHash = try own.map { try self.localHash($0.0) }
             let stamp = stamps[path]
             if let item, let localHash {
                 let localChanged = stamp?.hash != localHash
@@ -269,14 +331,16 @@ final class USBFolderSync: ObservableObject {
         let file = try FileHandle(forWritingTo: temp)
         defer { try? file.close() }
         var offset: Int64 = 0
+        var received = SHA256()
         while offset < entry.size {
-            let (_, bytes) = try request(["op": "read", "path": path, "offset": offset, "version": entry.version], generation: generation)
+            let (_, bytes) = try request(["op": "read", "path": path, "offset": offset, "version": entry.version, "length": 1048576], generation: generation)
             guard !bytes.isEmpty, bytes.count <= 1_048_576, Int64(bytes.count) <= entry.size - offset else { throw Failure.invalid }
             try file.write(contentsOf: bytes)
+            received.update(data: bytes)
             offset += Int64(bytes.count)
         }
         try file.synchronize()
-        let receivedHash = try hash(temp)
+        let receivedHash = received.finalize().map { String(format: "%02x", $0) }.joined()
         try check(generation)
         try rejectLink(url)
         if fm.fileExists(atPath: url.path) {
@@ -296,7 +360,7 @@ final class USBFolderSync: ObservableObject {
         var offset: Int64 = 0
         repeat {
             try check(generation)
-            let chunk = try file.read(upToCount: 1_048_576) ?? Data()
+            let chunk = try file.read(upToCount: link?.uploadChunk ?? 131_072) ?? Data()
             let final = offset + Int64(chunk.count) == size
             guard offset + Int64(chunk.count) <= size, !chunk.isEmpty || final else { throw Failure.changed }
             if final { guard try hash(url) == expectedHash else { throw Failure.changed } }

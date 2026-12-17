@@ -756,6 +756,11 @@ final class WiredStreamServer {
     private func receiveHeader(on conn: NWConnection, generation: UInt64) {
         guard activeConnection === conn, activeGeneration == generation,
               !receivePending else { return }
+        // A wired HEVC P-frame can reference every preceding frame. Pause the ordered
+        // stream at a packet boundary until a decode completes instead of losing either
+        // half of a dual-stream frame. Keep draining for the disconnect acknowledgement.
+        guard wirelessCrypto != nil || pendingDisconnect != nil ||
+              videoReceiveBudget.canReceive(generation) else { return }
         receivePending = true
         if let wirelessCrypto {
             wirelessCrypto.receive(on: conn) { [weak self] record, byteCount in
@@ -809,8 +814,7 @@ final class WiredStreamServer {
                 conn.cancel()
                 return
             }
-            let ticket = self.handlePacket(header: header, payload: payload, generation: generation)
-            _ = ticket // Video admission is bounded independently of control reception.
+            self.handlePacket(header: header, payload: payload, generation: generation)
             self.receiveHeader(on: conn, generation: generation)
         }
     }

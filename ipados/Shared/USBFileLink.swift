@@ -4,25 +4,64 @@ import CryptoKit
 import Darwin
 
 enum USBFiles {
+    private static var refreshTimer: DispatchSourceTimer?
+    static func setRefreshing(_ active: Bool) {
+        DispatchQueue.main.async {
+            refreshTimer?.cancel()
+            refreshTimer = nil
+            guard active else { return }
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now(), repeating: .seconds(3), leeway: .seconds(1))
+            timer.setEventHandler {
+                guard let id = UserDefaults.standard.string(forKey: "USBFileDomain"),
+                      let manager = NSFileProviderManager(for: NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(rawValue: id), displayName: "TetherXDR · PC")) else { return }
+                manager.signalEnumerator(for: .rootContainer) { _ in }
+                manager.signalEnumerator(for: .workingSet) { _ in }
+            }
+            refreshTimer = timer
+            timer.resume()
+        }
+    }
     static func code(_ id: String) -> String {
         SHA256.hash(data: Data(id.utf8)).prefix(8).map { String(format: "%02X", $0) }.joined()
     }
     static var token: String? { UserDefaults.standard.string(forKey: "USBFileDomain").map(code) }
-    static func enable(completion: @escaping (Error?) -> Void) {
+    static func registered(completion: @escaping (String?, Error?) -> Void) {
+        NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
+            let id = domains.first { $0.identifier.rawValue.hasPrefix("txdr-") }?.identifier.rawValue
+            DispatchQueue.main.async {
+                if error == nil {
+                    if let id {
+                        UserDefaults.standard.set(id, forKey: "USBFileDomain")
+                        UserDefaults.standard.set(id, forKey: "USBLastDomain")
+                    }
+                    else { UserDefaults.standard.removeObject(forKey: "USBFileDomain") }
+                }
+                completion(id, error)
+            }
+        }
+    }
+    static func setEnabled(_ enabled: Bool, completion: @escaping (Error?) -> Void) {
         NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
             if let error { DispatchQueue.main.async { completion(error) }; return }
             let existing = domains.first { $0.identifier.rawValue.hasPrefix("txdr-") }
-            let id = existing?.identifier.rawValue ?? "txdr-" + UUID().uuidString
             let finish: (Error?) -> Void = { issue in
-                DispatchQueue.main.async {
-                    if issue == nil { UserDefaults.standard.set(id, forKey: "USBFileDomain") }
-                    completion(issue)
-                }
+                registered { _, refreshError in completion(issue ?? refreshError) }
             }
-            if existing != nil { finish(nil); return }
-            let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(rawValue: id),
-                                              displayName: "TetherXDR · PC")
-            NSFileProviderManager.add(domain, completionHandler: finish)
+            if enabled {
+                if existing != nil { finish(nil); return }
+                let identifier = UserDefaults.standard.string(forKey: "USBLastDomain") ?? ("txdr-" + UUID().uuidString)
+                let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(rawValue: identifier),
+                                                  displayName: "TetherXDR · PC")
+                NSFileProviderManager.add(domain, completionHandler: finish)
+            } else if let existing {
+                NSFileProviderManager.remove(existing, mode: .preserveDownloadedUserData) { url, error in
+                    if let url { UserDefaults.standard.set(url.path, forKey: "USBPreservedFilesPath") }
+                    finish(error)
+                }
+            } else {
+                finish(nil)
+            }
         }
     }
 }
@@ -33,15 +72,31 @@ final class USBFileLink: @unchecked Sendable {
     private let key: SymmetricKey
     private let lock = NSLock()
     private var socketFD: Int32 = -1
+    private let stateLock = NSLock()
+    private var interruptFD: Int32 = -1
+    private var cancelled = false
+    private var advertisedChunk = 131_072
+    var uploadChunk: Int {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return advertisedChunk
+    }
     init(port: UInt16, token: String) {
         self.port = port
         key = SymmetricKey(data: Data(token.utf8))
     }
     deinit { closeConnection() }
     private func closeConnection() {
-        if socketFD >= 0 { Darwin.close(socketFD); socketFD = -1 }
+        stateLock.lock(); defer { stateLock.unlock() }
+        if socketFD >= 0 { interruptFD = -1; Darwin.close(socketFD); socketFD = -1 }
+    }
+    func cancel() {
+        stateLock.lock()
+        cancelled = true
+        if interruptFD >= 0 { Darwin.shutdown(interruptFD, SHUT_RDWR) }
+        stateLock.unlock()
     }
     func disconnect() {
+        cancel()
         lock.lock(); defer { lock.unlock() }
         closeConnection()
     }
@@ -87,9 +142,22 @@ final class USBFileLink: @unchecked Sendable {
         }
         guard bound == 0, Darwin.listen(listener, 1) == 0 else { throw URLError(.cannotConnectToHost) }
         var p = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
-        guard Darwin.poll(&p, 1, 6000) > 0 else { throw URLError(.timedOut) }
+        var ready = false
+        for _ in 0..<60 {
+            stateLock.lock(); let stopped = cancelled; stateLock.unlock()
+            if stopped { throw URLError(.cancelled) }
+            let result = Darwin.poll(&p, 1, 100)
+            if result > 0 { ready = true; break }
+            if result < 0 && errno != EINTR { throw URLError(.cannotConnectToHost) }
+        }
+        guard ready else { throw URLError(.timedOut) }
         socketFD = Darwin.accept(listener, nil, nil)
         guard socketFD >= 0 else { throw URLError(.cannotConnectToHost) }
+        stateLock.lock()
+        interruptFD = socketFD
+        let stopped = cancelled
+        stateLock.unlock()
+        guard !stopped else { throw URLError(.cancelled) }
         var timeout = timeval(tv_sec: 8, tv_usec: 0)
         for opt in [SO_SNDTIMEO, SO_RCVTIMEO] {
             setsockopt(socketFD, SOL_SOCKET, opt, &timeout, socklen_t(MemoryLayout<timeval>.size))
@@ -106,6 +174,10 @@ final class USBFileLink: @unchecked Sendable {
     }
     func request(_ body: [String: Any], data: Data = Data()) throws -> ([String: Any], Data) {
         lock.lock(); defer { lock.unlock() }
+        stateLock.lock()
+        let stopped = cancelled
+        stateLock.unlock()
+        guard !stopped else { throw URLError(.cancelled) }
         for attempt in 0...1 {
             do {
                 if socketFD < 0 { try connect() }
@@ -129,10 +201,17 @@ final class USBFileLink: @unchecked Sendable {
                     default: throw CocoaError(.fileReadUnknown)
                     }
                 }
+                if let next = reply["uploadChunk"] as? Int, (131_072...1_048_576).contains(next) {
+                    stateLock.lock()
+                    advertisedChunk = next
+                    stateLock.unlock()
+                }
                 return (reply, payload)
             } catch {
                 closeConnection()
-                if attempt > 0 || (error as? URLError)?.code != .networkConnectionLost { throw error }
+                // A dropped sync connection invalidates the root snapshot. Re-list before
+                // continuing so a revoked or replaced folder never inherits pending writes.
+                if port == 27426 || attempt > 0 || (error as? URLError)?.code != .networkConnectionLost { throw error }
             }
         }
         throw URLError(.cannotConnectToHost)

@@ -443,6 +443,7 @@ struct USBFilesSettingsView: View {
     @State private var token = USBFiles.token
     @State private var notice = ""
     @State private var registering = false
+    @State private var preservedPath = UserDefaults.standard.string(forKey: "USBPreservedFilesPath")
 
     private func text(_ zh: String, _ en: String) -> String { chinese ? zh : en }
 
@@ -451,21 +452,25 @@ struct USBFilesSettingsView: View {
             Section {
                 Text(text("首次启用 Apple 文件位置后，在 Windows 文件传输中输入配对码。之后可自动连接。",
                           "Enable the Apple Files location, then enter the pairing code in Windows File Transfer once. Future connections are automatic."))
-                Button {
-                    registering = true
-                    USBFiles.enable { error in
-                        DispatchQueue.main.async {
+                Toggle(text("Apple 文件位置", "Apple Files Location"), isOn: Binding(
+                    get: { token != nil },
+                    set: { enabled in
+                        registering = true
+                        USBFiles.setEnabled(enabled) { error in
                             registering = false
                             token = USBFiles.token
+                            preservedPath = UserDefaults.standard.string(forKey: "USBPreservedFilesPath")
                             if let error { notice = error.localizedDescription }
-                            else { notice = text("文件位置已启用", "Files location enabled") }
+                            else { notice = enabled ? text("文件位置已启用", "Files location enabled") : text("文件位置已停用，已下载数据保留", "Location disabled; downloaded data preserved") }
                             sync.settingsChanged()
                         }
-                    }
-                } label: {
-                    Text(text("启用 Apple 文件位置", "Enable Apple Files Location"))
-                }
+                    }))
                 .disabled(registering)
+                Text(text("系统“文件”负责位置显示。", "Apple Files manages location visibility.")).font(.footnote)
+                if let preservedPath {
+                    Text(text("停用时保留的数据", "Data preserved on removal")).font(.footnote)
+                    Text(preservedPath).font(.caption).textSelection(.enabled)
+                }
                 if let token {
                     Text(token).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                     Button(text("复制配对码", "Copy Pairing Code")) {
@@ -481,8 +486,16 @@ struct USBFilesSettingsView: View {
                     .onChange(of: automatic) { _, _ in sync.settingsChanged() }
                 if !sync.status.isEmpty { Text(sync.status).font(.footnote) }
             } footer: {
-                Text(text("仅在前台同步本 App 的 Documents/Sync 与 Windows 首个授权同步文件夹。删除不会同步。",
-                          "Syncs Documents/Sync with the first authorized Windows sync folder while in the foreground. Deletions are never propagated."))
+                Text(text("前台同步 Windows 授权文件夹至本 App 的 Documents/SyncRoots。原 Sync 数据保留。删除不会同步。",
+                          "Syncs authorized Windows folders to Documents/SyncRoots while in the foreground. Existing Sync data is preserved. Deletions are never propagated."))
+            }
+        }
+        .onAppear {
+            registering = true
+            USBFiles.registered { _, error in
+                token = USBFiles.token
+                registering = false
+                if let error { notice = error.localizedDescription }
             }
         }
         .navigationTitle(text("有线文件", "Wired Files"))

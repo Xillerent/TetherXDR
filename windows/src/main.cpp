@@ -11,8 +11,9 @@
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR commandLine, int) {
     SetCurrentProcessExplicitAppUserModelID(L"TetherXDR.Windows.Host");
     const bool prepareDisplay = std::wcscmp(commandLine, L"--initialize-display") == 0;
+    const bool verifyFiles = std::wcscmp(commandLine, L"--verify-files-ui") == 0;
     // Only one host process can manage the display topology in a Windows session.
-    HANDLE hostInstance = CreateMutexW(nullptr, FALSE, L"Local\\TetherXDRHost");
+    HANDLE hostInstance = CreateMutexW(nullptr, FALSE, verifyFiles ? nullptr : L"Local\\TetherXDRHost");
     if (!hostInstance) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(hostInstance);
@@ -44,7 +45,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR commandLine, int) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     timeBeginPeriod(1); // Keep precise frame pacing at high refresh rates.
     tetherxdr::TetherEngine engine;
-    engine.Start();
+    if (!verifyFiles) engine.Start();
 
     tetherxdr::WebViewWindow window(hInstance, engine);
     int exitCode = 0;

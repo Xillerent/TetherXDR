@@ -8,18 +8,29 @@ int testFiles(){
     fs::create_directories(root/L"同步");
     struct Cleanup { fs::path path; ~Cleanup(){std::error_code e;fs::remove_all(path,e);} } cleanup{root};
     Config cfg{true,{{L"1",L"Sync",root/L"同步",true,true},{L"2",L"Read",root,false,false}}};
-    std::mutex m; Exchange ex(m);
+    std::mutex m; Exchange ex(m); std::atomic<unsigned> epoch{0};
     auto run=[&](Str op,Str path,Bytes& data,Str ver=L"",int offset=0,int total=0,bool final=false){
         JsonObject req;
         field(req,L"op",op);field(req,L"path",path);field(req,L"version",ver);
         number(req,L"offset",offset);number(req,L"total",total);flag(req,L"final",final);
-        return ex.perform(cfg,false,req,data);
+        return ex.perform(cfg,false,req,data,epoch,0);
     };
     auto reject=[&](Str op,Str path,Str error,Str version=L""){
         Bytes b;try{run(op,path,b,version,0,0,true);}catch(const Issue& e){return error==e.code;}return false;
     };
     Bytes b;
-    require(run(L"list",L"",b).GetNamedArray(L"items").Size()==2);
+    auto roots=run(L"list",L"",b).GetNamedArray(L"items");
+    require(roots.Size()==2 && text(roots.GetObjectAt(0),L"rootID")==L"1");
+    JsonObject list;
+    field(list,L"op",L"list"); field(list,L"path",L"");
+    require(ex.perform(Config{},true,list,b,epoch,0).GetNamedArray(L"items").Size()==0);
+    fs::create_directories(root/L"second");
+    cfg.roots.push_back({L"3",L"Second",root/L"second",true,true});
+    auto syncRoots=ex.perform(cfg,true,list,b,epoch,0).GetNamedArray(L"items");
+    require(syncRoots.Size()==2 && text(syncRoots.GetObjectAt(1),L"rootID")==L"3");
+    epoch=1;
+    try { run(L"list",L"Sync",b); require(false); } catch(const Issue& e) { require(Str(e.code)==L"offline"); }
+    epoch=0;
     require(reject(L"read",L"Sync/../private",L"invalid"));
     require(reject(L"write",L"Sync/A:stream",L"invalid"));
     require(reject(L"write",L"Sync/NUL.txt",L"invalid"));
@@ -33,6 +44,11 @@ int testFiles(){
     auto ver=text(info,L"version");
     require(reject(L"write",file,L"conflict",L"wrong-version"));
     run(L"read",file,b,ver);require(b==Bytes{1,2,3,4,5});
+    b.clear();
+    JsonObject part;
+    field(part,L"op",L"read"); field(part,L"path",file); field(part,L"version",ver);
+    number(part,L"offset",1); number(part,L"length",1);
+    ex.perform(cfg,false,part,b,epoch,0); require(b==Bytes{2});
     b={9};run(L"write",file,b,ver,0,3,false);
     run(L"read",file,b,ver);require(b==Bytes{1,2,3,4,5});
     b={8,7};auto newer=run(L"write",file,b,ver,1,3,true);

@@ -49,6 +49,43 @@ int testFiles(){
     cfg.roots.push_back({L"3",L"Second",root/L"second",true,true});
     auto syncRoots=ex.perform(cfg,true,list,b,epoch,0).GetNamedArray(L"items");
     require(syncRoots.Size()==2 && text(syncRoots.GetObjectAt(1),L"rootID")==L"3");
+    VerifiedAttachment presence;
+    std::vector<UsbIosDevice> devices{{41,"USB"},{55,"USB"}};
+    presence.observe(devices);
+    require(!presence.attached());  // cable alone proves nothing about pairing
+    presence.id=41;
+    presence.observe(devices);
+    require(presence.attached());  // no transfer socket, same attachment
+    presence.observe({{41,"Network"},{55,"USB"}});
+    require(!presence.attached());
+    presence.observe(devices);
+    require(!presence.attached()); // new attachment must authenticate again
+    const auto chosen=root/L"任意格式.custom";
+    {std::ofstream out(chosen,std::ios::binary);out<<"abc";}
+    cfg.roots.push_back({L"4",L"任意格式.custom",chosen,true,true,true});
+    auto single=ex.perform(cfg,true,list,b,epoch,0).GetNamedArray(L"items").GetObjectAt(2);
+    require(!single.GetNamedBoolean(L"dir") && single.GetNamedBoolean(L"sync") && text(single,L"rootID")==L"4");
+    require(encodeConfig(cfg).GetNamedArray(L"roots").GetObjectAt(3).GetNamedBoolean(L"file"));
+    const Str leaf=L"任意格式.custom";
+    const auto first=text(single,L"version");
+    run(L"read",leaf,b,first); require(b==Bytes{97,98,99});
+    require(reject(L"read",leaf+L"/child",L"missing"));
+    require(reject(L"write",leaf+L"/../sibling",L"missing"));
+    require(reject(L"mkdir",leaf,L"readonly"));
+    require(reject(L"list",leaf,L"invalid"));
+    require(reject(L"write",leaf,L"conflict",L"stale"));
+    b={0,1}; run(L"write",leaf,b,first,0,4,false);
+    require(fs::file_size(chosen)==3);
+    b={2,3}; auto updated=run(L"write",leaf,b,first,2,4,true);
+    require(text(updated,L"rootID")==L"4");
+    b.clear(); run(L"read",leaf,b,text(updated,L"version")); require(b==Bytes{0,1,2,3});
+    require(reject(L"write",leaf,L"conflict",first));
+    b.clear(); cfg.roots.back().sync=false;
+    require(ex.perform(cfg,true,list,b,epoch,0).GetNamedArray(L"items").Size()==2);
+    fs::remove(chosen); fs::create_directory(chosen);
+    require(reject(L"read",leaf,L"missing"));
+    cfg.roots.pop_back();
+    b.clear();
     epoch=1;
     try { run(L"list",L"Sync",b); require(false); } catch(const Issue& e) { require(Str(e.code)==L"offline"); }
     epoch=0;

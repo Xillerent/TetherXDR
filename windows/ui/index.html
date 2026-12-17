@@ -382,6 +382,12 @@
   #fileForgetNote { margin-top:10px; }
   #filesForget { color:#aa3528; }
   #filesForget.confirming { color:white; background:#af3c32; }
+  #sharePicker { width:min(390px,calc(100vw - 36px)); background:var(--bg); }
+  #sharePicker p { color:var(--muted); font-size:13px; }
+  #sharePicker form { display:flex; justify-content:flex-end; }
+  .share-options { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .share-options .btn { display:grid; justify-items:center; gap:9px; padding:16px 8px; font-size:14px; }
+  .share-options svg { width:27px; height:27px; fill:none; stroke:currentColor; stroke-width:1.6; stroke-linejoin:round; stroke-linecap:round; }
   .files-folders, .files-guide { margin-top:12px; }
   #filesRoots { margin-top:9px; }
   .file-root { display:flex; gap:10px; align-items:center; padding:10px 0; border-top:1px solid color-mix(in srgb,var(--muted) 19%,transparent); }
@@ -743,12 +749,27 @@
         <button class="btn" id="fileDialogClose" type="button" autofocus onclick="document.getElementById('fileDeviceDialog').close()" data-i18n="files_back">返回</button>
       </div>
     </dialog>
+    <dialog id="sharePicker" aria-labelledby="shareHeading">
+      <h3 id="shareHeading"></h3>
+      <p id="shareHelp"></p>
+      <div class="share-options">
+        <button type="button" class="btn" onclick="selectShare(false)">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6V4h7l2 3h9v12H3zM3 10h18"/></svg>
+          <span data-i18n="files_choose_folder">选择目录</span>
+        </button>
+        <button type="button" class="btn" onclick="selectShare(true)">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h6"/></svg>
+          <span data-i18n="files_choose_file">选择文件</span>
+        </button>
+      </div>
+      <form method="dialog"><button class="btn" data-i18n="files_cancel">取消</button></form>
+    </dialog>
     <div class="card files-folders">
       <div class="file-row">
-        <h2 class="section-heading" data-i18n="files_folders">共享目录</h2>
+        <h2 class="section-heading" data-i18n="files_folders">共享项目</h2>
         <div class="file-actions">
-          <button class="btn" onclick="fileAdd(false)" data-i18n="files_write">添加读写目录</button>
-          <button class="btn primary" id="filesSync" onclick="fileAdd(true)" data-i18n="files_sync">添加同步目录</button>
+          <button class="btn" onclick="fileAdd(false)" data-i18n="files_write">添加读写目录/文件</button>
+          <button class="btn primary" id="filesSync" onclick="fileAdd(true)" data-i18n="files_sync">添加同步目录/文件</button>
         </div>
       </div>
       <div id="filesRoots"></div>
@@ -873,42 +894,48 @@ const themes = [
 let selectedTheme = 'mist';
 
 Object.assign(dict.zh, {
-  files_nav:'文件传输', files_connection:'设备与连接', files_code:'iPad 配对码',
+  files_nav:'文件传输', files_choose_folder:'选择目录', files_choose_file:'选择文件', files_cancel:'取消',
+  files_hint_write:'在 iPad 的“文件”中打开和编辑。选择单个文件时仅授权该文件。',
+  files_hint_sync:'保持 iPad 应用在前台并开启自动同步。选择单个文件时仅同步该文件。',
+  files_item_file:'文件', files_item_dir:'目录', files_idle:'通道空闲', files_ready:'通道就绪', files_connection:'设备与连接', files_code:'iPad 配对码',
   files_code_help:'在 iPad 的“有线文件”中查看 16 位码。', files_pair:'配对',
   files_clear:'清除传输缓存', files_total:'累计传输 ', files_forget:'忘记设备', files_enable:'启用文件传输', files_disable:'禁用文件传输',
   files_unpaired:'尚未配对', files_disabled:'已禁用', files_wait:'等待连接', files_active:'已连接',
-  files_paired:'已配对设备', files_saved:'已保存配对码', files_pending_device:'请在 iPad 打开文件位置或开启自动同步', files_back:'返回', files_confirm_forget:'确认忘记',
+  files_paired:'已配对设备', files_saved:'已保存配对码', files_pending_device:'请在 iPad 前台打开 TetherXDR', files_back:'返回', files_confirm_forget:'确认忘记',
   files_confirm:'忘记后会断开文件传输，再次连接需要重新配对。已保存的文件会保留。',
   files_rate:'实时速度 ', files_full:'不限速', files_link_hint:'USB 协商速率仅表示连接规格，实际速度见实时读数。',
   files_pending:'等待同步', files_paused:'已暂停', files_working:'同步中', files_complete:'已同步完成',
   files_failed:'同步失败', files_scanning:'正在扫描', files_verifying:'正在校验', files_count:' 个文件', files_round:'本轮 ',
-  files_folders:'共享目录', files_folder_help:'选择允许 iPad 访问的 Windows 文件夹。',
-  files_write:'添加读写目录', files_sync:'添加同步目录',
-  files_remove:'取消共享', files_ro:'只读', files_rw:'读写', files_sync_label:'同步', files_empty:'暂无共享目录',
+  files_folders:'共享项目', files_folder_help:'选择允许 iPad 访问的 Windows 文件夹。',
+  files_write:'添加读写目录/文件', files_sync:'添加同步目录/文件',
+  files_remove:'取消共享', files_ro:'只读', files_rw:'读写', files_sync_label:'同步', files_empty:'暂无共享项目',
   files_guide:'在 iPad 上使用', files_guide1:'在“有线文件”中启用 Apple 文件位置。若位置消失，请重置文件位置，再到“文件”→“浏览”→“编辑”中打开 TetherXDR · PC。',
-  files_guide2:'读写目录供手动访问。同步目录需在 iPad 开启自动同步并保持应用在前台，绿色对勾表示 iPad 已确认本轮完成。',
+  files_guide2:'读写项目供手动访问。同步项目需在 iPad 开启自动同步并保持应用在前台，绿色对勾表示 iPad 已确认本轮完成。',
   files_guide3:'清除缓存会中断当前传输并重置计数，已保存的文件不受影响。要暂停同步，请禁用文件传输。',
-  files_invalid:'配对码格式无效。', files_key:'配对码不匹配。', files_folder:'无法使用所选目录。',
+  files_invalid:'配对码格式无效。', files_key:'配对码不匹配。', files_folder:'无法共享所选项目，请检查权限或重名。',
   files_auth:'设备未授权。', files_io:'文件操作失败。',
   remote_clear_pass:'清除已保存的 TURN 密码', remote_pass_help:'密码留空会保留已保存的密码。'
 });
 Object.assign(dict.en, {
-  files_nav:'File transfer', files_connection:'Device and connection', files_code:'iPad pairing code',
+  files_nav:'File transfer', files_choose_folder:'Choose folder', files_choose_file:'Choose file', files_cancel:'Cancel',
+  files_hint_write:'Open and edit in Apple Files. A single-file share grants access only to that file.',
+  files_hint_sync:'Keep automatic sync on and the iPad app open. A single-file share syncs only that file.',
+  files_item_file:'File', files_item_dir:'Folder', files_idle:'Channel idle', files_ready:'Channel ready', files_connection:'Device and connection', files_code:'iPad pairing code',
   files_code_help:'Find the 16-character code in TetherXDR → Wired Files on iPad.', files_pair:'Pair',
   files_clear:'Clear transfer cache', files_total:'Transferred ', files_forget:'Forget device', files_enable:'Enable file transfer', files_disable:'Disable file transfer',
   files_unpaired:'Not paired', files_disabled:'Disabled', files_wait:'Waiting', files_active:'Connected',
-  files_paired:'Paired device', files_saved:'Pairing code saved', files_pending_device:'Open Files on iPad or turn on auto sync', files_back:'Back', files_confirm_forget:'Confirm removal',
+  files_paired:'Paired device', files_saved:'Pairing code saved', files_pending_device:'Open TetherXDR on iPad', files_back:'Back', files_confirm_forget:'Confirm removal',
   files_confirm:'This disconnects file transfer. Your saved files remain. Pair again to reconnect.',
   files_rate:'Live speed ', files_full:'Uncapped', files_link_hint:'USB link rate indicates the negotiated connection tier. Actual throughput is shown separately.',
   files_pending:'Awaiting sync', files_paused:'Paused', files_working:'Syncing', files_complete:'Synced',
   files_failed:'Sync failed', files_scanning:'Scanning', files_verifying:'Verifying', files_count:' files', files_round:'This cycle · ',
-  files_folders:'Shared folders', files_folder_help:'Choose Windows folders that iPad may access.',
-  files_write:'Add read/write folder', files_sync:'Add sync folder',
+  files_folders:'Shared items', files_folder_help:'Choose Windows folders that iPad may access.',
+  files_write:'Add read/write folder or file', files_sync:'Add sync folder or file',
   files_remove:'Stop sharing', files_ro:'Read only', files_rw:'Read/write', files_sync_label:'Sync', files_empty:'No shared folders',
   files_guide:'Using files on iPad', files_guide1:'Enable Apple Files Location in Wired Files. If it disappears, reset the location, then enable TetherXDR · PC in Files → Browse → Edit.',
-  files_guide2:'Read/write folders are for manual access. For sync folders, keep automatic sync on and the iPad app in the foreground. A green check confirms the iPad finished this cycle.',
+  files_guide2:'Read/write items are for manual access. For sync items, keep automatic sync on and the iPad app in the foreground. A green check confirms the iPad finished this cycle.',
   files_guide3:'Clearing stops current transfers and resets the counter. Saved files are kept. Disable transfers to pause sync.',
-  files_invalid:'Invalid pairing code format.', files_key:'Pairing code does not match.', files_folder:'The selected folder could not be used.',
+  files_invalid:'Invalid pairing code format.', files_key:'Pairing code does not match.', files_folder:'Cannot share this item. Check permissions or duplicate names.',
   files_auth:'Device is not authorized.', files_io:'File operation failed.',
   remote_clear_pass:'Clear saved TURN password', remote_pass_help:'Leave the password blank to keep the saved password.'
 });
@@ -920,7 +947,16 @@ function fileToggle() {
   if (filesState?.paired) fileSend({cmd:'files_enable', enabled:!filesState.enabled});
 }
 function fileAdd(sync) {
-  fileSend({cmd:'files_add', write:true, sync});
+  const picker = document.getElementById('sharePicker'), d = dict[lang];
+  picker.dataset.mode = sync ? 'sync' : 'write';
+  document.getElementById('shareHeading').textContent = sync ? d.files_sync : d.files_write;
+  document.getElementById('shareHelp').textContent = sync ? d.files_hint_sync : d.files_hint_write;
+  picker.showModal();
+}
+function selectShare(file) {
+  const picker = document.getElementById('sharePicker');
+  picker.close();
+  fileSend({cmd:'files_add', write:true, sync:picker.dataset.mode === 'sync', file});
 }
 function fileSize(value) {
   const n = Number.isFinite(value) && value > 0 ? value : 0;
@@ -950,7 +986,7 @@ function fileRow(id) {
 }
 function renderFileRow(row,root,state,d) {
   const name = root.name || root.id, p = root.progress || {};
-  const active = state.paired && state.enabled && state.connected;
+  const active = state.paired && state.enabled && state.connected && state.channelOpen !== false;
   const phase = !root.sync ? 'share' : !state.enabled ? 'paused' : p.phase === 'error' ? 'error' :
     !active ? 'waiting' : ['syncing','scanning','complete','paused','error'].includes(p.phase) ? p.phase : 'waiting';
   row.dataset.phase = phase;
@@ -959,7 +995,7 @@ function renderFileRow(row,root,state,d) {
   const bar = row.querySelector('progress'), remove = row.querySelector('button');
   title.textContent = name;
   title.title = name;
-  path.textContent = [root.sync ? d.files_sync_label : '',root.path].filter(Boolean).join('  ·  ');
+  path.textContent = [root.file ? d.files_item_file : d.files_item_dir,root.sync ? d.files_sync_label : '',root.path].filter(Boolean).join('  ·  ');
   path.title = root.path || '';
   remove.textContent = d.files_remove;
   remove.setAttribute('aria-label',d.files_remove + ' ' + name);
@@ -995,7 +1031,8 @@ function renderFiles() {
   const title = /^iPad\d/.test(model) ? 'iPad · ' + model : model;
   const link = connected && state.linkMbps > 0 ? 'USB ' + (state.linkRateState === 2 ? '≥ ' : '') +
     (state.linkMbps >= 1000 ? (state.linkMbps/1000) + ' Gbps' : state.linkMbps + ' Mbps') : 'USB';
-  const info = !connected && !state.deviceModel ? d.files_pending_device : [state.deviceOS,link,connected && d.files_full].filter(Boolean).join('  ·  ');
+  const channel = connected && state.channelOpen !== false;
+  const info = !connected && !state.deviceModel ? d.files_pending_device : [state.deviceOS,link,connected && (channel ? d.files_full : d.files_idle)].filter(Boolean).join('  ·  ');
   const speed = fileSize(connected ? state.speedBps : 0) + '/s';
   byId('fileDeviceHeading').textContent = !state.paired ? d.files_connection : connected || state.deviceModel ? d.files_paired : d.files_saved;
   byId('filesPairForm').hidden = !!state.paired;
@@ -1012,7 +1049,7 @@ function renderFiles() {
   const dialog = byId('fileDeviceDialog');
   if (dialog.open && !state.paired) dialog.close();
   byId('fileDialogTitle').textContent = title;
-  byId('fileDialogInfo').textContent = [info,status,connected && d.files_rate + speed,
+  byId('fileDialogInfo').textContent = [info,status,channel && d.files_ready,connected && d.files_rate + speed,
     connected && d.files_link_hint,d.files_total + fileSize(state.bytes)].filter(Boolean).join('\n');
   const confirming = !byId('fileForgetNote').hidden;
   byId('filesForget').textContent = confirming ? d.files_confirm_forget : d.files_forget;

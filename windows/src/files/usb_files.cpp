@@ -34,7 +34,7 @@ using Str = std::wstring;
 constexpr size_t Chunk = 1048576;
 constexpr wchar_t ConfigKey[] = L"Software\\TetherXDR\\USBFiles";
 constexpr wchar_t Credential[] = L"TetherXDR.USBFiles.v1";
-struct Root { Str id, name; fs::path path; bool write, sync; };
+struct Root { Str id, name; fs::path path; bool write, sync; bool file=false; };
 struct Config { bool enabled = false; std::vector<Root> roots; };
 struct Issue { const wchar_t* code; };
 void require(bool success, const wchar_t* err = L"io") { if (!success) throw Issue{err}; }
@@ -93,6 +93,13 @@ bool localDirectory(const fs::path& p) {
     }
     return true;
 }
+bool accessible(const Root& r) {
+    if(!r.file) return localDirectory(r.path);
+    if(!localDirectory(r.path.parent_path())) return false;
+    const DWORD flags=GetFileAttributesW(r.path.c_str());
+    return flags!=INVALID_FILE_ATTRIBUTES &&
+        !(flags & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_SYSTEM));
+}
 struct Target { Root root; fs::path path; bool top; };
 Target resolve(const Config& cfg,const Str& path,bool sync,bool creating) {
     require(path.size()<=8192 && path.find(L'\0')==Str::npos,L"invalid");
@@ -100,7 +107,10 @@ Target resolve(const Config& cfg,const Str& path,bool sync,bool creating) {
     auto name=path.substr(0,slash);
     auto root=std::find_if(cfg.roots.begin(),cfg.roots.end(),[&](auto& r){return r.name==name && (!sync||r.sync);});
     require(root!=cfg.roots.end(),L"missing");
-    require(localDirectory(root->path),L"missing");
+    // The exact file is the entire grant. A slash never authorizes a sibling,
+    // a descendant or a replaced directory.
+    require(!root->file || slash==Str::npos,L"missing");
+    require(accessible(*root),L"missing");
     Target result{*root,root->path,slash==Str::npos};
     auto pos=slash;
     while(pos!=Str::npos){
@@ -168,11 +178,12 @@ struct Exchange {
         if(op==L"list") {
             JsonArray items;
             if(path.empty()) {
-                for(auto& root:cfg.roots) if((!sync||root.sync)&&localDirectory(root.path)) {
+                for(auto& root:cfg.roots) if((!sync||root.sync)&&accessible(root)) {
                     try { items.Append(describe(root.path,root,true)); } catch(const Issue&) {}
                 }
             } else {
                 auto t=resolve(cfg,path,sync,false);
+                require(!t.root.file,L"invalid");
                 WIN32_FIND_DATAW data{};
                 HANDLE search=FindFirstFileExW((t.path/L"*").c_str(),FindExInfoBasic,&data,FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH);
                 if(search==INVALID_HANDLE_VALUE){require(GetLastError()==ERROR_FILE_NOT_FOUND,L"missing");}
@@ -193,7 +204,8 @@ struct Exchange {
         auto t=resolve(cfg,path,sync,op==L"mkdir"||op==L"write");
         auto& file=t.path;
         if(op==L"stat") return describe(file,t.root,t.top);
-        require(!t.top,L"readonly");
+        require(!t.top || (t.root.file && (op==L"read" || op==L"write")),L"readonly");
+        if(t.root.file && op==L"write") require(!text(request,L"version").empty(),L"conflict");
         if(op==L"read"){
             auto pos=integer(request,L"offset");
             Handle h;
@@ -235,11 +247,12 @@ struct Exchange {
         if(!final){ field(reply,L"version",base); return reply; }
         require(FlushFileBuffers(u.handle.value)); u.handle.close();
         std::lock_guard guard(publish);
-        require(current(file)==base,L"conflict");
+        require(generation==epoch.load(),L"offline");
+        require(accessible(t.root) && current(file)==base,L"conflict");
         require(SetFileAttributesW(u.temp.c_str(),FILE_ATTRIBUTE_NORMAL));
         require(MoveFileExW(u.temp.c_str(),file.c_str(),MOVEFILE_WRITE_THROUGH | (base.empty()?0:MOVEFILE_REPLACE_EXISTING)),L"conflict");
         u.temp.clear();
-        return describe(file,t.root,false);
+        return describe(file,t.root,t.top);
     }
 };
 void transfer(SOCKET sock, void* raw, size_t length, bool write) {
@@ -301,7 +314,7 @@ JsonObject encodeConfig(const Config& cfg){
     for(auto& r:cfg.roots){
         JsonObject item;
         field(item,L"id",r.id); field(item,L"name",r.name); field(item,L"path",r.path.wstring());
-        flag(item,L"write",r.write); flag(item,L"sync",r.sync); roots.Append(item);
+        flag(item,L"write",r.write); flag(item,L"sync",r.sync); flag(item,L"file",r.file); roots.Append(item);
     }
     o.Insert(L"roots",roots); return o;
 }
@@ -313,7 +326,7 @@ Config loadConfig(){
     try {
         auto o=JsonObject::Parse(value.data()); cfg.enabled=o.GetNamedBoolean(L"enabled");
         for(auto elem:o.GetNamedArray(L"roots")){
-            auto r=elem.GetObject(); cfg.roots.push_back({text(r,L"id"),text(r,L"name"),text(r,L"path"),r.GetNamedBoolean(L"write"),r.GetNamedBoolean(L"sync")});
+            auto r=elem.GetObject(); cfg.roots.push_back({text(r,L"id"),text(r,L"name"),text(r,L"path"),r.GetNamedBoolean(L"write"),r.GetNamedBoolean(L"sync"),r.GetNamedBoolean(L"file",false)});
         }
     } catch(...){return {};}
     return cfg;
@@ -323,15 +336,17 @@ void saveConfig(const Config& cfg) {
     require(RegSetKeyValueW(HKEY_CURRENT_USER,ConfigKey,L"Shares",REG_SZ,json.c_str(),
             static_cast<DWORD>((json.size()+1)*sizeof(wchar_t)))==ERROR_SUCCESS);
 }
-fs::path selectFolder(HWND owner) {
+fs::path selectShare(HWND owner,bool file) {
     Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
     require(SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dlg))),L"folder");
-    dlg->SetOptions(FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_DONTADDTORECENT);
+    const DWORD flags = FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_DONTADDTORECENT|FOS_NODEREFERENCELINKS|
+                        (file ? FOS_FILEMUSTEXIST : FOS_PICKFOLDERS);
+    require(SUCCEEDED(dlg->SetOptions(flags)),L"folder");
     if(FAILED(dlg->Show(owner))) return {};
     Microsoft::WRL::ComPtr<IShellItem> item; PWSTR path=nullptr;
     require(SUCCEEDED(dlg->GetResult(&item)) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&path)),L"folder");
     fs::path result(path); CoTaskMemFree(path);
-    require(localDirectory(result),L"folder"); return result;
+    require(accessible(Root{L"",L"",result,true,false,file}),L"folder"); return result;
 }
 // This runs only after the per-connection challenge succeeds. The sync service
 // must explicitly confirm a complete batch. Neither file counts nor bytes imply it.
@@ -355,6 +370,17 @@ JsonObject validatedProgress(const Config& cfg,const JsonObject& req,int channel
         number(value,key,static_cast<double>(integer(req,key)));
     return value;
 }
+// usbmux device IDs are valid only for this attachment. Remember a verified
+// device across idle service sockets, never infer pairing from another iPad.
+struct VerifiedAttachment {
+    int32_t id = -1;
+    void observe(const std::vector<UsbIosDevice>& devices) {
+        if(std::none_of(devices.begin(),devices.end(),[&](const UsbIosDevice& d){
+            return d.connection_type=="USB" && d.device_id==id;
+        })) id=-1;
+    }
+    bool attached() const { return id>=0; }
+};
 struct NetSocket {
     SOCKET sock;
     ~NetSocket(){ closesocket(sock); }
@@ -369,6 +395,7 @@ struct UsbFiles::State {
     std::atomic<uint64_t> bytes{0};
     Str deviceModel,deviceOS;
     UsbLinkEvidence link{};
+    VerifiedAttachment attachment;
     std::map<Str,JsonObject> progress;
     uint64_t sampleBytes=0;
     double speed=0;
@@ -382,7 +409,7 @@ struct UsbFiles::State {
         if(preview) {
             paired=true;
             cfg.enabled=true;
-            cfg.roots={{L"preview1",L"项目素材",L"D:\\Studio\\项目素材",true,true},{L"preview2",L"交付文件",L"D:\\Studio\\交付文件",true,true}};
+            cfg.roots={{L"preview1",L"场景模型.blend",L"D:\\Studio\\场景模型.blend",true,true,true},{L"preview2",L"交付文件",L"D:\\Studio\\交付文件",true,true}};
             link={true,2,10000};
             deviceModel=L"iPad Pro"; deviceOS=L"iPadOS 26";
             bytes=2782182833ULL;
@@ -403,7 +430,8 @@ struct UsbFiles::State {
         });
     }
     void cancelLocked(){
-        ++epoch; progress.clear(); link={};
+        ++epoch; progress.clear();
+        if(!paired || !cfg.enabled) { attachment={}; link={}; }
         for(auto sock:active) if(sock!=INVALID_SOCKET) shutdown(sock,SD_BOTH);
     }
     ~State(){
@@ -424,7 +452,15 @@ struct UsbFiles::State {
                 // Empty root lists must also reach the iPad after the last share is removed.
                 snapshot=cfg; currentEpoch=epoch.load(); lastEpoch=currentEpoch;
             }
-            for(const auto& device:UsbMuxClient::ListUsbDevices()){
+            auto devices=UsbMuxClient::ListUsbDevices();
+            {
+                std::lock_guard guard(mutex);
+                if(!connected && currentEpoch==epoch.load()) {
+                    attachment.observe(devices);
+                    if(!attachment.attached()) link={};
+                }
+            }
+            for(const auto& device:devices){
                 if(device.connection_type!="USB" || stop.stop_requested() || currentEpoch!=epoch.load()) continue;
                 NetSocket connection{UsbMuxClient::ConnectToDevicePort(device.device_id,static_cast<uint16_t>(27425+index))};
                 SOCKET sock=connection.sock; if(sock==INVALID_SOCKET) continue;
@@ -438,7 +474,12 @@ struct UsbFiles::State {
                 bool authorized=false;
                 try{
                     { Secret secret; handshake(sock,secret.value); }
-                    authorized=true; ++connected;
+                    {
+                        std::lock_guard guard(mutex);
+                        require(currentEpoch==epoch.load(),L"offline");
+                        authorized=true; ++connected;
+                        attachment.id=device.device_id;
+                    }
                     if(connected.load()==1 || index==1) {
                         auto evidence=QuerySingleIosUsbLinkEvidence();
                         std::lock_guard guard(mutex);
@@ -490,7 +531,7 @@ struct UsbFiles::State {
                 } catch(...){ std::lock_guard guard(mutex); error=L"io"; }
                 if(authorized) {
                     std::lock_guard guard(mutex);
-                    if(--connected==0) link={};
+                    --connected;
                     if(index==1) {
                         // Invalidate successful and active batches on disconnect. Preserve
                         // a reported error until a new scan starts or the user clears it.
@@ -519,7 +560,8 @@ void UsbFiles::Command(HWND owner,const Str& json){
         if(s.preview && cmd!=L"files_clear") return;
         if(cmd==L"files_clear"){ ClearCache(); return; }
         fs::path chosen;
-        if(cmd==L"files_add"){ chosen=selectFolder(owner); if(chosen.empty()) return; }
+        const bool file=req.GetNamedBoolean(L"file",false);
+        if(cmd==L"files_add"){ chosen=selectShare(owner,file); if(chosen.empty()) return; }
         std::lock_guard guard(s.mutex);
         Config cfg=s.cfg;
         if(cmd==L"files_pair"){
@@ -544,7 +586,7 @@ void UsbFiles::Command(HWND owner,const Str& json){
             for(auto& r:cfg.roots){
                 require(!eq(r.name,name) && !eq(r.path.wstring(),chosen.wstring()),L"folder");
             }
-            cfg.roots.push_back({guid(),name,chosen,true,sync});
+            cfg.roots.push_back({guid(),name,chosen,true,sync,file});
         }else return;
         saveConfig(cfg); s.cfg=std::move(cfg);s.cancelLocked();
         if(!s.cfg.enabled) {
@@ -573,11 +615,12 @@ Str UsbFiles::Status(bool force){
         if(s.preview) {
             JsonObject p; field(p,L"phase",i?L"complete":L"syncing");
             number(p,L"done",i?134217728:644245094); number(p,L"total",i?134217728:1073741824);
-            number(p,L"filesDone",i?12:14); number(p,L"filesTotal",i?12:23);
-            field(p,L"current",i?L"":L"素材.mov"); r.Insert(L"progress",p);
+            number(p,L"filesDone",i?12:0); number(p,L"filesTotal",i?12:1);
+            field(p,L"current",i?L"":L"场景模型.blend"); r.Insert(L"progress",p);
         } else if(it!=s.progress.end()) r.Insert(L"progress",it->second);
     }
-    field(o,L"event",L"files");flag(o,L"paired",s.paired);flag(o,L"connected",s.connected>0||s.preview);
+    field(o,L"event",L"files");flag(o,L"paired",s.paired);flag(o,L"connected",s.paired && s.cfg.enabled && (s.connected>0||s.attachment.attached()||s.preview));
+    flag(o,L"channelOpen",s.connected>0||s.preview);
     number(o,L"bytes",static_cast<double>(s.bytes.load()));field(o,L"error",s.error);
     number(o,L"revision",static_cast<double>(s.epoch.load()));
     Str json=o.Stringify().c_str();

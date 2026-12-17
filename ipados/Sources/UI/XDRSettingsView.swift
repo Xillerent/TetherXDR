@@ -446,37 +446,76 @@ struct USBFilesSettingsView: View {
     @State private var registering = false
     @State private var confirmRemoval = false
     @State private var confirmReset = false
+    @State private var confirmRecovery = false
+    @State private var allowRecovery = false
+    @State private var locationOn = UserDefaults.standard.string(forKey: "USBFileDomain") != nil
+    @State private var queryID = UUID()
 
-    private func refreshLocation() {
-        guard !registering else { return }
-        registering = true
-        USBFiles.registered { _, error in
-            token = USBFiles.token
-            registering = false
-            if let error { notice = error.localizedDescription }
+    private func diagnostic(_ error: Error) -> String {
+        let failure = error as NSError
+        let detail = " (" + failure.domain + " " + String(failure.code) + ")"
+        switch USBFiles.installationIssue ?? (error as? USBFiles.LocationError) {
+        case .extensionUnavailable:
+            return text("未找到文件扩展。请签装时保留并签名 TetherXDRFiles.appex。应用内同步仍可使用。",
+                        "Files extension missing. Include and sign TetherXDRFiles.appex. In-app sync remains available.")
+        case .invalidIdentity:
+            return text("文件扩展与主应用的标识不匹配。请一起重新签名并安装。", "App and extension IDs do not match. Sign and install them together.")
+        case .notRegistered:
+            return text("系统没有登记新位置，请重试。", "The system did not register the new location. Retry.")
+        case .timeout:
+            return text("查询文件位置超时，请重试。", "Files location lookup timed out. Please retry.")
+        default:
+            return error.localizedDescription + detail + text("。请检查签装时是否保留文件扩展，再尝试重置。", " Check extension signing and retry the reset.")
         }
     }
 
-    private func resetLocation() {
+    private func refreshLocation() {
+        guard !registering else { return }
+        if let issue = USBFiles.installationIssue {
+            locationOn = false
+            notice = diagnostic(issue)
+            return
+        }
+        let request = UUID()
+        queryID = request
+        USBFiles.registered { id, error in
+            guard queryID == request, !registering else { return }
+            token = USBFiles.token
+            if let error { notice = diagnostic(error); return }
+            locationOn = id != nil
+        }
+    }
+
+    private func resetLocation(force: Bool = false) {
+        queryID = UUID()
         registering = true
-        notice = text("正在等待更改并重置位置…", "Waiting for changes and resetting location…")
-        USBFiles.resetLocation { error in
+        allowRecovery = false
+        notice = text("正在重新注册文件位置…", "Registering the Files location…")
+        USBFiles.resetLocation(force: force) { error in
             registering = false
             token = USBFiles.token
-            if let error { notice = error.localizedDescription }
-            else { notice = text("位置已重新注册", "Location registered again") }
+            locationOn = UserDefaults.standard.string(forKey: "USBFileDomain") != nil
+            if let error {
+                notice = diagnostic(error)
+                allowRecovery = !force && USBFiles.installationIssue == nil && locationOn
+            } else {
+                notice = text("已重新注册。请在“文件”→“浏览”→“编辑”中打开新位置。", "Registered again. Enable the location in Files → Browse → Edit.")
+            }
             sync.settingsChanged()
         }
     }
 
     private func changeLocation(_ enabled: Bool) {
+        queryID = UUID()
         registering = true
+        allowRecovery = false
         notice = enabled ? text("正在启用…", "Enabling…") : text("正在等待文件更改完成…", "Waiting for file changes…")
         USBFiles.setEnabled(enabled) { error in
             registering = false
             token = USBFiles.token
-            if let error { notice = error.localizedDescription }
-            else { notice = token == nil ? text("文件位置已停用", "Location disabled") : text("文件位置已启用", "Location enabled") }
+            locationOn = UserDefaults.standard.string(forKey: "USBFileDomain") != nil
+            if let error { notice = diagnostic(error) }
+            else { notice = locationOn ? text("文件位置已启用", "Location enabled") : text("文件位置已停用", "Location disabled") }
             sync.settingsChanged()
         }
     }
@@ -486,10 +525,10 @@ struct USBFilesSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Text(text("首次启用 Apple 文件位置后，在 Windows 文件传输中输入配对码。之后可自动连接。",
-                          "Enable the Apple Files location, then enter the pairing code in Windows File Transfer once. Future connections are automatic."))
+                Text(text("在 Windows 文件传输中输入配对码。应用内同步可独立使用。",
+                          "Enter this code in Windows File Transfer. In-app sync works independently of Apple Files."))
                 Toggle(text("Apple 文件位置", "Apple Files Location"), isOn: Binding(
-                    get: { token != nil },
+                    get: { locationOn },
                     set: { enabled in
                         if enabled { changeLocation(true) } else { confirmRemoval = true }
                     }))
@@ -508,8 +547,19 @@ struct USBFilesSettingsView: View {
                         Button(text("取消", "Cancel"), role: .cancel) {}
                         Button(text("重置", "Reset")) { resetLocation() }
                     } message: {
-                        Text(text("先等待系统处理文件更改，再移除离线副本并重新注册。保留配对码和 SyncRoots。", "After pending changes finish, offline copies will be removed and the location registered again. Pairing and SyncRoots are kept."))
+                        Text(text("先等待系统完成文件更改，再移除旧位置及离线副本并注册新位置。保留配对码和 SyncRoots。", "Wait for pending changes, remove the old location and offline copies, then register a new location. Pairing and SyncRoots are preserved."))
                     }
+                if allowRecovery {
+                    Button(text("移除失效位置并重建…", "Remove broken location and rebuild…"), role: .destructive) { confirmRecovery = true }
+                        .disabled(registering)
+                        .alert(text("跳过等待并移除位置？", "Remove without waiting?"), isPresented: $confirmRecovery) {
+                            Button(text("取消", "Cancel"), role: .cancel) {}
+                            Button(text("移除并重建", "Remove and rebuild"), role: .destructive) { resetLocation(force: true) }
+                        } message: {
+                            Text(text("此操作可能丢失系统“文件”中尚未上传的修改和离线副本。请先另存重要文件。Windows 原件和 SyncRoots 保留。",
+                                      "Unsynced changes in Apple Files and offline copies may be lost. Save important files elsewhere first. Windows originals and SyncRoots are kept."))
+                        }
+                }
                 if let token {
                     Text(token).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                     Button(text("复制配对码", "Copy Pairing Code")) {
@@ -525,11 +575,18 @@ struct USBFilesSettingsView: View {
                     .onChange(of: automatic) { _, _ in sync.settingsChanged() }
                 if !sync.status.isEmpty { Text(sync.status).font(.footnote) }
             } footer: {
-                Text(text("前台同步 Windows 授权文件夹至本 App 的 Documents/SyncRoots。原 Sync 数据保留。删除不会同步。",
-                          "Syncs authorized Windows folders to Documents/SyncRoots while in the foreground. Existing Sync data is preserved. Deletions are never propagated."))
+                Text(text("前台同步授权的文件或文件夹至本 App 的 Documents/SyncRoots。原 Sync 数据保留。删除不会同步。",
+                          "Syncs authorized files and folders to Documents/SyncRoots while in the foreground. Existing Sync data is preserved. Deletions are never propagated."))
             }
         }
-        .onAppear { refreshLocation() }
+        .onAppear {
+            if token == nil {
+                _ = USBFiles.pairingIdentity()
+                token = USBFiles.token
+                sync.settingsChanged()
+            }
+            refreshLocation()
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { refreshLocation() }
         }

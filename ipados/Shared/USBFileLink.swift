@@ -4,6 +4,29 @@ import CryptoKit
 import Darwin
 
 enum USBFiles {
+    enum LocationError: Error { case extensionUnavailable, invalidIdentity, notRegistered, timeout }
+    // The containing app can still pair and sync when a sideload omitted the Files extension.
+    static var installationIssue: LocationError? {
+        guard let folder = Bundle.main.builtInPlugInsURL,
+              let urls = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil),
+              let provider = urls.compactMap({ Bundle(url: $0) }).first(where: { bundle in
+                  let ext = bundle.infoDictionary?["NSExtension"] as? [String: Any]
+                  return ext?["NSExtensionPointIdentifier"] as? String == "com.apple.fileprovider-nonui"
+              }), let executable = provider.executableURL,
+              FileManager.default.fileExists(atPath: executable.path) else { return .extensionUnavailable }
+        guard let appID = Bundle.main.bundleIdentifier, let extID = provider.bundleIdentifier,
+              extID.hasPrefix(appID + ".") else { return .invalidIdentity }
+        return nil
+    }
+    static func pairingIdentity() -> String {
+        let prefs = UserDefaults.standard
+        if let id = prefs.string(forKey: "USBFileDomain") ?? prefs.string(forKey: "USBLastDomain") {
+            return id.components(separatedBy: ".reset.")[0]
+        }
+        let seed = "txdr-" + UUID().uuidString
+        prefs.set(seed, forKey: "USBLastDomain")
+        return seed
+    }
     private static var refreshTimer: DispatchSourceTimer?
     static func setRefreshing(_ active: Bool) {
         DispatchQueue.main.async {
@@ -23,15 +46,36 @@ enum USBFiles {
         }
     }
     static func code(_ id: String) -> String {
-        SHA256.hash(data: Data(id.utf8)).prefix(8).map { String(format: "%02X", $0) }.joined()
+        let seed = id.components(separatedBy: ".reset.")[0]
+        return SHA256.hash(data: Data(seed.utf8)).prefix(8).map { String(format: "%02X", $0) }.joined()
     }
-    static var token: String? { UserDefaults.standard.string(forKey: "USBFileDomain").map(code) }
-    // Reuse the domain identifier so the pairing code remains unchanged.
-    static func resetLocation(completion: @escaping (Error?) -> Void) {
-        setEnabled(false) { error in
+    static var token: String? {
+        let prefs = UserDefaults.standard
+        return (prefs.string(forKey: "USBFileDomain") ?? prefs.string(forKey: "USBLastDomain")).map(code)
+    }
+    // A fresh system identifier avoids a tombstoned location. The seed used by both
+    // processes stays unchanged, so pairing, conflict baselines and SyncRoots survive.
+    static func resetLocation(force: Bool = false, completion: @escaping (Error?) -> Void) {
+        if let issue = installationIssue { completion(issue); return }
+        let seed = pairingIdentity()
+        let restore: (Error?) -> Void = { error in
             if let error { completion(error); return }
-            setEnabled(true, completion: completion)
+            let fresh = seed + ".reset." + UUID().uuidString
+            let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(rawValue: fresh),
+                                              displayName: "TetherXDR · PC")
+            NSFileProviderManager.add(domain) { issue in
+                registered { id, queryIssue in
+                    if let issue = issue ?? queryIssue { completion(issue); return }
+                    guard id == fresh else { completion(LocationError.notRegistered); return }
+                    if let manager = NSFileProviderManager(for: domain) {
+                        manager.signalEnumerator(for: .rootContainer) { _ in }
+                        manager.signalEnumerator(for: .workingSet) { _ in }
+                    }
+                    completion(nil)
+                }
+            }
         }
+        setEnabled(false, forceRemoval: force, completion: restore)
     }
     static func registered(completion: @escaping (String?, Error?) -> Void) {
         NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
@@ -53,7 +97,8 @@ enum USBFiles {
             }
         }
     }
-    static func setEnabled(_ enabled: Bool, completion: @escaping (Error?) -> Void) {
+    static func setEnabled(_ enabled: Bool, forceRemoval: Bool = false, completion: @escaping (Error?) -> Void) {
+        if enabled, let issue = installationIssue { completion(issue); return }
         NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
             if let error { DispatchQueue.main.async { completion(error) }; return }
             let existing = domains.first { $0.identifier.rawValue.hasPrefix("txdr-") }
@@ -62,11 +107,16 @@ enum USBFiles {
             }
             if enabled {
                 if existing != nil { finish(nil); return }
-                let identifier = UserDefaults.standard.string(forKey: "USBLastDomain") ?? ("txdr-" + UUID().uuidString)
+                let identifier = pairingIdentity()
                 let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(rawValue: identifier),
                                                   displayName: "TetherXDR · PC")
                 NSFileProviderManager.add(domain, completionHandler: finish)
             } else if let existing {
+                if forceRemoval {
+                    // Only after the separate destructive confirmation in the containing app.
+                    NSFileProviderManager.remove(existing, completionHandler: finish)
+                    return
+                }
                 guard let manager = NSFileProviderManager(for: existing) else {
                     finish(URLError(.resourceUnavailable))
                     return

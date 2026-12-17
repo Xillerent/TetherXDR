@@ -36,6 +36,7 @@ private final class Entry: NSObject, NSFileProviderItem {
     let write: Bool
     let length: Int64
     let version: String
+    let wireVersion: String
     let timestamp: Double
     init(_ path: String, _ info: [String: Any]) {
         self.path = path
@@ -43,6 +44,7 @@ private final class Entry: NSObject, NSFileProviderItem {
         write = info["write"] as? Bool ?? false
         length = (info["size"] as? NSNumber)?.int64Value ?? 0
         let baseVersion = info["version"] as? String ?? "1"
+        wireVersion = baseVersion
         version = info["rootID"].map { baseVersion + ":" + String(describing: $0) } ?? baseVersion
         timestamp = info["modified"] as? Double ?? 0
     }
@@ -175,7 +177,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 var offset: Int64 = 0
                 while offset < item.length {
                     if p.isCancelled { throw CocoaError(.userCancelled) }
-                    let (_, chunk) = try self.link.request(["op":"read", "path":item.path, "offset":offset, "version":item.version, "length":1048576])
+                    let (_, chunk) = try self.link.request(["op":"read", "path":item.path, "offset":offset, "version":item.wireVersion, "length":1048576])
                     guard !chunk.isEmpty, offset + Int64(chunk.count) <= item.length else { throw CocoaError(.fileReadCorruptFile) }
                     try file.write(contentsOf: chunk)
                     offset += Int64(chunk.count)
@@ -240,7 +242,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 let result: Entry
                 if changedFields.contains(.contents) {
                     guard let newContents, let base = String(data: version.contentVersion, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
-                    result = try self.upload(path, newContents, base, p)
+                    let original = try self.stat(path)
+                    guard original.version == base, !original.dir, original.write else { throw CocoaError(.fileWriteFileExists) }
+                    result = try self.upload(path, newContents, original.wireVersion, p)
                 } else { result = try self.stat(path) }
                 p.completedUnitCount = p.totalUnitCount
                 completionHandler(result, [], false, nil)

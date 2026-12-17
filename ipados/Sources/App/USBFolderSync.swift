@@ -118,7 +118,7 @@ final class USBFolderSync: ObservableObject {
     private func current() -> UInt64? {
         lock.lock()
         defer { lock.unlock() }
-        return active && UserDefaults.standard.bool(forKey: Self.enabledKey) ? epoch : nil
+        return active && USBFiles.token != nil ? epoch : nil
     }
 
     private func check(_ generation: UInt64) throws {
@@ -138,7 +138,10 @@ final class USBFolderSync: ObservableObject {
             self.scheduled = false
             do {
                 try self.sync(generation)
-                self.publish("同步完成 / Sync complete")
+                try self.check(generation)
+                if UserDefaults.standard.bool(forKey: Self.enabledKey) {
+                    self.publish(self.seenRoots.isEmpty ? "已连接，等待同步项目 / Connected, waiting for sync items" : "同步完成 / Sync complete")
+                } else { self.publish("文件通道已连接 / Files connected") }
             } catch Failure.stopped {
             } catch {
                 self.clearLink()
@@ -170,7 +173,7 @@ final class USBFolderSync: ObservableObject {
         guard let items = reply["items"] as? [[String: Any]] else { throw Failure.invalid }
         var entries: [String: Entry] = [:]
         for item in items {
-            guard let name = item["name"] as? String, validName(name),
+            guard let name = item["name"] as? String, validName(name, top: path.isEmpty),
                   let dir = item["dir"] as? Bool, let version = item["version"] as? String else { continue }
             entries[name] = Entry(dir: dir, size: (item["size"] as? NSNumber)?.int64Value ?? 0,
                                   version: version, writable: item["write"] as? Bool ?? false,
@@ -205,9 +208,9 @@ final class USBFolderSync: ObservableObject {
         }
     }
 
-    private func validName(_ name: String) -> Bool {
+    private func validName(_ name: String, top: Bool = false) -> Bool {
         !name.isEmpty && name != "." && name != ".." && !name.contains("/") &&
-        !name.contains("\\") && !name.contains("\0") && !name.hasPrefix(".")
+        !name.contains("\\") && !name.contains("\0") && (top || !name.hasPrefix("."))
     }
 
     private func sync(_ generation: UInt64) throws {
@@ -216,7 +219,10 @@ final class USBFolderSync: ObservableObject {
         if epoch == generation && link == nil { link = USBFileLink(port: 27426, token: token) }
         lock.unlock()
         try check(generation)
+        // Keep the authenticated USB session alive even with no active transfers.
+        // A root listing exchanges metadata only. Never touch local content while paused.
         let roots = try list("", generation: generation)
+        guard UserDefaults.standard.bool(forKey: Self.enabledKey) else { return }
         let docs = try fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         let base = docs.appendingPathComponent("SyncRoots", isDirectory: true)
         try rejectLink(base)
@@ -226,9 +232,13 @@ final class USBFolderSync: ObservableObject {
         try fm.createDirectory(at: support, withIntermediateDirectories: true)
         let selected = roots.keys.sorted().filter {
             guard let entry = roots[$0] else { return false }
-            return entry.dir && entry.sync && entry.writable
+            return entry.sync && entry.writable
         }
-        guard !selected.isEmpty else { throw Failure.noRoot }
+        guard !selected.isEmpty else {
+            seenRoots.removeAll()
+            completedRoots.removeAll()
+            return
+        }
         // Materialize every new root before starting a potentially large file.
         let ordered = selected.filter { !seenRoots.contains(roots[$0]!.rootID) }
                     + selected.filter { seenRoots.contains(roots[$0]!.rootID) }
@@ -245,6 +255,7 @@ final class USBFolderSync: ObservableObject {
             targets.append((remote, local, stateURL, entry.rootID))
         }
         seenRoots = Set(selected.compactMap { roots[$0]?.rootID })
+        completedRoots.formIntersection(seenRoots)
         var firstFailure: Error?
         for (remote, local, stateURL, remoteID) in targets {
             try check(generation)
@@ -265,7 +276,9 @@ final class USBFolderSync: ObservableObject {
                     catch { throw Failure.baseline }
                 }
                 var plan: [Transfer] = []
-                try scan(local, remote: remote, relative: "", stamps: stamps, plan: &plan, generation: generation)
+                guard let root = roots[remote] else { throw Failure.changed }
+                try scan(local, remote: remote, relative: "", stamps: stamps, plan: &plan,
+                         generation: generation, singleFile: root.dir ? nil : root)
                 scanning = false
                 plannedFiles = Int64(plan.count)
                 if !plan.isEmpty {
@@ -318,12 +331,23 @@ final class USBFolderSync: ObservableObject {
 
     // Plan only changed files. Directory enumeration and hashing run once per cycle.
     private func scan(_ local: URL, remote: String, relative: String,
-                      stamps: [String: Stamp], plan: inout [Transfer], generation: UInt64) throws {
+                      stamps: [String: Stamp], plan: inout [Transfer], generation: UInt64,
+                      singleFile: Entry? = nil) throws {
         try check(generation)
-        let remoteItems = try list(remote, generation: generation)
-        let localItems = try fm.contentsOfDirectory(at: local, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        let remoteItems: [String: Entry]
+        let localItems: [URL]
+        if let singleFile {
+            // Never enumerate a single-file grant's siblings, including local conflict copies.
+            let only = local.appendingPathComponent(remote)
+            try rejectLink(only)
+            remoteItems = [remote: singleFile]
+            localItems = fm.fileExists(atPath: only.path) ? [only] : []
+        } else {
+            remoteItems = try list(remote, generation: generation)
+            localItems = try fm.contentsOfDirectory(at: local, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        }
         var locals: [String: (URL, Bool)] = [:]
-        for url in localItems where validName(url.lastPathComponent) {
+        for url in localItems where validName(url.lastPathComponent, top: singleFile != nil) {
             let props = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
             if props.isSymbolicLink == true { throw Failure.unsafeLink }
             locals[url.lastPathComponent] = (url, props.isDirectory == true)
@@ -331,7 +355,7 @@ final class USBFolderSync: ObservableObject {
         for name in Set(locals.keys).union(remoteItems.keys).sorted() {
             try check(generation)
             let path = relative.isEmpty ? name : relative + "/" + name
-            let remotePath = remote + "/" + name
+            let remotePath = singleFile == nil ? remote + "/" + name : remote
             let url = local.appendingPathComponent(name)
             try rejectLink(url)
             let item = remoteItems[name]

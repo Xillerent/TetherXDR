@@ -443,7 +443,19 @@ struct USBFilesSettingsView: View {
     @State private var token = USBFiles.token
     @State private var notice = ""
     @State private var registering = false
-    @State private var preservedPath = UserDefaults.standard.string(forKey: "USBPreservedFilesPath")
+    @State private var confirmRemoval = false
+
+    private func changeLocation(_ enabled: Bool) {
+        registering = true
+        notice = enabled ? text("正在启用…", "Enabling…") : text("正在等待文件更改完成…", "Waiting for file changes…")
+        USBFiles.setEnabled(enabled) { error in
+            registering = false
+            token = USBFiles.token
+            if let error { notice = error.localizedDescription }
+            else { notice = token == nil ? text("文件位置已停用", "Location disabled") : text("文件位置已启用", "Location enabled") }
+            sync.settingsChanged()
+        }
+    }
 
     private func text(_ zh: String, _ en: String) -> String { chinese ? zh : en }
 
@@ -455,22 +467,17 @@ struct USBFilesSettingsView: View {
                 Toggle(text("Apple 文件位置", "Apple Files Location"), isOn: Binding(
                     get: { token != nil },
                     set: { enabled in
-                        registering = true
-                        USBFiles.setEnabled(enabled) { error in
-                            registering = false
-                            token = USBFiles.token
-                            preservedPath = UserDefaults.standard.string(forKey: "USBPreservedFilesPath")
-                            if let error { notice = error.localizedDescription }
-                            else { notice = enabled ? text("文件位置已启用", "Files location enabled") : text("已停用，保留未同步的本地更改", "Location disabled; unsynced changes kept") }
-                            sync.settingsChanged()
-                        }
+                        if enabled { changeLocation(true) } else { confirmRemoval = true }
                     }))
                 .disabled(registering)
-                Text(text("系统“文件”负责位置显示。停用会移除离线副本，保留未同步的更改。", "Visibility is managed by Files. Disabling removes offline copies and keeps unsynced changes.")).font(.footnote)
-                if let preservedPath {
-                    Text(text("停用时保留的数据", "Data preserved on removal")).font(.footnote)
-                    Text(preservedPath).font(.caption).textSelection(.enabled)
+                .alert(text("停用文件位置？", "Disable Files location?"), isPresented: $confirmRemoval) {
+                    Button(text("取消", "Cancel"), role: .cancel) {}
+                    Button(text("停用", "Disable"), role: .destructive) { changeLocation(false) }
+                } message: {
+                    Text(text("将先等待文件更改完成，再移除系统中的位置和离线副本。Windows 原件和 SyncRoots 不受影响。",
+                              "After pending changes finish, the location and offline copies will be removed. Windows originals and SyncRoots are kept."))
                 }
+                Text(text("位置在系统“文件”中单独显示或隐藏。", "Apple Files controls whether this location is visible.")).font(.footnote)
                 if let token {
                     Text(token).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                     Button(text("复制配对码", "Copy Pairing Code")) {

@@ -55,9 +55,27 @@ enum USBFiles {
                                                   displayName: "TetherXDR · PC")
                 NSFileProviderManager.add(domain, completionHandler: finish)
             } else if let existing {
-                NSFileProviderManager.remove(existing, mode: .preserveDirtyUserData) { url, error in
-                    if let url { UserDefaults.standard.set(url.path, forKey: "USBPreservedFilesPath") }
-                    finish(error)
+                guard let manager = NSFileProviderManager(for: existing) else {
+                    finish(URLError(.resourceUnavailable))
+                    return
+                }
+                // iPadOS has no preserve-data removal mode. Never unregister after a
+                // failed or timed-out drain, including a late callback after timeout.
+                DispatchQueue.main.async {
+                    var pending = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
+                        guard pending else { return }
+                        pending = false
+                        finish(URLError(.timedOut))
+                    }
+                    manager.waitForChanges(below: .rootContainer) { error in
+                        DispatchQueue.main.async {
+                            guard pending else { return }
+                            pending = false
+                            if let error { finish(error); return }
+                            NSFileProviderManager.remove(existing, completionHandler: finish)
+                        }
+                    }
                 }
             } else {
                 finish(nil)

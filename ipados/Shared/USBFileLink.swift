@@ -26,6 +26,13 @@ enum USBFiles {
         SHA256.hash(data: Data(id.utf8)).prefix(8).map { String(format: "%02X", $0) }.joined()
     }
     static var token: String? { UserDefaults.standard.string(forKey: "USBFileDomain").map(code) }
+    // Reuse the domain identifier so the pairing code remains unchanged.
+    static func resetLocation(completion: @escaping (Error?) -> Void) {
+        setEnabled(false) { error in
+            if let error { completion(error); return }
+            setEnabled(true, completion: completion)
+        }
+    }
     static func registered(completion: @escaping (String?, Error?) -> Void) {
         NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
             let id = domains.first { $0.identifier.rawValue.hasPrefix("txdr-") }?.identifier.rawValue
@@ -35,7 +42,12 @@ enum USBFiles {
                         UserDefaults.standard.set(id, forKey: "USBFileDomain")
                         UserDefaults.standard.set(id, forKey: "USBLastDomain")
                     }
-                    else { UserDefaults.standard.removeObject(forKey: "USBFileDomain") }
+                    else {
+                        if let previous = UserDefaults.standard.string(forKey: "USBFileDomain") {
+                            UserDefaults.standard.set(previous, forKey: "USBLastDomain")
+                        }
+                        UserDefaults.standard.removeObject(forKey: "USBFileDomain")
+                    }
                 }
                 completion(id, error)
             }
@@ -94,6 +106,14 @@ final class USBFileLink: @unchecked Sendable {
     private var interruptFD: Int32 = -1
     private var cancelled = false
     private var advertisedChunk = 131_072
+    private var needsDeviceInfo = false
+    private static var deviceModel: String {
+        var size = 0
+        guard sysctlbyname("hw.machine", nil, &size, nil, 0) == 0, size > 0 else { return "iPad" }
+        var bytes = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("hw.machine", &bytes, &size, nil, 0) == 0 else { return "iPad" }
+        return String(cString: bytes)
+    }
     var uploadChunk: Int {
         stateLock.lock(); defer { stateLock.unlock() }
         return advertisedChunk
@@ -189,6 +209,7 @@ final class USBFileLink: @unchecked Sendable {
         try send(pad + clientProof)
         guard HMAC<SHA256>.isValidAuthenticationCode(try read(32), authenticating: Data([2]) + host + pad, using: key)
         else { throw URLError(.userAuthenticationRequired) }
+        needsDeviceInfo = true
     }
     func request(_ body: [String: Any], data: Data = Data()) throws -> ([String: Any], Data) {
         lock.lock(); defer { lock.unlock() }
@@ -200,6 +221,11 @@ final class USBFileLink: @unchecked Sendable {
             do {
                 if socketFD < 0 { try connect() }
                 var request = body
+                if needsDeviceInfo {
+                    request["deviceModel"] = Self.deviceModel
+                    let version = ProcessInfo.processInfo.operatingSystemVersion
+                    request["deviceOS"] = "iPadOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+                }
                 request["bytes"] = data.count
                 let header = try JSONSerialization.data(withJSONObject: request)
                 guard header.count <= 65536, data.count <= 1048576 else { throw CocoaError(.fileWriteInvalidFileName) }
@@ -211,6 +237,7 @@ final class USBFileLink: @unchecked Sendable {
                     throw CocoaError(.fileReadCorruptFile)
                 }
                 let payload = try read(reply["bytes"] as? Int ?? 0)
+                needsDeviceInfo = false
                 if let err = reply["error"] as? String {
                     switch err {
                     case "missing": throw CocoaError(.fileNoSuchFile)

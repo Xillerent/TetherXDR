@@ -20,6 +20,26 @@ final class USBFolderSync: ObservableObject {
         let modified: Date
         let hash: String
     }
+    private var completedRoots: Set<String> = []
+    private var reporting = false
+    private var progressSupported = false
+    private var progressRoot = ""
+    private var progressDone: Int64 = 0
+    private var progressFiles: Int64 = 0
+    private var plannedBytes: Int64 = 0
+    private var plannedFiles: Int64 = 0
+    private var scanning = false
+    private struct Transfer {
+        let local: URL
+        let path: String
+        let remotePath: String
+        let url: URL
+        let item: Entry?
+        let localHash: String?
+    }
+    private var progressCurrent = ""
+    private var lastProgress: TimeInterval = 0
+    private var dirtyStamps = 0
     private var hashes: [String: CachedHash] = [:] // queue-owned
     private func localHash(_ url: URL) throws -> String {
         let values = try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
@@ -35,6 +55,7 @@ final class USBFolderSync: ObservableObject {
         return try hash(url)
     }
     private func clearLink() {
+        completedRoots.removeAll()
         lock.lock()
         let old = link
         link = nil
@@ -145,6 +166,7 @@ final class USBFolderSync: ObservableObject {
 
     private func list(_ path: String, generation: UInt64) throws -> [String: Entry] {
         let (reply, _) = try request(["op": "list", "path": path], generation: generation)
+        if path.isEmpty { progressSupported = reply["progressV1"] as? Bool == true }
         guard let items = reply["items"] as? [[String: Any]] else { throw Failure.invalid }
         var entries: [String: Entry] = [:]
         for item in items {
@@ -156,6 +178,31 @@ final class USBFolderSync: ObservableObject {
                                   rootID: item["rootID"] as? String ?? name)
         }
         return entries
+    }
+
+    // Totals are unknown until traversal finishes.
+    private func progress(_ phase: String, current path: String? = nil, force: Bool = false, generation: UInt64) throws {
+        if let path { progressCurrent = path }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard reporting, progressSupported, !progressRoot.isEmpty, force || now - lastProgress >= 0.3 else { return }
+        lastProgress = now
+        _ = try request(["op": "progress", "path": "", "rootID": progressRoot, "phase": phase,
+                         "done": progressDone, "total": scanning ? 0 : plannedBytes,
+                         "filesDone": progressFiles, "filesTotal": scanning ? 0 : plannedFiles,
+                         "current": progressCurrent], generation: generation)
+    }
+
+    private func fileFinished(generation: UInt64) throws {
+        progressFiles += 1
+        try progress("syncing", generation: generation)
+    }
+
+    private func saveChanged(_ stamps: [String: Stamp], to url: URL) throws {
+        dirtyStamps += 1
+        if dirtyStamps >= 64 {
+            try save(stamps, to: url)
+            dirtyStamps = 0
+        }
     }
 
     private func validName(_ name: String) -> Bool {
@@ -185,7 +232,7 @@ final class USBFolderSync: ObservableObject {
         // Materialize every new root before starting a potentially large file.
         let ordered = selected.filter { !seenRoots.contains(roots[$0]!.rootID) }
                     + selected.filter { seenRoots.contains(roots[$0]!.rootID) }
-        var targets: [(String, URL, URL)] = []
+        var targets: [(String, URL, URL, String)] = []
         for remote in ordered {
             try check(generation)
             guard let entry = roots[remote] else { continue }
@@ -195,22 +242,48 @@ final class USBFolderSync: ObservableObject {
             try fm.createDirectory(at: local, withIntermediateDirectories: true)
             try rejectLink(local)
             let stateURL = support.appendingPathComponent("usb-sync-" + rootID + ".json")
-            targets.append((remote, local, stateURL))
+            targets.append((remote, local, stateURL, entry.rootID))
         }
         seenRoots = Set(selected.compactMap { roots[$0]?.rootID })
         var firstFailure: Error?
-        for (remote, local, stateURL) in targets {
+        for (remote, local, stateURL, remoteID) in targets {
             try check(generation)
-            do {
+            progressRoot = remoteID
+            progressDone = 0
+            progressFiles = 0
+            plannedBytes = 0
+            plannedFiles = 0
+            progressCurrent = ""
+            dirtyStamps = 0
+            scanning = true
+            reporting = !completedRoots.contains(remoteID)
             var stamps: [String: Stamp] = [:]
-            if fm.fileExists(atPath: stateURL.path) {
-                do { stamps = try JSONDecoder().decode([String: Stamp].self, from: Data(contentsOf: stateURL)) }
-                catch { throw Failure.baseline }
-            }
-            try reconcile(local, remote: remote, relative: "", stamps: &stamps, stateURL: stateURL, generation: generation)
-            } catch let error as URLError { throw error }
-            catch {
+            do {
+                try progress("scanning", force: true, generation: generation)
+                if fm.fileExists(atPath: stateURL.path) {
+                    do { stamps = try JSONDecoder().decode([String: Stamp].self, from: Data(contentsOf: stateURL)) }
+                    catch { throw Failure.baseline }
+                }
+                var plan: [Transfer] = []
+                try scan(local, remote: remote, relative: "", stamps: stamps, plan: &plan, generation: generation)
+                scanning = false
+                plannedFiles = Int64(plan.count)
+                if !plan.isEmpty {
+                    reporting = true
+                    try progress("syncing", current: plan[0].path, force: true, generation: generation)
+                    try apply(plan, stamps: &stamps, stateURL: stateURL, generation: generation)
+                }
+                guard progressFiles == plannedFiles, progressDone == plannedBytes else { throw Failure.changed }
+                if dirtyStamps > 0 { try save(stamps, to: stateURL); dirtyStamps = 0 }
+                try progress("complete", current: "", force: true, generation: generation)
+                completedRoots.insert(remoteID)
+            } catch {
+                completedRoots.remove(remoteID)
+                reporting = true
+                if dirtyStamps > 0 { try? save(stamps, to: stateURL) }
+                if error is URLError { throw error }
                 try check(generation)
+                try? progress("error", force: true, generation: generation)
                 if firstFailure == nil { firstFailure = error }
             }
         }
@@ -234,14 +307,18 @@ final class USBFolderSync: ObservableObject {
         defer { try? file.close() }
         var digest = SHA256()
         while let bytes = try file.read(upToCount: 131_072), !bytes.isEmpty {
-            guard current() != nil else { throw Failure.stopped }
+            guard let generation = current() else { throw Failure.stopped }
+            if ProcessInfo.processInfo.systemUptime - lastProgress > 3 && reporting {
+                try progress(scanning ? "scanning" : "syncing", generation: generation)
+            }
             digest.update(data: bytes)
         }
         return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private func reconcile(_ local: URL, remote: String, relative: String,
-                           stamps: inout [String: Stamp], stateURL: URL, generation: UInt64) throws {
+    // Plan only changed files. Directory enumeration and hashing run once per cycle.
+    private func scan(_ local: URL, remote: String, relative: String,
+                      stamps: [String: Stamp], plan: inout [Transfer], generation: UInt64) throws {
         try check(generation)
         let remoteItems = try list(remote, generation: generation)
         let localItems = try fm.contentsOfDirectory(at: local, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -261,15 +338,43 @@ final class USBFolderSync: ObservableObject {
             let own = locals[name]
             if item?.dir == true || own?.1 == true {
                 guard !(item != nil && item?.dir == false), !(own != nil && own?.1 == false) else { throw Failure.typeConflict }
+                if item == nil || own == nil {
+                    if !reporting { reporting = true; try progress("scanning", current: path, force: true, generation: generation) }
+                }
                 if item == nil {
                     _ = try request(["op": "mkdir", "path": remotePath], generation: generation)
                 }
                 if own == nil { try fm.createDirectory(at: url, withIntermediateDirectories: false) }
-                try reconcile(url, remote: remotePath, relative: path, stamps: &stamps, stateURL: stateURL, generation: generation)
+                try scan(url, remote: remotePath, relative: path, stamps: stamps, plan: &plan, generation: generation)
                 continue
             }
             if let item, !item.writable { continue }
+            try progress("scanning", current: path, generation: generation)
             let localHash = try own.map { try self.localHash($0.0) }
+            let old = stamps[path]
+            if let item, let localHash, old?.hash == localHash && old?.version == item.version { continue }
+            if !reporting { reporting = true; try progress("scanning", current: path, force: true, generation: generation) }
+            let size: Int64
+            if let item, localHash == nil || old?.version != item.version {
+                size = item.size
+            } else {
+                guard let length = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { throw Failure.changed }
+                size = Int64(length)
+            }
+            guard size >= 0, size <= 9_007_199_254_740_991 - plannedBytes else { throw Failure.invalid }
+            plannedBytes += size
+            plan.append(Transfer(local: local, path: path, remotePath: remotePath, url: url, item: item, localHash: localHash))
+        }
+    }
+
+    private func apply(_ plan: [Transfer], stamps: inout [String: Stamp], stateURL: URL, generation: UInt64) throws {
+        for transfer in plan {
+            try check(generation)
+            let local = transfer.local, path = transfer.path, remotePath = transfer.remotePath
+            let url = transfer.url, item = transfer.item, localHash = transfer.localHash
+            try rejectLink(local)
+            try rejectLink(url)
+            try progress("syncing", current: path, generation: generation)
             let stamp = stamps[path]
             if let item, let localHash {
                 let localChanged = stamp?.hash != localHash
@@ -281,8 +386,7 @@ final class USBFolderSync: ObservableObject {
                     // installed them, refresh the baseline without another conflict copy.
                     let staged = local.appendingPathComponent(".usb-stage-" + UUID().uuidString)
                     defer { try? fm.removeItem(at: staged) }
-                    try download(remotePath, to: staged, entry: item, expectedHash: nil, generation: generation)
-                    let remoteHash = try hash(staged)
+                    let remoteHash = try download(remotePath, to: staged, entry: item, expectedHash: nil, generation: generation)
                     synchronizedHash = remoteHash
                     if remoteHash != localHash {
                         let ext = url.pathExtension
@@ -301,28 +405,33 @@ final class USBFolderSync: ObservableObject {
                 } else if localChanged {
                     let version = try upload(url, to: remotePath, version: item.version, expectedHash: localHash, generation: generation)
                     stamps[path] = Stamp(hash: localHash, version: version)
-                    try save(stamps, to: stateURL)
+                    try saveChanged(stamps, to: stateURL)
+                    try fileFinished(generation: generation)
                     continue
                 } else {
                     synchronizedHash = try download(remotePath, to: url, entry: item, expectedHash: localHash, generation: generation)
                 }
                 stamps[path] = Stamp(hash: synchronizedHash, version: item.version)
-                try save(stamps, to: stateURL)
+                try saveChanged(stamps, to: stateURL)
+                try fileFinished(generation: generation)
             } else if let item {
                 // A missing local file may be a deletion. Restore it.
                 let receivedHash = try download(remotePath, to: url, entry: item, expectedHash: nil, generation: generation)
                 stamps[path] = Stamp(hash: receivedHash, version: item.version)
-                try save(stamps, to: stateURL)
+                try saveChanged(stamps, to: stateURL)
+                try fileFinished(generation: generation)
             } else if let localHash {
                 let version = try upload(url, to: remotePath, version: "", expectedHash: localHash, generation: generation)
                 stamps[path] = Stamp(hash: localHash, version: version)
-                try save(stamps, to: stateURL)
+                try saveChanged(stamps, to: stateURL)
+                try fileFinished(generation: generation)
             }
         }
     }
 
     @discardableResult
     private func download(_ path: String, to url: URL, entry: Entry, expectedHash: String?, generation: UInt64) throws -> String {
+        if !reporting { reporting = true; try progress("syncing", force: true, generation: generation) }
         try rejectLink(url)
         guard entry.size >= 0 else { throw Failure.invalid }
         let temp = url.deletingLastPathComponent().appendingPathComponent(".usb-" + UUID().uuidString)
@@ -338,9 +447,13 @@ final class USBFolderSync: ObservableObject {
             try file.write(contentsOf: bytes)
             received.update(data: bytes)
             offset += Int64(bytes.count)
+            progressDone += Int64(bytes.count)
+            try progress("syncing", generation: generation)
         }
         try file.synchronize()
         let receivedHash = received.finalize().map { String(format: "%02x", $0) }.joined()
+        // Verify the synchronized staging file before installing it atomically.
+        guard try hash(temp) == receivedHash else { throw Failure.changed }
         try check(generation)
         try rejectLink(url)
         if fm.fileExists(atPath: url.path) {
@@ -354,19 +467,27 @@ final class USBFolderSync: ObservableObject {
     }
 
     private func upload(_ url: URL, to path: String, version: String, expectedHash: String, generation: UInt64) throws -> String {
+        if !reporting { reporting = true; try progress("syncing", force: true, generation: generation) }
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         let size = Int64(try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
         var offset: Int64 = 0
+        var sent = SHA256()
         repeat {
             try check(generation)
             let chunk = try file.read(upToCount: link?.uploadChunk ?? 131_072) ?? Data()
             let final = offset + Int64(chunk.count) == size
             guard offset + Int64(chunk.count) <= size, !chunk.isEmpty || final else { throw Failure.changed }
-            if final { guard try hash(url) == expectedHash else { throw Failure.changed } }
+            sent.update(data: chunk)
+            if final {
+                let digest = sent.finalize().map { String(format: "%02x", $0) }.joined()
+                guard digest == expectedHash, try localHash(url) == expectedHash else { throw Failure.changed }
+            }
             let (reply, _) = try request(["op": "write", "path": path, "offset": offset,
                                           "version": version, "total": size, "final": final], data: chunk, generation: generation)
             offset += Int64(chunk.count)
+            progressDone += Int64(chunk.count)
+            try progress("syncing", generation: generation)
             if final {
                 guard let next = reply["version"] as? String else { throw Failure.invalid }
                 return next

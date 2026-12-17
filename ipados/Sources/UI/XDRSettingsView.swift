@@ -438,12 +438,36 @@ private struct PerformanceHUDSettingsView: View {
 
 struct USBFilesSettingsView: View {
     let chinese: Bool
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(USBFolderSync.enabledKey) private var automatic = false
     @ObservedObject private var sync = USBFolderSync.shared
     @State private var token = USBFiles.token
     @State private var notice = ""
     @State private var registering = false
     @State private var confirmRemoval = false
+    @State private var confirmReset = false
+
+    private func refreshLocation() {
+        guard !registering else { return }
+        registering = true
+        USBFiles.registered { _, error in
+            token = USBFiles.token
+            registering = false
+            if let error { notice = error.localizedDescription }
+        }
+    }
+
+    private func resetLocation() {
+        registering = true
+        notice = text("正在等待更改并重置位置…", "Waiting for changes and resetting location…")
+        USBFiles.resetLocation { error in
+            registering = false
+            token = USBFiles.token
+            if let error { notice = error.localizedDescription }
+            else { notice = text("位置已重新注册", "Location registered again") }
+            sync.settingsChanged()
+        }
+    }
 
     private func changeLocation(_ enabled: Bool) {
         registering = true
@@ -477,7 +501,15 @@ struct USBFilesSettingsView: View {
                     Text(text("将先等待文件更改完成，再移除系统中的位置和离线副本。Windows 原件和 SyncRoots 不受影响。",
                               "After pending changes finish, the location and offline copies will be removed. Windows originals and SyncRoots are kept."))
                 }
-                Text(text("位置在系统“文件”中单独显示或隐藏。", "Apple Files controls whether this location is visible.")).font(.footnote)
+                Text(text("注册后，请在系统“文件”→“浏览”→“编辑”中显示此位置。若位置消失，可重置后再次检查。", "After registration, show this location in Files → Browse → Edit. If it disappears, reset it and check again.")).font(.footnote)
+                Button(text("重置文件位置", "Reset Files Location")) { confirmReset = true }
+                    .disabled(registering)
+                    .alert(text("重置文件位置？", "Reset Files location?"), isPresented: $confirmReset) {
+                        Button(text("取消", "Cancel"), role: .cancel) {}
+                        Button(text("重置", "Reset")) { resetLocation() }
+                    } message: {
+                        Text(text("先等待系统处理文件更改，再移除离线副本并重新注册。保留配对码和 SyncRoots。", "After pending changes finish, offline copies will be removed and the location registered again. Pairing and SyncRoots are kept."))
+                    }
                 if let token {
                     Text(token).font(.system(.body, design: .monospaced)).textSelection(.enabled)
                     Button(text("复制配对码", "Copy Pairing Code")) {
@@ -497,13 +529,9 @@ struct USBFilesSettingsView: View {
                           "Syncs authorized Windows folders to Documents/SyncRoots while in the foreground. Existing Sync data is preserved. Deletions are never propagated."))
             }
         }
-        .onAppear {
-            registering = true
-            USBFiles.registered { _, error in
-                token = USBFiles.token
-                registering = false
-                if let error { notice = error.localizedDescription }
-            }
+        .onAppear { refreshLocation() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { refreshLocation() }
         }
         .navigationTitle(text("有线文件", "Wired Files"))
     }

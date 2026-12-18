@@ -303,6 +303,13 @@ void WebViewWindow::InitWebView() {
                                     SUCCEEDED(transparent->put_DefaultBackgroundColor({0, 0, 0, 0}));
                             }
                             controller_->get_CoreWebView2(&webview_);
+                            if (webview_) {
+                                ComPtr<ICoreWebView2Settings> settings;
+                                if (SUCCEEDED(webview_->get_Settings(&settings)) && settings) {
+                                    settings->put_AreDefaultContextMenusEnabled(FALSE);
+                                    settings->put_AreDevToolsEnabled(FALSE);
+                                }
+                            }
                             ResizeWebView();
 
                             if (webview_) {

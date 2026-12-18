@@ -27,6 +27,40 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         case lan = "LAN", direct = "Direct UDP", turn = "TURN relay", tailscale = "Tailscale"
     }
 
+    static func localizedStatus(_ message: String, chinese: Bool) -> String {
+        guard chinese else { return message }
+        if message == "Disconnected" { return "已断开连接" }
+        if message == "Invalid pairing key" { return "配对密钥无效" }
+        if message == "Waiting for Windows offer" { return "正在等待 Windows 发起连接" }
+        if message == "Negotiated; waiting for reliable control channel" { return "协商完成，正在等待可靠控制通道" }
+        if message == "Checking ICE path" { return "正在检查 ICE 连接路径" }
+        if message == "ICE failed" { return "ICE 连接失败" }
+        if message == "ICE disconnected" { return "ICE 已断开" }
+        if message == "WebRTC signaling" { return "WebRTC 信令连接中" }
+        if message == "Could not create peer connection" { return "无法创建对等连接" }
+        if message == "Could not generate a connection request" { return "无法生成连接请求" }
+        if message == "Answer submission failed" { return "提交应答失败" }
+        if message.hasPrefix("Connected · ") {
+            let path = String(message.dropFirst("Connected · ".count))
+            let localizedPath: String
+            switch path {
+            case "LAN": localizedPath = "局域网"
+            case "Direct UDP": localizedPath = "UDP 直连"
+            case "TURN relay": localizedPath = "TURN 中继"
+            case "Tailscale": localizedPath = "Tailscale"
+            case "ICE path": localizedPath = "ICE 路径"
+            default: return message
+            }
+            return "已连接 · \(localizedPath)"
+        }
+        if message.hasPrefix("Reconnecting WebRTC · attempt ") {
+            let count = String(message.dropFirst("Reconnecting WebRTC · attempt ".count))
+            guard count.range(of: #"^\d+/\d+$"#, options: .regularExpression) != nil else { return message }
+            return "正在重新连接 WebRTC · 第 \(count) 次"
+        }
+        return message
+    }
+
     struct Settings {
         var signalingBaseURL = ""
         var stunURL = "stun:stun.l.google.com:19302"
@@ -481,7 +515,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             let (_, answerResponse) = try await signalingSession.data(for: answerRequest)
             guard (answerResponse as? HTTPURLResponse)?.statusCode == 204 else { throw Self.error("Answer submission failed") }
             if !helloAcknowledged {
-                onStatus?(false, "Negotiated 路 waiting for reliable control channel")
+                onStatus?(false, "Negotiated; waiting for reliable control channel")
                 scheduleReconnect(after: 8)
             }
         } catch is CancellationError {
@@ -575,7 +609,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             supportsInputText = ack.supportsInputText
             supportsMouseInput = ack.supportsMouseInput
             onHelloAck?(ack)
-            onStatus?(true, "Connected 路 \(icePathLabel)")
+            onStatus?(true, "Connected · \(icePathLabel)")
         case .setupStatus:
             if payload.count == 8 { onSetupFailure?(payload.readLE(UInt32.self, at: 0), payload.readLE(UInt32.self, at: 4)) }
         case .displayTargets:
@@ -647,7 +681,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             guard self.reconnectEnabled, !self.backgrounded else { return }
             self.reconnectAttempt += 1
             self.resetConnection()
-            self.onStatus?(false, "Reconnecting WebRTC 路 \(self.reconnectAttempt)/6")
+            self.onStatus?(false, "Reconnecting WebRTC · attempt \(self.reconnectAttempt)/6")
             self.signalingTask = Task { @MainActor [weak self] in await self?.runSignaling() }
         }
         reconnectWork = work
@@ -689,12 +723,12 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         if helloAcknowledged, control?.readyState == .open,
            state != .failed, state != .closed {
             if state == .connected || state == .completed { cancelReconnect() }
-            onStatus?(true, "Connected 路 \(icePathLabel)")
+            onStatus?(true, "Connected · \(icePathLabel)")
             return
         }
         let label: String
         switch state {
-        case .connected, .completed: label = "Connected 路 \(icePathLabel)"
+        case .connected, .completed: label = "Connected · \(icePathLabel)"
         case .checking: label = "Checking ICE path"
         case .failed: label = "ICE failed"
         case .disconnected: label = "ICE disconnected"

@@ -12,6 +12,7 @@ struct XDRSettingsValues: Equatable {
     var lowLatencyPCMAudio: Bool
     var lightweightStreamOverlays: Bool
     var inputCaptureEnabled: Bool
+    var peripheralControl = false
     var palmRejectionEnabled: Bool
     var zbrushMaskEnabled: Bool
     var zBrushPressurePercent: Int
@@ -149,16 +150,7 @@ struct XDRSettingsView: View {
                               "Enable and bind each gesture independently. Finger touch only; Apple Pencil and trackpads are unaffected. Keyframe requests require a host connection. OLED Care works at any time."))
                 }
 
-                Section {
-                    option("Windows 输入转发", "Forward Windows Input", isOn: $values.inputCaptureEnabled)
-                    option("ZBrush Ctrl + 笔遮罩", "ZBrush Ctrl + Pencil Mask", isOn: $values.zbrushMaskEnabled)
-                    option("掌拒防误触", "Palm Rejection", isOn: $values.palmRejectionEnabled)
-                } header: {
-                    Text(text("输入", "Input"))
-                } footer: {
-                    Text(text("在 ZBrush 按住 Ctrl 再落笔可画遮罩。这段拖动使用鼠标兼容输入。",
-                              "Hold Ctrl before drawing a mask in ZBrush. Mask strokes use mouse compatibility input."))
-                }
+                inputSection
 
                 mappingSettings
                 mouseModeSection
@@ -298,6 +290,24 @@ struct XDRSettingsView: View {
             guard !enabled || !values.gameControlsEnabled else { return }
             values.virtualKeyboardLayout.isEnabled = enabled
         })
+    }
+
+    var inputSection: some View {
+        Section {
+            option("Windows 输入转发", "Forward Windows Input", isOn: $values.inputCaptureEnabled)
+            option("移动端外设控制", "Mobile Peripheral Control", isOn: $values.peripheralControl)
+                .accessibilityIdentifier("input.mobilePeripherals")
+                .disabled(!values.inputCaptureEnabled)
+            option("ZBrush Ctrl + 笔遮罩", "ZBrush Ctrl + Pencil Mask", isOn: $values.zbrushMaskEnabled)
+            option("掌拒防误触", "Palm Rejection", isOn: $values.palmRejectionEnabled)
+        } header: {
+            Text(text("输入", "Input"))
+        } footer: {
+            Text(text("开启后，用 iPad 外接键鼠操作 Windows 主屏或副屏。用手指打开 XDR 菜单可暂停转发。",
+                      "Use a keyboard and mouse connected to iPad to control the main or extended Windows display. Tap the XDR menu to pause forwarding."))
+            Text(text("在 ZBrush 按住 Ctrl 再落笔可画遮罩。这段拖动使用鼠标兼容输入。",
+                      "Hold Ctrl before drawing a mask in ZBrush. Mask strokes use mouse compatibility input."))
+        }
     }
 
     var mouseModeSection: some View {

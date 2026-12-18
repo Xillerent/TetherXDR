@@ -83,6 +83,18 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     private var lastMouseEvent: TxdrMouseEvent?
     private var virtualMouseMask: UInt8 = 0
     private var physicalMouseMask: UInt8 = 0
+    // iPadOS supplies absolute coordinates when pointer lock is unavailable.
+    var useSystemPointer: (() -> Bool)?
+
+    func setPeripheralButtons(_ mask: UInt8) {
+        guard mouseInputEnabled, mask != physicalMouseMask else { return }
+        physicalMouseMask = mask & 0x1f
+        activeMouseTouches.removeAll(keepingCapacity: true)
+        let event = TxdrMouseEvent(x: .nan, y: .nan, buttons: physicalMouseMask | virtualMouseMask)
+        guard event.buttons != lastMouseEvent?.buttons else { return }
+        lastMouseEvent = event
+        onMouseEvent?(event)
+    }
     private var activePencilTouch: ObjectIdentifier?
     private var pendingHover: TxdrPenEvent?
     private var pendingPencilLeave: DispatchWorkItem?
@@ -217,7 +229,7 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
     }
 
     @objc private func handleMouseHover(_ recognizer: UIHoverGestureRecognizer) {
-        guard inputCaptureEnabled, mouseInputEnabled, activeMouseTouches.isEmpty else { return }
+        guard useSystemPointer?() == true, inputCaptureEnabled, mouseInputEnabled, activeMouseTouches.isEmpty else { return }
         switch recognizer.state {
         case .began, .changed:
             let point = recognizer.location(in: self)
@@ -517,7 +529,8 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
         let now = CACurrentMediaTime()
 
         for touch in touches {
-            if touch.type == .indirectPointer && mouseInputEnabled {
+            if touch.type == .indirectPointer {
+                guard mouseInputEnabled, useSystemPointer?() == true else { continue }
                 let id = ObjectIdentifier(touch)
                 let point = touch.preciseLocation(in: self)
                 let buttonMask = event?.buttonMask ?? []
@@ -525,6 +538,8 @@ final class DisplayMetalTouchView: UIView, UIPencilInteractionDelegate {
                 if buttonMask.contains(.primary) { buttons |= 1 << 0 }
                 if buttonMask.contains(.secondary) { buttons |= 1 << 1 }
                 if buttonMask.contains(.button(3)) { buttons |= 1 << 2 }
+                if buttonMask.contains(.button(4)) { buttons |= 1 << 3 }
+                if buttonMask.contains(.button(5)) { buttons |= 1 << 4 }
                 switch phaseState {
                 case 1:
                     activeMouseTouches.insert(id)

@@ -248,7 +248,7 @@ jobs:
           container=$(xcrun simctl get_app_container "$device" com.tetherxdr.ipad data)
           cp "$container/Documents/PencilCursor.png" "$RUNNER_TEMP/PencilCursor.png"
           cp "$container/Documents/GameControls.png" "$RUNNER_TEMP/GameControls.png"
-          for screenshot in MappingSettings GameMappingSettings ProtectedDesktop MouseMode MouseModeSettings ResetMouse USBFiles; do
+          for screenshot in MobilePeripherals MappingSettings GameMappingSettings ProtectedDesktop MouseMode MouseModeSettings ResetMouse USBFiles; do
             cp "$container/Documents/$screenshot.png" "$RUNNER_TEMP/$screenshot.png"
           done
 
@@ -259,6 +259,7 @@ jobs:
           path: |
             ${{ runner.temp }}/PencilCursor.png
             ${{ runner.temp }}/GameControls.png
+            ${{ runner.temp }}/MobilePeripherals.png
             ${{ runner.temp }}/MappingSettings.png
             ${{ runner.temp }}/GameMappingSettings.png
             ${{ runner.temp }}/ProtectedDesktop.png

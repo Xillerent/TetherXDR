@@ -1,4 +1,5 @@
 import UIKit
+import GameController
 import SwiftUI
 import QuartzCore
 import CoreVideo
@@ -264,6 +265,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var hostSupportsMouseRecenter = false
     private var mouseRecenterTimeout: DispatchWorkItem?
     private var hostSupportsMouseMode = false
+    private var peripheralsEnabled = UserDefaults.standard.bool(forKey: MobilePeripheralInput.preference)
+    private let peripherals = MobilePeripheralInput()
+    private var keys = PeripheralKeys()
+    private var lockPointer = false
+    override var prefersPointerLocked: Bool { lockPointer }
+
     private var mouseModeSettings = MouseModeSettings.load()
     private var lastMouseModeSent: Bool?
     private var supportsMouseMode: Bool {
@@ -347,6 +354,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         setupMouseMode()
         setupDeviceKeyboard()
         setupBindings()
+        setupPeripherals()
         startDisplayLink()
         startHudTimer()
         NotificationCenter.default.addObserver(self, selector: #selector(updateGlassAppearance),
@@ -592,6 +600,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         keyboardOverlay.isHidden = gameControlsEnabled || !virtualKeyboardLayout.isEnabled || (!canSend && !editingKeyboardPosition)
         updateGameControls()
         updateMouseMode()
+        refreshPeripherals()
     }
 
     private func resetRemoteMouse() {
@@ -959,6 +968,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func resetInputForwarding() {
         guard telemetry.connected, !manuallyDisconnected else { return }
+        refreshPeripherals(suspend: true)
         keyboardOverlay.releaseAll()
         gameControlsOverlay.releaseAll()
         mouseModeOverlay.releaseAll()
@@ -1012,6 +1022,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                                        lowLatencyPCMAudio: PCMAudioPreference.load(),
                                        lightweightStreamOverlays: lightweightStreamOverlays,
                                        inputCaptureEnabled: inputCaptureEnabled,
+                                       peripheralControl: peripheralsEnabled,
                                        palmRejectionEnabled: metalTouchView.palmRejectionEnabled,
                                        zbrushMaskEnabled: zbrushMaskEnabled,
                                        zBrushPressurePercent: zBrushPressurePercent,
@@ -1096,6 +1107,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func applySettings(_ values: XDRSettingsValues) {
         let defaults = UserDefaults.standard
+        if peripheralsEnabled != values.peripheralControl {
+            peripheralsEnabled = values.peripheralControl
+            defaults.set(peripheralsEnabled, forKey: MobilePeripheralInput.preference)
+            refreshPeripherals()
+        }
         if mouseModeSettings != values.mouseMode {
             let modeChanged = mouseModeSettings.isEnabled != values.mouseMode.isEnabled
             mouseModeSettings = values.mouseMode
@@ -1261,7 +1277,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let state = DisplayTargetPickerState()
         state.isConnected = telemetry.connected
         state.supportsDisplayTargets = hostSupportsDisplayTargets
-        state.connectionStatus = telemetry.statusText
+        state.connectionStatus = localizedConnectionStatus
         state.active = activeDisplayTarget
         displayPickerState = state
         let form = DisplayTargetPicker(state: state, chinese: isChinese, onRefresh: { [weak self] in
@@ -1427,7 +1443,84 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private func sendKeyframeRequest() { connectionPreferences.webRTC ? webRTC.sendKeyframeRequest() : server.sendKeyframeRequest() }
     private func sendInputReset() { connectionPreferences.webRTC ? webRTC.sendInputReset() : server.sendInputReset() }
     private func requestDisplayTargets() { connectionPreferences.webRTC ? webRTC.requestDisplayTargets() : server.requestDisplayTargets() }
-    private func sendKeyboardState(_ usages: [UInt8]) { connectionPreferences.webRTC ? webRTC.sendKeyboardState(usages) : server.sendKeyboardState(usages) }
+    private func sendKeyboardState(_ usages: [UInt8]) {
+        keys.overlay = usages
+        transmitKeys()
+    }
+
+    private func transmitKeys() {
+        let snapshot = keys.combined
+        if connectionPreferences.webRTC { webRTC.sendKeyboardState(snapshot) }
+        else { server.sendKeyboardState(snapshot) }
+    }
+
+    private var canForwardPeripherals: Bool {
+        peripheralsEnabled && virtualKeyboardSceneActive && telemetry.connected && inputCaptureEnabled &&
+        !manuallyDisconnected && !hostInputPaused && !awaitingDisconnect && deviceKeyboard.isHidden &&
+        !editingHudPosition && !editingKeyboardPosition && !editingGameControls && !editingMouseButtons &&
+        pendingDisplayRequest == nil && !waitingForDisplaySnapshot && presentedViewController == nil &&
+        viewIfLoaded?.window?.isKeyWindow == true
+    }
+
+    private var ownsPointer: Bool {
+        lockPointer && viewIfLoaded?.window?.windowScene?.pointerLockState?.isLocked == true
+    }
+
+    private func setupPeripherals() {
+        peripherals.canForward = { [weak self] in self?.canForwardPeripherals == true }
+        peripherals.pointerLocked = { [weak self] in self?.ownsPointer == true }
+        metalTouchView.useSystemPointer = { [weak self] in
+            guard let self else { return false }
+            return self.canForwardPeripherals && !self.ownsPointer
+        }
+        peripherals.onKey = { [weak self] usage, down in
+            guard let self, self.keys.update(usage, down: down) else { return }
+            self.wakeFromOledBlack()
+            self.transmitKeys()
+        }
+        peripherals.onKeyboardRelease = { [weak self] in
+            guard let self, !self.keys.hardware.isEmpty else { return }
+            self.keys.releaseHardware()
+            self.transmitKeys()
+        }
+        peripherals.onMove = { [weak self] movement in self?.metalTouchView.onMouseRelative?(movement) }
+        peripherals.onButtons = { [weak self] mask in self?.metalTouchView.setPeripheralButtons(mask) }
+        peripherals.onWheel = { [weak self] delta in
+            guard let self else { return }
+            self.wakeFromOledBlack()
+            if self.connectionPreferences.webRTC { self.webRTC.sendMouseWheel(delta) }
+            else { self.server.sendMouseWheel(delta) }
+        }
+        for name in [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect,
+                     .GCMouseDidConnect, .GCMouseDidDisconnect, UIWindow.didBecomeKeyNotification,
+                     UIWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(peripheralDevicesChanged),
+                                                   name: name, object: nil)
+        }
+        refreshPeripherals()
+    }
+
+    @objc private func peripheralDevicesChanged() {
+        DispatchQueue.main.async { [weak self] in self?.refreshPeripherals() }
+    }
+
+    private func refreshPeripherals(suspend: Bool = false) {
+        let enabled = !suspend && canForwardPeripherals
+        let mouse = enabled && metalTouchView.mouseInputEnabled && hostSupportsMouseRelative && hostSupportsMouseButtonOnly
+        peripherals.refresh(keyboardEnabled: enabled && hostSupportsVirtualKeyboard, mouseEnabled: mouse)
+        let requested = mouse && peripherals.hasMouse
+        if requested != lockPointer {
+            lockPointer = requested
+            setNeedsUpdateOfPrefersPointerLocked()
+        }
+        if !enabled { metalTouchView.setPeripheralButtons(0) }
+    }
+
+    override func present(_ viewControllerToPresent: UIViewController, animated flag: Bool,
+                          completion: (() -> Void)? = nil) {
+        refreshPeripherals(suspend: true)
+        super.present(viewControllerToPresent, animated: flag, completion: completion)
+    }
     private func sendPenEvent(_ event: TxdrPenEvent) { connectionPreferences.webRTC ? webRTC.sendPenEvent(event) : server.sendPenEvent(event) }
     private func sendTouchBatch(_ points: [TxdrTouchPoint], palmRejected: Bool) {
         if connectionPreferences.webRTC { webRTC.sendTouchBatch(points, palmRejected: palmRejected) }
@@ -1535,7 +1628,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         displayPickerState?.pending = false
         endStream()
         telemetry.statusText = isChinese ? "正在重新连接到 XDR 扩展屏…" : "Reconnecting to XDR Extended Display…"
-        displayPickerState?.connectionStatus = telemetry.statusText
+        displayPickerState?.connectionStatus = localizedConnectionStatus
         refreshLocalizedTexts()
         startSelectedConnection(rebindWired: true, recoveringExtendedDisplay: true)
     }
@@ -1595,7 +1688,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         displayPickerState?.active = nil
         displayPickerState?.error = nil
         displayPickerState?.timedOut = false
-        displayPickerState?.connectionStatus = telemetry.statusText
+        displayPickerState?.connectionStatus = localizedConnectionStatus
         wirelessContentSize = nil
         view.setNeedsLayout()
         idleCard.isHidden = false
@@ -1671,7 +1764,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.updateDisplayLinks()
                 self.telemetry.statusText = msg
                 self.displayPickerState?.isConnected = connected
-                self.displayPickerState?.connectionStatus = msg
+                self.displayPickerState?.connectionStatus = self.localizedConnectionStatus
                 self.idleCard.isHidden = connected && !self.desktopCapturePaused
                 if !connected {
                     self.endStream()
@@ -1696,7 +1789,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.updateDisplayLinks()
                 self.telemetry.statusText = self.isChinese ? "已连上 Windows · 等待\(name)\(detail)" : "Windows connected · waiting for \(name)\(detail)"
                 self.displayPickerState?.isConnected = false
-                self.displayPickerState?.connectionStatus = self.telemetry.statusText
+                self.displayPickerState?.connectionStatus = self.localizedConnectionStatus
                 self.idleCard.isHidden = false
                 self.updateInputForwarding()
                 self.refreshLocalizedTexts()
@@ -1731,7 +1824,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.hostSupportsDisplayTargets = ack.supportsDisplayTargets
                 self.displayPickerState?.isConnected = self.telemetry.connected
                 self.displayPickerState?.supportsDisplayTargets = ack.supportsDisplayTargets
-                self.displayPickerState?.connectionStatus = self.telemetry.statusText
+                self.displayPickerState?.connectionStatus = self.localizedConnectionStatus
                 self.hostSupportsInputText = ack.supportsInputText
                 self.hostSupportsMouseInput = ack.supportsMouseInput
                 self.hostSupportsMouseButtonOnly = ack.supportsMouseButtonOnly
@@ -2107,6 +2200,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private func startHudTimer() {
         hudTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self else { return }
+            self.refreshPeripherals()
             let now = CACurrentMediaTime()
             self.statsLock.lock()
             let elapsed = now - self.lastHudSampleTime
@@ -2233,7 +2327,14 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         refreshLocalizedTexts()
     }
 
+    private var localizedConnectionStatus: String {
+        connectionPreferences.webRTC
+            ? WebRTCRemoteClient.localizedStatus(telemetry.statusText, chinese: isChinese)
+            : telemetry.statusText
+    }
+
     private func refreshLocalizedTexts() {
+        displayPickerState?.connectionStatus = localizedConnectionStatus
         let native = UIScreen.main.nativeBounds
         let w = Int(max(native.width, native.height))
         let h = Int(min(native.width, native.height))
@@ -2257,15 +2358,15 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 connectionPreferences.viaRelay ? (isChinese ? "跨网中继" : "Internet relay") :
                 (isChinese ? "直连" : "Direct")
             idleSubLabel.text = isChinese
-                ? "\(route) · \(connectionPreferences.address)\n状态：\(telemetry.statusText)"
-                : "\(route) · \(connectionPreferences.address)\nStatus: \(telemetry.statusText)"
+                ? "\(route) · \(connectionPreferences.address)\n状态：\(localizedConnectionStatus)"
+                : "\(route) · \(connectionPreferences.address)\nStatus: \(localizedConnectionStatus)"
         } else if isChinese {
             idleTitleLabel.text = "TetherXDR · 等待有线连接"
             idleSubLabel.text = """
             已就绪（原生 \(w)×\(h) @ \(hz)Hz · Ultra Retina XDR）
             请用支持数据传输的 USB-C 线连接 Windows 电脑并启动 TetherXDR。
             三指或四指双击可执行自定义操作，可在设置中分别绑定或关闭。拖动 XDR 按钮可移动位置。
-            当前状态：\(telemetry.statusText)
+            当前状态：\(localizedConnectionStatus)
             """
         } else {
             idleTitleLabel.text = "TetherXDR · Ready for Wired Link"
@@ -2273,7 +2374,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             Native \(w)×\(h) @ \(hz)Hz · Ultra Retina XDR
             Connect your Windows PC with USB-C / Thunderbolt cable and launch TetherXDR.
             Double-tap with three or four fingers to run custom actions. Bind or disable each in Settings. Drag XDR to move it.
-            Status: \(telemetry.statusText)
+            Status: \(localizedConnectionStatus)
             """
         }
         refreshOverlayLabels()

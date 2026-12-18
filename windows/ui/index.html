@@ -1549,6 +1549,7 @@ window.updateTelemetry = function(t) {
   const dot = document.getElementById('connDot');
   dot.classList.toggle('ok', t.connected);
   const zh = lang === 'zh';
+  const transportLabel = zh ? ({'WebRTC Direct':'WebRTC 直连','WebRTC TURN':'WebRTC 中继','WebRTC':'WebRTC','USB':'USB 有线'}[t.active_transport] || t.active_transport) : t.active_transport;
   const setup = {
     'Display setup failed': zh ? '等待虚拟显示器' : 'Waiting for virtual display',
     'Capture setup failed': zh ? '等待桌面捕获' : 'Waiting for desktop capture',
@@ -1585,7 +1586,7 @@ window.updateTelemetry = function(t) {
   setTelemetryText('mBw', t.connected ? `${t.bitrate_mbps.toFixed(0)} Mbps` : '—');
   const wireless = t.active_transport === 'Tailscale' || t.active_transport.startsWith('Wireless');
   const protocol = rtc ? 'SRTP / UDP' : wireless ? 'AES-GCM / TCP' : 'TXDR v1 / TCP';
-  setTelemetryText('dProtocol', t.connected ? `${t.active_transport} · ${protocol}` : (lang === 'zh' ? '等待连接' : 'Waiting for connection'));
+  setTelemetryText('dProtocol', t.connected ? `${transportLabel} · ${protocol}` : (lang === 'zh' ? '等待连接' : 'Waiting for connection'));
   const rateSource = t.active_transport === 'Wired NIC' ? (lang === 'zh' ? '本机网卡报告' : 'Local NIC report') : (lang === 'zh' ? 'USB 端口报告' : 'USB port report');
   const negotiated = t.negotiated_rate_known ? (t.negotiated_rate_state === 2 ? (lang === 'zh' ? `${rateSource} ≥ ${t.link_rate_mbps} Mb/s 级（准确值未公开）` : `${rateSource} ≥ ${t.link_rate_mbps} Mb/s class (exact value unavailable)`) : `${rateSource} ${t.link_rate_mbps} Mb/s`) : (lang === 'zh' ? '未由此传输报告' : 'Not reported by this transport');
   setTelemetryText('dPhy', negotiated);
@@ -1599,14 +1600,14 @@ window.updateTelemetry = function(t) {
   setTelemetryText('dStream', t.connected
     ? `${rtc ? (zh ? 'WebRTC 远程串流' : 'WebRTC remote stream') : outputEvidence(t)} · ${streamDetails}`
     : (zh ? '等待串流数据' : 'Waiting for stream data'));
-  setTelemetryText('mTx', t.active_transport && t.active_transport !== 'None' ? t.active_transport : '');
+  setTelemetryText('mTx', t.active_transport && t.active_transport !== 'None' ? transportLabel : '');
   setTelemetryText('mVdd', problem ? problem : t.vdd_active ? (lang==='zh'?'已激活':'Active') : (t.vdd_installed ? (lang==='zh'?'已就绪':'Ready') : (lang==='zh'?'未安装':'Missing')));
   setTelemetryText('mMux', t.usbmux_available ? (lang==='zh'?'在线':'Online') : (lang==='zh'?'离线':'Offline'));
   const usbPresent = t.status_text === 'USB device present';
   setTelemetryText('mDev', paused || recovering ? 'iPad'
     : usbPresent ? (zh ? 'USB 已接入' : 'USB device attached') : t.device_name || '—');
-  const connectionDetail = setup ? [t.active_transport, setup, problem].filter(Boolean).join(' · ') :
-    t.connected ? t.active_transport :
+  const connectionDetail = setup ? [transportLabel, setup, problem].filter(Boolean).join(' · ') :
+    t.connected ? transportLabel :
     paused || recovering ? (zh ? '保留扩展屏，等待串流恢复' : 'Display held for streaming to resume') :
     usbPresent ? (lang === 'zh' ? '请在 iPad 上打开 TetherXDR' : 'Open TetherXDR on iPad') :
     (document.getElementById('chkWireless').checked
@@ -1614,7 +1615,7 @@ window.updateTelemetry = function(t) {
       : (zh ? '插线自动连接' : 'Connect a USB cable'));
   setTelemetryText('mDevSub', connectionDetail);
   setTelemetryText('deviceSummary', t.connected
-    ? [t.active_transport, mode].join(' · ')
+    ? [transportLabel, mode].join(' · ')
     : paused || recovering || usbPresent || setup
       ? connectionDetail
       : document.getElementById('chkWireless').checked

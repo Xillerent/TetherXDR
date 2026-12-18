@@ -2,9 +2,11 @@
 
 TetherXDR 把 iPad 用作 Windows 的扩展屏或数位屏。项目以 11 寸 M4 iPad Pro 和带 NVIDIA NVENC 的 Windows 11 主机为主要实测组合。
 
-[下载 v1.0.4 正式版（Windows 与 iPadOS）](https://github.com/Xillerent/TetherXDR/releases/tag/v1.0.4) · [无线连接与中继](docs/无线连接.md) · [贡献者](CONTRIBUTORS.md) · [安全问题报告](SECURITY.md)
+[下载 v1.0.5 正式版（Windows 与 iPadOS）](https://github.com/Xillerent/TetherXDR/releases/tag/v1.0.5) · [无线连接与中继](docs/无线连接.md) · [贡献者](CONTRIBUTORS.md) · [安全问题报告](SECURITY.md)
 
 ## 连接与输入
+
+- **移动端外设控制** 在 iPad 的「XDR → 设置 → 输入」中开启「Windows 输入转发」和「移动端外设控制」。支持常用 87 键、组合键、鼠标移动、拖放、滚轮和兼容鼠标的侧键。系统保留快捷键由 iPadOS 处理。用手指打开 XDR 菜单可暂停转发。
 
 - **有线**：USB 隧道或选配有线网卡直连。iPad 完成握手后，主机临时挂载 MttVDD。在 iPad 手动断开或退出 Windows 主机时回收扩展屏。iPad 应用进入后台时暂停串流并暂留扩展屏，回到前台自动恢复。
 - **无线**：配对加密直连，可部署跨网中继。支持 1080p、1440p 和原画档，目标 30／60／90／120 FPS，可调视频码率。

@@ -253,7 +253,7 @@ final class GameControlsRenderingTests: XCTestCase {
             canResetPencil: true, canResetMouse: true,
             values: .init(appearance: .dark, pencilCursor: .load(), followsSystemGlass: true, glassTransparency: 0.5,
                           hudVisible: true, hudMetrics: .load(), oledProtectEnabled: false, lowLatencyPCMAudio: false,
-                          lightweightStreamOverlays: true, inputCaptureEnabled: true, palmRejectionEnabled: true,
+                          lightweightStreamOverlays: true, inputCaptureEnabled: true, peripheralControl: true, palmRejectionEnabled: true,
                           zbrushMaskEnabled: false, zBrushPressurePercent: 100, customGestureBindings: .load(),
                           virtualKeyboardLayout: .defaults, gameControlsEnabled: true, gameTouchClickEnabled: true,
                           gameProfiles: profiles, mouseMode: mouseMode, wiredPortSettings: .load()),
@@ -263,6 +263,10 @@ final class GameControlsRenderingTests: XCTestCase {
         })
         window.makeKeyAndVisible()
         try saveScreenshot(window, file: "MappingSettings.png")
+        window.rootViewController = UIHostingController(rootView: NavigationStack {
+            Form { settings.inputSection }.navigationTitle("设置")
+        })
+        try saveScreenshot(window, file: "MobilePeripherals.png")
 
         window.rootViewController = UIHostingController(rootView: NavigationStack {
             GameMappingSettingsView(profiles: .constant(profiles), isEnabled: .constant(true),

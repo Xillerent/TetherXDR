@@ -2,6 +2,14 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v1.0.5 正式版 · Build 74 · 2026-12-18
+
+- iPad「XDR → 设置 → 输入」新增「移动端外设控制」，默认关闭。开启 Windows 输入转发后，可用 iPad 外接键鼠控制 Windows 主屏或副屏，电脑本机键鼠仍可使用。打开 XDR 菜单或切到后台会暂停转发。
+- 修正 WebRTC 连接路径、协商和重连提示的中英文混排。
+- Windows 关闭界面默认右键菜单及开发者工具快捷入口。
+
+[下载双端安装包与校验文件](https://github.com/Xillerent/TetherXDR/releases/tag/v1.0.5)
+
 ## v1.0.4 正式版 · Build 73 · 2026-12-17
 
 本次合并 v1.0.0 至 v1.0.4。改进有线副屏的帧呈现、文件同步速度和空闲连接状态。支持单个文件共享、逐项同步进度、重建 Apple 文件位置及共享目录内改名。

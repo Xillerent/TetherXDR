@@ -14,9 +14,15 @@ struct WebRTCDisplayCadence {
         let rate = Int(negotiated ?? 0)
         return max(1, min(maximum, rate > 0 ? rate : (requested > 0 ? requested : maximum)))
     }
-    func usesDisplayLink(connected: Bool, hasTrack: Bool, visible: Bool, suspended: Bool,
-                         lowLatency: Bool) -> Bool {
-        connected && hasTrack && visible && !suspended && !lowLatency
+    // RTCMTLVideoView tests !metalView.isPaused in renderFrame. A manual
+    // draw() cannot recover a frame that WebRTC discarded before queuing.
+    @MainActor
+    func apply(to view: MTKView, requested: Int, maximum: Int, hasTrack: Bool,
+               visible: Bool, suspended: Bool) {
+        let rate = framesPerSecond(requested: requested, maximum: maximum)
+        if view.preferredFramesPerSecond != rate { view.preferredFramesPerSecond = rate }
+        let paused = suspended || !visible || !hasTrack
+        if view.isPaused != paused { view.isPaused = paused }
     }
 }
 
@@ -2145,6 +2151,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     let receivedSequence = self.webRTCReceivedFrameSequence
                     self.lastVideoFrameTime = receivedAt
                     self.statsLock.unlock()
+                    if receivedSequence == 1 {
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.webRTCPresentationGeneration == presentationGeneration else { return }
+                            self.updateDisplayLinks()
+                        }
+                    }
                     self.webRTCDrawableProxy?.didReceiveFrame(sequence: receivedSequence, receivedAt: receivedAt,
                                                               generation: presentationGeneration)
                     if self.isWebRTCLowLatencyEnabled {
@@ -2165,8 +2177,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     }
                     self.statsLock.unlock()
                 }
-                track.add(renderer)
+                // Enable reception before add(): an already-running track can
+                // deliver its first (and sometimes only static desktop) frame immediately.
                 self.updateWebRTCVideoVisibility()
+                track.add(renderer)
             }
         }
     }
@@ -2205,9 +2219,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let proxy = RTCMTLDrawablePresentationProxy()
         proxy.forwarder = forwarder
         metalView.delegate = proxy
-        // The app owns the display clock. An RTCMTLVideoView created before
-        // its window can otherwise keep an independent 30 Hz MTKView timer.
-        metalView.isPaused = true
         webRTCDrawableProxy = proxy
     }
 
@@ -2282,17 +2293,17 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         wiredDisplayLink?.isPaused = displayLinksSuspended || !usesWiredLink
         if connectionPreferences.webRTC {
             let screen = viewIfLoaded?.window?.screen ?? UIScreen.main
-            let fps = webRTCDisplayCadence.framesPerSecond(requested: connectionPreferences.webRTCQualityFps,
-                                                         maximum: screen.maximumFramesPerSecond)
-            let rate = Float(fps)
-            displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: rate, maximum: rate, preferred: rate)
-            let active = webRTCDisplayCadence.usesDisplayLink(
-                connected: telemetry.connected, hasTrack: webRTCVideoTrack != nil,
-                visible: !webRTCVideoView.isHidden, suspended: displayLinksSuspended,
-                lowLatency: webRTCLowLatencyMode)
-            displayLink?.isPaused = !active || webRTCDrawableProxy == nil
-            webRTCMetalView?.preferredFramesPerSecond = fps
-            webRTCMetalView?.isPaused = webRTCDrawableProxy != nil || !active
+            // Never drive WebRTC through the wired display link. The native
+            // renderer owns its clock in both modes. Low latency adds an
+            // immediate draw after frame delivery without disabling ingestion.
+            displayLink?.isPaused = true
+            if let metal = webRTCMetalView {
+                webRTCDisplayCadence.apply(to: metal, requested: connectionPreferences.webRTCQualityFps,
+                                           maximum: screen.maximumFramesPerSecond,
+                                           hasTrack: webRTCVideoTrack != nil,
+                                           visible: !webRTCVideoView.isHidden,
+                                           suspended: displayLinksSuspended)
+            }
         } else {
             displayLink?.isPaused = displayLinksSuspended || usesWiredLink || !telemetry.connected
             webRTCMetalView?.isPaused = true
@@ -2312,12 +2323,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     @objc private func onVSync() {
         countDisplayTick()
-        if connectionPreferences.webRTC {
-            guard !webRTCLowLatencyMode, let webRTCMetalView, webRTCDrawableProxy != nil,
-                  !webRTCVideoView.isHidden else { return }
-            webRTCMetalView.draw()
-            return
-        }
+        guard !connectionPreferences.webRTC else { return }
         renderer?.renderOnVSync(screen: view.window?.screen ?? UIScreen.main)
     }
 

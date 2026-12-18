@@ -2,6 +2,13 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v1.0.7 正式版 · Build 76 · 2026-12-19
+
+- 修复 v1.0.6 中 WebRTC 主屏与扩展屏可能同时黑屏的回归。绑定视频轨道前恢复原生 Metal 渲染，标准和低延迟模式均保持接收视频帧。
+- 首次连接及切换屏幕时继续应用协商帧率，保留外设指针、灵敏度和键盘输入改进。
+
+[下载双端安装包与校验文件](https://github.com/Xillerent/TetherXDR/releases/tag/v1.0.7)
+
 ## v1.0.6 正式版 · Build 75 · 2026-12-19
 
 - 「移动端外设控制」可选择 Windows 或 iPadOS 原生指针。Windows 模式下可调外接鼠标灵敏度，范围 5% 至 200%，默认 40%，支持重置。

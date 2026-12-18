@@ -1,4 +1,6 @@
 import XCTest
+import MetalKit
+import WebRTC
 @testable import TetherXDR
 
 @MainActor
@@ -70,19 +72,51 @@ final class MobilePeripheralTests: XCTestCase {
     func testInitialWebRTCCadenceDoesNotDependOnTrackOrder() {
         var cadence = WebRTCDisplayCadence()
         XCTAssertEqual(cadence.framesPerSecond(requested: 120, maximum: 120), 120)
-        XCTAssertFalse(cadence.usesDisplayLink(connected: false, hasTrack: true, visible: true,
-                                              suspended: false, lowLatency: false))
+        let metal = MTKView(frame: .zero)
+        metal.isPaused = true
+        metal.preferredFramesPerSecond = 30
+        func apply(track: Bool = true, visible: Bool = true, suspended: Bool = false) {
+            cadence.apply(to: metal, requested: 120, maximum: 120,
+                          hasTrack: track, visible: visible, suspended: suspended)
+        }
+        apply()
+        XCTAssertFalse(metal.isPaused, "The first video frame must be accepted before HelloAck")
+        XCTAssertEqual(metal.preferredFramesPerSecond, 120)
         cadence.negotiated = 120
-        XCTAssertTrue(cadence.usesDisplayLink(connected: true, hasTrack: true, visible: true,
-                                             suspended: false, lowLatency: false))
+        apply(track: false)
+        XCTAssertTrue(metal.isPaused)
+        apply()
+        XCTAssertFalse(metal.isPaused, "HelloAck may precede track attachment")
         XCTAssertEqual(cadence.framesPerSecond(requested: 0, maximum: 120), 120)
         XCTAssertEqual(cadence.framesPerSecond(requested: 120, maximum: 60), 60)
         cadence.negotiated = 30
         XCTAssertEqual(cadence.framesPerSecond(requested: 120, maximum: 120), 30)
         cadence.negotiated = nil
         XCTAssertEqual(cadence.framesPerSecond(requested: 120, maximum: 120), 120)
-        XCTAssertFalse(cadence.usesDisplayLink(connected: true, hasTrack: true, visible: true,
-                                              suspended: false, lowLatency: true))
+        for _ in 0..<2 {
+            apply(visible: false)
+            XCTAssertTrue(metal.isPaused)
+            apply()
+            XCTAssertFalse(metal.isPaused)
+            apply(suspended: true)
+            XCTAssertTrue(metal.isPaused)
+            apply()
+            XCTAssertFalse(metal.isPaused)
+        }
+    }
+
+    func testWebRTCRendererReopensFrameIngress() throws {
+        let video = RTCMTLVideoView(frame: CGRect(x: 0, y: 0, width: 640, height: 360))
+        guard let metal = video.subviews.compactMap({ $0 as? MTKView }).first else {
+            throw XCTSkip("No native RTC Metal view on this simulator")
+        }
+        let cadence = WebRTCDisplayCadence(negotiated: 120)
+        for visible in [false, true, false, true] {
+            cadence.apply(to: metal, requested: 120, maximum: 120, hasTrack: true,
+                          visible: visible, suspended: false)
+            XCTAssertEqual(metal.isPaused, !visible)
+            XCTAssertEqual(metal.preferredFramesPerSecond, 120)
+        }
     }
 
     func testHardwareAndOverlayKeysShareStateWithoutReleasingEachOther() {

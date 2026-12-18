@@ -2,6 +2,14 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v1.0.6 正式版 · Build 75 · 2026-12-19
+
+- 「移动端外设控制」可选择 Windows 或 iPadOS 原生指针。Windows 模式下可调外接鼠标灵敏度，范围 5% 至 200%，默认 40%，支持重置。
+- 外接键盘逐次转发按下和松开事件，保留快速连打、组合键和重叠输入的顺序。WebRTC 临时发送失败时按序重试。
+- WebRTC 标准模式从首次连接起按协商的帧率调度呈现，避免初次连接停留在 30 FPS。
+
+[下载双端安装包与校验文件](https://github.com/Xillerent/TetherXDR/releases/tag/v1.0.6)
+
 ## v1.0.5 正式版 · Build 74 · 2026-12-18
 
 - iPad「XDR → 设置 → 输入」新增「移动端外设控制」，默认关闭。开启 Windows 输入转发后，可用 iPad 外接键鼠控制 Windows 主屏或副屏，电脑本机键鼠仍可使用。打开 XDR 菜单或切到后台会暂停转发。

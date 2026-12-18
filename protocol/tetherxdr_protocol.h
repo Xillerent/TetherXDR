@@ -43,6 +43,7 @@ enum class PacketType : uint16_t {
     MouseRecenterStatus = 0x003F, // uint8: ok, unavailable, failed, suppressed
     InputMouseWheel = 0x003D, // Client -> Host signed wheel delta (120 per notch)
 
+    CursorPresentation = 0x0041, // uint8: 0 automatic, 1 Windows, 2 iPadOS
     ClientStats   = 0x0040, // Client -> Host decode/render telemetry
     SetupStatus   = 0x0052, // Optional host startup failure, retried on this connection
     ClientBackground = 0x0053, // Client -> Host, empty payload before iPadOS suspends the app
@@ -111,6 +112,7 @@ static constexpr uint8_t kHelloAckFlagPcmPreference = 1u << 6; // Host accepts l
 static constexpr uint8_t kHelloAckFlagMouseSideButtons = 1u << 7;
 static constexpr uint32_t kHelloAckHeaderFlagMouseRelative = 1u << 0;
 static constexpr uint32_t kHelloAckHeaderFlagMouseRecenter = 1u << 2;
+static constexpr uint32_t kHelloAckHeaderFlagCursorPresentation = 1u << 3;
 static constexpr uint32_t kHelloAckHeaderFlagMouseMode = 1u << 1;
 static constexpr size_t kMaxDisplayTargets = 32;
 static constexpr size_t kMaxInputTextBytes = 4096;

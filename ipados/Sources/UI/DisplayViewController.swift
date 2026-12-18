@@ -6,6 +6,20 @@ import CoreVideo
 import MetalKit
 import WebRTC
 
+/// The video track and HelloAck can arrive in either order. Keep the configured
+/// cadence independent of the adaptive FPS sampled for the performance HUD.
+struct WebRTCDisplayCadence {
+    var negotiated: UInt16?
+    func framesPerSecond(requested: Int, maximum: Int) -> Int {
+        let rate = Int(negotiated ?? 0)
+        return max(1, min(maximum, rate > 0 ? rate : (requested > 0 ? requested : maximum)))
+    }
+    func usesDisplayLink(connected: Bool, hasTrack: Bool, visible: Bool, suspended: Bool,
+                         lowLatency: Bool) -> Bool {
+        connected && hasTrack && visible && !suspended && !lowLatency
+    }
+}
+
 /// Counts frames delivered to RTCMTLVideoView while preserving its native renderer.
 private final class CountingRTCVideoRenderer: NSObject, RTCVideoRenderer {
     private let target: RTCVideoRenderer
@@ -189,6 +203,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var webRTCVideoTrack: RTCVideoTrack?
     private var webRTCVideoRenderer: CountingRTCVideoRenderer?
     private var webRTCMetalView: MTKView?
+    private var webRTCDisplayCadence = WebRTCDisplayCadence()
     private var webRTCDrawableProxy: RTCMTLDrawablePresentationProxy?
     private var webRTCPresentationGeneration: UInt64 = 0
     private var webRTCReceivedFrameSequence: UInt64 = 0
@@ -268,6 +283,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var peripheralsEnabled = UserDefaults.standard.bool(forKey: MobilePeripheralInput.preference)
     private let peripherals = MobilePeripheralInput()
     private var keys = PeripheralKeys()
+    private var pointerPreferences = PointerPreferences.load()
+    private var supportsCursorPresentation = false
+    private var lastCursorPresentation: CursorPresentation?
     private var lockPointer = false
     override var prefersPointerLocked: Bool { lockPointer }
 
@@ -689,7 +707,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             lastMouseModeSent = nil
             return
         }
-        // The host may have kept its mode while display selection or a desktop switch paused input.
+        setHostMouseMode(active || ownsPointer)
+    }
+
+    private func setHostMouseMode(_ active: Bool) {
+        // Reuse pixel-accurate movement inside the selected display, without
+        // enabling the on-screen trackpad overlay or Windows mouse acceleration.
         guard lastMouseModeSent != active else { return }
         if connectionPreferences.webRTC { webRTC.sendMouseMode(active) }
         else { server.sendMouseMode(active) }
@@ -1023,6 +1046,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                                        lightweightStreamOverlays: lightweightStreamOverlays,
                                        inputCaptureEnabled: inputCaptureEnabled,
                                        peripheralControl: peripheralsEnabled,
+                                       peripheralPointer: pointerPreferences,
                                        palmRejectionEnabled: metalTouchView.palmRejectionEnabled,
                                        zbrushMaskEnabled: zbrushMaskEnabled,
                                        zBrushPressurePercent: zBrushPressurePercent,
@@ -1107,6 +1131,11 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func applySettings(_ values: XDRSettingsValues) {
         let defaults = UserDefaults.standard
+        if pointerPreferences != values.peripheralPointer {
+            pointerPreferences = values.peripheralPointer
+            pointerPreferences.save(to: defaults)
+            peripherals.sensitivity = pointerPreferences.sensitivity
+        }
         if peripheralsEnabled != values.peripheralControl {
             peripheralsEnabled = values.peripheralControl
             defaults.set(peripheralsEnabled, forKey: MobilePeripheralInput.preference)
@@ -1441,7 +1470,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func sendKeyframeRequest() { connectionPreferences.webRTC ? webRTC.sendKeyframeRequest() : server.sendKeyframeRequest() }
-    private func sendInputReset() { connectionPreferences.webRTC ? webRTC.sendInputReset() : server.sendInputReset() }
+    private func sendInputReset() {
+        keys = PeripheralKeys()
+        lastCursorPresentation = nil
+        lastMouseModeSent = nil
+        connectionPreferences.webRTC ? webRTC.sendInputReset() : server.sendInputReset()
+    }
     private func requestDisplayTargets() { connectionPreferences.webRTC ? webRTC.requestDisplayTargets() : server.requestDisplayTargets() }
     private func sendKeyboardState(_ usages: [UInt8]) {
         keys.overlay = usages
@@ -1466,24 +1500,66 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         lockPointer && viewIfLoaded?.window?.windowScene?.pointerLockState?.isLocked == true
     }
 
+    // Use UIKit's ordered physical key transitions directly. Never add a second
+    // GCKeyboard stream: it can deliver a delayed duplicate of the same tap.
+    override var canBecomeFirstResponder: Bool { true }
+
+    private func releasePhysicalKeys() {
+        guard !keys.hardware.isEmpty else { return }
+        keys.releaseHardware()
+        transmitKeys()
+    }
+
+    private func processPhysicalKeys(_ presses: Set<UIPress>, down: Bool) -> Set<UIPress> {
+        guard canForwardPeripherals, hostSupportsVirtualKeyboard else {
+            releasePhysicalKeys()
+            return presses
+        }
+        var unhandled = presses
+        for press in presses.sorted(by: { $0.timestamp < $1.timestamp }) {
+            guard let code = press.key?.keyCode, let usage = UInt8(exactly: code.rawValue),
+                  PeripheralKeys.accepts(usage) else { continue }
+            unhandled.remove(press)
+            guard keys.update(usage, down: down) else { continue }
+            transmitKeys()
+            if down { wakeFromOledBlack() }
+        }
+        return unhandled
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let rest = processPhysicalKeys(presses, down: true)
+        if !rest.isEmpty { super.pressesBegan(rest, with: event) }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let rest = processPhysicalKeys(presses, down: false)
+        if !rest.isEmpty { super.pressesEnded(rest, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let rest = processPhysicalKeys(presses, down: false)
+        if !rest.isEmpty { super.pressesCancelled(rest, with: event) }
+    }
+
     private func setupPeripherals() {
+        peripherals.sensitivity = pointerPreferences.sensitivity
         peripherals.canForward = { [weak self] in self?.canForwardPeripherals == true }
         peripherals.pointerLocked = { [weak self] in self?.ownsPointer == true }
         metalTouchView.useSystemPointer = { [weak self] in
             guard let self else { return false }
             return self.canForwardPeripherals && !self.ownsPointer
         }
-        peripherals.onKey = { [weak self] usage, down in
-            guard let self, self.keys.update(usage, down: down) else { return }
-            self.wakeFromOledBlack()
-            self.transmitKeys()
+        peripherals.onMove = { [weak self] movement in
+            guard let self else { return }
+            // Pointer lock can be granted asynchronously. Apply the policy
+            // before the very first relative move instead of waiting for HUD refresh.
+            if self.lastMouseModeSent != true && self.supportsMouseMode { self.setHostMouseMode(true) }
+            if self.supportsCursorPresentation && self.lastCursorPresentation != .windows {
+                self.sendCursorPresentation(.windows)
+            }
+            self.metalTouchView.onMouseRelative?(movement)
         }
-        peripherals.onKeyboardRelease = { [weak self] in
-            guard let self, !self.keys.hardware.isEmpty else { return }
-            self.keys.releaseHardware()
-            self.transmitKeys()
-        }
-        peripherals.onMove = { [weak self] movement in self?.metalTouchView.onMouseRelative?(movement) }
         peripherals.onButtons = { [weak self] mask in self?.metalTouchView.setPeripheralButtons(mask) }
         peripherals.onWheel = { [weak self] delta in
             guard let self else { return }
@@ -1494,26 +1570,50 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         for name in [Notification.Name.GCKeyboardDidConnect, .GCKeyboardDidDisconnect,
                      .GCMouseDidConnect, .GCMouseDidDisconnect, UIWindow.didBecomeKeyNotification,
                      UIWindow.didResignKeyNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(peripheralDevicesChanged),
+            NotificationCenter.default.addObserver(self, selector: #selector(peripheralDevicesChanged(_:)),
                                                    name: name, object: nil)
         }
         refreshPeripherals()
     }
 
-    @objc private func peripheralDevicesChanged() {
-        DispatchQueue.main.async { [weak self] in self?.refreshPeripherals() }
+    @objc private func peripheralDevicesChanged(_ notification: Notification) {
+        let detached = notification.name == .GCKeyboardDidDisconnect
+        DispatchQueue.main.async { [weak self] in
+            if detached { self?.releasePhysicalKeys() }
+            self?.refreshPeripherals()
+        }
     }
 
     private func refreshPeripherals(suspend: Bool = false) {
         let enabled = !suspend && canForwardPeripherals
+        if enabled && hostSupportsVirtualKeyboard {
+            if !isFirstResponder { becomeFirstResponder() }
+        } else {
+            releasePhysicalKeys()
+            if isFirstResponder { resignFirstResponder() }
+        }
         let mouse = enabled && metalTouchView.mouseInputEnabled && hostSupportsMouseRelative && hostSupportsMouseButtonOnly
-        peripherals.refresh(keyboardEnabled: enabled && hostSupportsVirtualKeyboard, mouseEnabled: mouse)
-        let requested = mouse && peripherals.hasMouse
+        peripherals.refresh(mouseEnabled: mouse)
+        let attached = mouse && peripherals.hasMouse
+        let requested = attached && !pointerPreferences.useIPadPointer
         if requested != lockPointer {
             lockPointer = requested
             setNeedsUpdateOfPrefersPointerLocked()
         }
+        let presentation = pointerPreferences.presentation(active: attached, locked: ownsPointer)
+        if supportsMouseMode && metalTouchView.mouseInputEnabled && virtualKeyboardSceneActive && !awaitingDisconnect {
+            setHostMouseMode(metalTouchView.mouseTrackpadEnabled || presentation == .windows)
+        }
+        if supportsCursorPresentation && telemetry.connected && lastCursorPresentation != presentation {
+            sendCursorPresentation(presentation)
+        }
         if !enabled { metalTouchView.setPeripheralButtons(0) }
+    }
+
+    private func sendCursorPresentation(_ presentation: CursorPresentation) {
+        if connectionPreferences.webRTC { webRTC.sendCursorPresentation(presentation.rawValue) }
+        else { server.sendCursorPresentation(presentation.rawValue) }
+        lastCursorPresentation = presentation
     }
 
     override func present(_ viewControllerToPresent: UIViewController, animated flag: Bool,
@@ -1634,6 +1734,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func endStream() {
+        webRTCDisplayCadence.negotiated = nil
         telemetry.connected = false
         updateDisplayLinks()
         statsLock.lock()
@@ -1674,6 +1775,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         mouseRecenterTimeout?.cancel()
         mouseRecenterTimeout = nil
         hostSupportsMouseMode = false
+        supportsCursorPresentation = false
+        keys = PeripheralKeys()
+        lastCursorPresentation = nil
+        lastMouseModeSent = nil
         keyboardHostLocked = false
         desktopCapturePaused = false
         closeDeviceKeyboard()
@@ -1802,7 +1907,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.telemetry.width = ack.streamWidth
                 self.telemetry.height = ack.streamHeight
                 self.telemetry.refreshHz = ack.refreshHz
-                self.configureWebRTCFrameRate(ack.refreshHz)
+                if self.connectionPreferences.webRTC {
+                    self.webRTCDisplayCadence.negotiated = ack.refreshHz
+                    self.updateDisplayLinks()
+                }
                 self.telemetry.fps = 0
                 self.telemetry.hostOutputFps = 0
                 self.telemetry.hasLinkDiagnostics = false
@@ -1832,6 +1940,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.hostSupportsMouseRelative = ack.supportsMouseRelative
                 self.hostSupportsMouseRecenter = ack.supportsMouseRecenter
                 self.hostSupportsMouseMode = ack.supportsMouseMode
+                self.supportsCursorPresentation = ack.supportsCursorPresentation
+                self.lastCursorPresentation = nil
+                self.lastMouseModeSent = nil
                 self.updateInputForwarding()
                 if ack.transportActive >= 3 && ack.streamWidth > 0 && ack.streamHeight > 0 {
                     self.wirelessContentSize = CGSize(width: CGFloat(ack.streamWidth), height: CGFloat(ack.streamHeight))
@@ -1841,7 +1952,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.view.setNeedsLayout()
                 let limit = Float(min(120, UIScreen.main.maximumFramesPerSecond))
                 let maxFps = ack.transportActive >= 3 ? min(limit, Float(ack.refreshHz)) : limit
-                self.displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: maxFps, maximum: maxFps, preferred: maxFps)
+                if !self.connectionPreferences.webRTC {
+                    self.displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: maxFps, maximum: maxFps, preferred: maxFps)
+                }
                 self.telemetry.targetBitrateMbps = Double(ack.targetBitrateKbps) / 1000.0
                 if ack.supportsDisplayTargets { self.refreshDisplayTargets() }
             }
@@ -2018,6 +2131,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                     self.updateWebRTCVideoVisibility()
                     return
                 }
+                self.installWebRTCMetalViewObserver()
                 let renderer = CountingRTCVideoRenderer(target: self.webRTCVideoView) { [weak self] in
                     guard let self else { return }
                     let receivedAt = CACurrentMediaTime()
@@ -2079,21 +2193,21 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let visible = connectionPreferences.webRTC && webRTCVideoTrack != nil && !isOledBlackActive
         webRTCVideoView.isHidden = !visible
         webRTCDrawableProxy?.setVisible(visible)
-        webRTCMetalView?.isPaused = !visible || displayLinksSuspended || webRTCLowLatencyMode
+        updateDisplayLinks()
     }
 
     private func installWebRTCMetalViewObserver() {
         guard let metalView = webRTCVideoView.subviews.first(where: { $0 is MTKView }) as? MTKView else { return }
+        if metalView === webRTCMetalView, let proxy = webRTCDrawableProxy, metalView.delegate === proxy { return }
         webRTCMetalView = metalView
         (metalView.layer as? CAMetalLayer)?.maximumDrawableCount = 3
-        configureWebRTCFrameRate(telemetry.refreshHz)
         guard let forwarder = metalView.delegate else { return }
         let proxy = RTCMTLDrawablePresentationProxy()
         proxy.forwarder = forwarder
         metalView.delegate = proxy
-        // Standard mode keeps the established RTCMTL schedule. Low latency
-        // pauses MTK's independent clock and requests a draw on each newest frame.
-        metalView.isPaused = webRTCLowLatencyMode
+        // The app owns the display clock. An RTCMTLVideoView created before
+        // its window can otherwise keep an independent 30 Hz MTKView timer.
+        metalView.isPaused = true
         webRTCDrawableProxy = proxy
     }
 
@@ -2105,7 +2219,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         }
         webRTCLowLatencyMode = enabled
         webRTCDrawRequestLock.unlock()
-        webRTCMetalView?.isPaused = enabled
         updateDisplayLinks()
         if enabled, webRTCVideoTrack != nil {
             requestWebRTCFrameDraw(generation: webRTCPresentationGeneration)
@@ -2125,7 +2238,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             self.webRTCDrawRequestLock.lock()
             self.webRTCDrawRequestPending = false
             self.webRTCDrawRequestLock.unlock()
-            guard self.isWebRTCLowLatencyEnabled,
+            guard self.isWebRTCLowLatencyEnabled, !self.displayLinksSuspended,
                   self.webRTCPresentationGeneration == generation,
                   self.connectionPreferences.webRTC,
                   !self.webRTCVideoView.isHidden,
@@ -2140,10 +2253,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         webRTCDrawRequestLock.lock()
         defer { webRTCDrawRequestLock.unlock() }
         return webRTCLowLatencyMode
-    }
-
-    private func configureWebRTCFrameRate(_ fps: UInt16) {
-        webRTCMetalView?.preferredFramesPerSecond = min(max(Int(fps), 1), 240)
     }
 
     private func startDisplayLink() {
@@ -2170,10 +2279,24 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private func updateDisplayLinks() {
         let usesWiredLink = wiredDisplayLink != nil && telemetry.connected &&
             !connectionPreferences.wireless && !connectionPreferences.webRTC
-        let standardWebRTC = connectionPreferences.webRTC && !webRTCLowLatencyMode
-        displayLink?.isPaused = displayLinksSuspended || usesWiredLink || standardWebRTC || !telemetry.connected
         wiredDisplayLink?.isPaused = displayLinksSuspended || !usesWiredLink
-        webRTCMetalView?.isPaused = displayLinksSuspended || !connectionPreferences.webRTC || webRTCVideoTrack == nil || isOledBlackActive || webRTCLowLatencyMode
+        if connectionPreferences.webRTC {
+            let screen = viewIfLoaded?.window?.screen ?? UIScreen.main
+            let fps = webRTCDisplayCadence.framesPerSecond(requested: connectionPreferences.webRTCQualityFps,
+                                                         maximum: screen.maximumFramesPerSecond)
+            let rate = Float(fps)
+            displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: rate, maximum: rate, preferred: rate)
+            let active = webRTCDisplayCadence.usesDisplayLink(
+                connected: telemetry.connected, hasTrack: webRTCVideoTrack != nil,
+                visible: !webRTCVideoView.isHidden, suspended: displayLinksSuspended,
+                lowLatency: webRTCLowLatencyMode)
+            displayLink?.isPaused = !active || webRTCDrawableProxy == nil
+            webRTCMetalView?.preferredFramesPerSecond = fps
+            webRTCMetalView?.isPaused = webRTCDrawableProxy != nil || !active
+        } else {
+            displayLink?.isPaused = displayLinksSuspended || usesWiredLink || !telemetry.connected
+            webRTCMetalView?.isPaused = true
+        }
     }
 
     func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
@@ -2189,8 +2312,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     @objc private func onVSync() {
         countDisplayTick()
-        if !webRTCLowLatencyMode, connectionPreferences.webRTC, let webRTCMetalView, webRTCDrawableProxy != nil,
-           !webRTCVideoView.isHidden {
+        if connectionPreferences.webRTC {
+            guard !webRTCLowLatencyMode, let webRTCMetalView, webRTCDrawableProxy != nil,
+                  !webRTCVideoView.isHidden else { return }
             webRTCMetalView.draw()
             return
         }

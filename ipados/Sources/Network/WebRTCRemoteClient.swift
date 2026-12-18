@@ -20,6 +20,32 @@ private final class WebRTCDecoderFactory: RTCDefaultVideoDecoderFactory {
     }
 }
 
+/// Preserve every down/up edge across temporary SCTP backpressure. Only a
+/// successful send advances the held-state snapshot used by the heartbeat.
+struct KeyboardOutbox {
+    private(set) var accepted: [UInt8] = []
+    private var pending: [[UInt8]] = []
+    var needsRetry: Bool { !pending.isEmpty }
+
+    mutating func enqueue(_ keys: [UInt8]) {
+        guard keys != (pending.last ?? accepted) else { return }
+        // Do not replay an unlimited backlog after a network outage.
+        // Release a potentially held key before re-synchronizing.
+        if pending.count >= 512 { pending = [[]] }
+        if pending.last != keys { pending.append(keys) }
+    }
+
+    mutating func flush(_ transmit: ([UInt8]) -> Bool) {
+        var count = 0
+        for snapshot in pending {
+            guard transmit(snapshot) else { break }
+            accepted = snapshot
+            count += 1
+        }
+        if count > 0 { pending.removeFirst(count) }
+    }
+}
+
 /// iPad-side answerer for the authenticated, non-trickle TetherXDR WebRTC session.
 /// TXDR packets stay on the reliable data channel; video is delivered as native RTP.
 final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
@@ -93,7 +119,8 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     private var settings = Settings()
     private var backgrounded = false
     private var keyboardTimer: DispatchSourceTimer?
-    private var heldKeyboard: [UInt8] = []
+    private var keyboardOutbox = KeyboardOutbox()
+    private var keyboardRetry: DispatchWorkItem?
     private var inputTextSequence: UInt64 = 0
     private var pendingText: ((Bool) -> Void)?
     private var textTimeout: DispatchWorkItem?
@@ -168,10 +195,8 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     private func resetConnection() {
         signalingTask?.cancel()
         signalingTask = nil
-        keyboardTimer?.cancel()
-        keyboardTimer = nil
-        if !heldKeyboard.isEmpty { send(type: .inputReset, payload: Data()) }
-        heldKeyboard.removeAll()
+        if !keyboardOutbox.accepted.isEmpty { send(type: .inputReset, payload: Data()) }
+        clearKeyboard()
         control?.delegate = nil
         control?.close()
         control = nil
@@ -214,6 +239,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
 
     func sendKeyframeRequest() { send(type: .keyframeReq, payload: Data()) }
     func sendInputReset() {
+        clearKeyboard()
         pendingMouseMove = nil
         sentMouseButtons = 0
         send(type: .inputReset, payload: Data())
@@ -247,6 +273,10 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     }
 
     func sendMouseRecenter() { send(type: .inputMouseRecenter, payload: Data()) }
+
+    func sendCursorPresentation(_ mode: UInt8) {
+        send(type: .cursorPresentation, payload: Data([mode]))
+    }
 
     func sendMouseMode(_ enabled: Bool) {
         send(type: .inputMouseMode, payload: TxdrMouseMode(enabled: enabled).encode())
@@ -392,19 +422,46 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
         }
     }
 
-    func sendKeyboardState(_ usages: [UInt8]) {
-        guard supportsKeyboard, usages.count <= TxdrProtocol.virtualKeyboardKeyCount,
-              usages != heldKeyboard else { return }
-        heldKeyboard = usages
-        send(type: .inputKeyboard, payload: Data(usages))
+    private func clearKeyboard() {
+        keyboardRetry?.cancel()
+        keyboardRetry = nil
         keyboardTimer?.cancel()
         keyboardTimer = nil
-        if !usages.isEmpty {
+        keyboardOutbox = KeyboardOutbox()
+    }
+
+    func sendKeyboardState(_ usages: [UInt8]) {
+        guard supportsKeyboard, !backgrounded, usages.count <= TxdrProtocol.virtualKeyboardKeyCount else { return }
+        keyboardOutbox.enqueue(usages)
+        flushKeyboard()
+    }
+
+    private func flushKeyboard() {
+        guard supportsKeyboard, !backgrounded else { return }
+        keyboardOutbox.flush { keys in
+            send(type: .inputKeyboard, payload: Data(keys))
+        }
+        if keyboardOutbox.needsRetry {
+            guard keyboardRetry == nil else { return }
+            let retry = DispatchWorkItem { [weak self] in
+                self?.keyboardRetry = nil
+                self?.flushKeyboard()
+            }
+            keyboardRetry = retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(4), execute: retry)
+            return
+        }
+        keyboardRetry?.cancel()
+        keyboardRetry = nil
+        if keyboardOutbox.accepted.isEmpty {
+            keyboardTimer?.cancel()
+            keyboardTimer = nil
+        } else if keyboardTimer == nil {
             let timer = DispatchSource.makeTimerSource(queue: .main)
             timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
             timer.setEventHandler { [weak self] in
-                guard let self, !self.heldKeyboard.isEmpty else { return }
-                self.send(type: .inputKeyboard, payload: Data(self.heldKeyboard))
+                guard let self, !self.keyboardOutbox.needsRetry, !self.keyboardOutbox.accepted.isEmpty else { return }
+                self.send(type: .inputKeyboard, payload: Data(self.keyboardOutbox.accepted))
             }
             keyboardTimer = timer
             timer.resume()

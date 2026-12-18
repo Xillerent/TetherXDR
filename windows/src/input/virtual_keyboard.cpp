@@ -180,8 +180,12 @@ void VirtualKeyboard::UpdateRepeatKey() {
     for (uint8_t u : desired_) if (IsRepeatable(u)) next = u;
     if (next == repeat_usage_) return;
     repeat_usage_ = next;
-    repeat_config_loaded_ = false;
-    repeat_started_ms_ = GetTickCount64();
+    // Fast taps never need a system repeat query. Keep the timings for a
+    // typing burst and refresh after an idle interval rather than on each edge.
+    const auto now = GetTickCount64();
+    if (now - repeat_started_ms_ >= 2000) repeat_config_loaded_ = false;
+    repeat_started_ms_ = now;
+    if (!next) return;
     UpdateRepeatConfiguration();
     repeat_next_ms_ = repeat_started_ms_ + repeat_delay_ms_;
 }

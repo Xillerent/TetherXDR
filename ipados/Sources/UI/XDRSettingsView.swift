@@ -13,6 +13,7 @@ struct XDRSettingsValues: Equatable {
     var lightweightStreamOverlays: Bool
     var inputCaptureEnabled: Bool
     var peripheralControl = false
+    var peripheralPointer = PointerPreferences()
     var palmRejectionEnabled: Bool
     var zbrushMaskEnabled: Bool
     var zBrushPressurePercent: Int
@@ -298,6 +299,39 @@ struct XDRSettingsView: View {
             option("移动端外设控制", "Mobile Peripheral Control", isOn: $values.peripheralControl)
                 .accessibilityIdentifier("input.mobilePeripherals")
                 .disabled(!values.inputCaptureEnabled)
+            if values.peripheralControl {
+                Text(text("鼠标指针", "Mouse Pointer"))
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .listRowSeparator(.hidden, edges: .bottom)
+                Picker(text("鼠标指针", "Mouse Pointer"), selection: $values.peripheralPointer.useIPadPointer) {
+                    Text("Windows").tag(false)
+                    Text("iPadOS").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("input.pointerSource")
+                .disabled(!values.inputCaptureEnabled)
+                if values.peripheralPointer.useIPadPointer {
+                    Text(text("使用 iPad 原生指针，速度跟随 iPad 系统设置。",
+                              "The iPad pointer follows the system tracking speed."))
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(text("外接鼠标灵敏度", "External Mouse Sensitivity"))
+                            Spacer()
+                            Text("\(Int(values.peripheralPointer.sensitivity))%").monospacedDigit()
+                            Button(text("重置", "Reset")) {
+                                values.peripheralPointer.sensitivity = PointerPreferences().sensitivity
+                            }.buttonStyle(.borderless)
+                        }
+                        Slider(value: $values.peripheralPointer.sensitivity, in: PointerPreferences.range, step: 1)
+                            .accessibilityLabel(text("外接鼠标灵敏度", "External Mouse Sensitivity"))
+                            .accessibilityValue("\(Int(values.peripheralPointer.sensitivity))%")
+                            .accessibilityIdentifier("input.peripheralSensitivity")
+                    }
+                    .disabled(!values.inputCaptureEnabled)
+                }
+            }
             option("ZBrush Ctrl + 笔遮罩", "ZBrush Ctrl + Pencil Mask", isOn: $values.zbrushMaskEnabled)
             option("掌拒防误触", "Palm Rejection", isOn: $values.palmRejectionEnabled)
         } header: {

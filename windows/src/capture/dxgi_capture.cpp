@@ -772,7 +772,9 @@ bool DxgiCapture::UpdateDuplicationPointer(const DXGI_OUTDUPL_FRAME_INFO& frameI
 int DxgiCapture::AcquireAndConvertFrame(uint32_t timeoutMs, CapturedGpuFrame& outFrame) {
     outFrame = {};
     const uint64_t t0 = MonotonicClock::NowMicros();
-    const bool hideCursor = remote_mouse_activity_.IsActive(t0) && !remote_mouse_activity_.IsPersistent();
+    const uint8_t cursorMode = cursor_mode_.load(std::memory_order_acquire);
+    const bool hideCursor = cursorMode == 2 ||
+        (cursorMode == 0 && remote_mouse_activity_.IsActive(t0) && !remote_mouse_activity_.IsPersistent());
     if (hideCursor != remote_cursor_hidden_) {
         const bool wgcApplied = !graphics_capture_ || graphics_capture_->SetCursorCaptureEnabled(!hideCursor);
         cursor_.SetEnabled(!hideCursor);

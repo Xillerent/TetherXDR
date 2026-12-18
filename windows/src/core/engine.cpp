@@ -510,7 +510,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     const bool isInput = type == PacketType::InputPen || type == PacketType::InputTouch ||
                          type == PacketType::InputReset || type == PacketType::InputMouseRecenter || type == PacketType::InputMouse ||
                          type == PacketType::InputMouseRelative || type == PacketType::InputMouseMode ||
-                         type == PacketType::InputMouseWheel;
+                         type == PacketType::InputMouseWheel || type == PacketType::CursorPresentation;
     if (isInput) {
         if (!input_target_ready_.load() || !transport_.IsConnected() ||
             suspended_or_locked_.load() || desktop_input_paused_.load()) return;
@@ -760,6 +760,7 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
     case PacketType::InputReset:
         if (payload.empty()) {
             capture_.ClearRemoteMouseActivity();
+            capture_.SetCursorMode(0);
             capture_.SetRemoteMouseMode(false);
             input_.SetMouseMode(false);
             const bool ready = input_.RecreateDevices();
@@ -795,6 +796,10 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         }
         break;
     }
+
+    case PacketType::CursorPresentation:
+        if (payload.size() == 1 && payload[0] <= 2) capture_.SetCursorMode(payload[0]);
+        break;
 
     case PacketType::InputMouseMode: {
         if (payload.size() == sizeof(MouseModePayload) && payload[0] <= 1) {
@@ -975,6 +980,7 @@ void TetherEngine::HandleClientDisconnected() {
     input_target_ready_.store(false);
     desktop_input_paused_.store(false);
     capture_.ClearRemoteMouseActivity();
+    capture_.SetCursorMode(0);
     capture_.SetRemoteMouseMode(false);
     input_.SetMouseMode(false);
     input_.ResetActivePointers();
@@ -1656,7 +1662,7 @@ void TetherEngine::MainLoop() {
             ack.reserved0 |= kHelloAckFlagMouse | kHelloAckFlagMouseButtonOnly | kHelloAckFlagMouseSideButtons;
             if (!transport_.IsWebRtc()) ack.reserved0 |= kHelloAckFlagPcmPreference;
             const auto currentDisplay = SnapshotDisplayStatus(displayRequestId);
-            if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack), kHelloAckHeaderFlagMouseRelative | kHelloAckHeaderFlagMouseMode | kHelloAckHeaderFlagMouseRecenter)) {
+            if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack), kHelloAckHeaderFlagMouseRelative | kHelloAckHeaderFlagMouseMode | kHelloAckHeaderFlagMouseRecenter | kHelloAckHeaderFlagCursorPresentation)) {
                 transport_.Disconnect();
                 HandleClientDisconnected();
                 continue;

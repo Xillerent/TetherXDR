@@ -39,6 +39,7 @@ bool ValidControlLength(const PacketHeader& header) {
     case PacketType::WirelessPairingReq: return size == 0;
     case PacketType::InputMouse: return size == sizeof(MouseEventPayload);
     case PacketType::InputMouseRelative: return size == sizeof(MouseRelativePayload);
+    case PacketType::CursorPresentation: return size == 1;
     case PacketType::InputMouseMode: return size == sizeof(MouseModePayload);
     case PacketType::InputMouseWheel: return size == sizeof(MouseWheelPayload);
     case PacketType::AudioPreference: return size == 1;

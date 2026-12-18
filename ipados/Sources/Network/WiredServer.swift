@@ -583,6 +583,7 @@ final class WiredStreamServer {
     }
 
     func sendInputReset() {
+        queue.async { [weak self] in self?.clearKeyboardState() }
         sendPacket(type: .inputReset, payload: Data())
     }
 
@@ -675,6 +676,10 @@ final class WiredStreamServer {
     }
 
     func sendMouseRecenter() { sendPacket(type: .inputMouseRecenter, payload: Data()) }
+
+    func sendCursorPresentation(_ mode: UInt8) {
+        sendPacket(type: .cursorPresentation, payload: Data([mode]))
+    }
 
     func sendMouseMode(_ enabled: Bool) {
         sendPacket(type: .inputMouseMode, payload: TxdrMouseMode(enabled: enabled).encode())

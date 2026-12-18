@@ -3,6 +3,88 @@ import XCTest
 
 @MainActor
 final class MobilePeripheralTests: XCTestCase {
+    func testPointerSelectionPersistsAndFallsBackWhenLockIsUnavailable() {
+        let suite = "pointer.\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var prefs = PointerPreferences.load(from: defaults)
+        XCTAssertEqual(prefs.sensitivity, 40)
+        XCTAssertEqual(prefs.presentation(active: true, locked: true), .windows)
+        XCTAssertEqual(prefs.presentation(active: true, locked: false), .iPad)
+        XCTAssertEqual(prefs.presentation(active: false, locked: true), .automatic)
+        prefs.sensitivity = 17
+        prefs.useIPadPointer = true
+        prefs.save(to: defaults)
+        XCTAssertEqual(PointerPreferences.load(from: defaults), prefs)
+        XCTAssertEqual(prefs.presentation(active: true, locked: true), .iPad)
+    }
+
+    func testSmallMotionsAccumulateAtMinimumAndMaximumSpeed() {
+        var movement = MouseMotionAccumulator()
+        var total = 0
+        for _ in 0..<200 {
+            total += Int(movement.consume(1, 0, sensitivity: 5)?.dx ?? 0)
+        }
+        XCTAssertEqual(total, 10)
+        XCTAssertEqual(movement.consume(-4, 2, sensitivity: 200), TxdrMouseDelta(dx: -8, dy: -4))
+        XCTAssertNil(movement.consume(.infinity, 2, sensitivity: 100))
+    }
+
+    func testRapidRepeatedKeysSurviveShortSendFailures() {
+        var queue = KeyboardOutbox()
+        var keys = PeripheralKeys()
+        var accepted: [[UInt8]] = []
+        var expected: [[UInt8]] = []
+        for index in 0..<5000 {
+            let code: UInt8 = index % 3 == 0 ? 0x05 : 0x04
+            for down in [true, false] {
+                XCTAssertTrue(keys.update(code, down: down))
+                let state = keys.combined
+                expected.append(state)
+                queue.enqueue(state)
+                queue.enqueue(state)
+                queue.flush { packet in
+                    guard (index + (down ? 1 : 0)) % 7 != 0 else { return false }
+                    accepted.append(packet)
+                    return true
+                }
+            }
+        }
+        queue.flush { accepted.append($0); return true }
+        XCTAssertFalse(queue.needsRetry)
+        XCTAssertTrue(queue.accepted.isEmpty)
+        XCTAssertEqual(accepted.count, 10000)
+        XCTAssertTrue(accepted == expected)
+    }
+
+    func testTypingOrderAndShortcutRelease() {
+        var keys = PeripheralKeys()
+        for key: UInt8 in [0xe1, 0x1d, 0x04] { XCTAssertTrue(keys.update(key, down: true)) }
+        XCTAssertEqual(keys.combined, [0xe1, 0x1d, 0x04])
+        XCTAssertTrue(keys.update(0x1d, down: false))
+        XCTAssertEqual(keys.combined, [0xe1, 0x04])
+        keys.releaseHardware()
+        XCTAssertTrue(keys.combined.isEmpty)
+    }
+
+    func testInitialWebRTCCadenceDoesNotDependOnTrackOrder() {
+        var cadence = WebRTCDisplayCadence()
+        XCTAssertEqual(cadence.framesPerSecond(requested: 120, maximum: 120), 120)
+        XCTAssertFalse(cadence.usesDisplayLink(connected: false, hasTrack: true, visible: true,
+                                              suspended: false, lowLatency: false))
+        cadence.negotiated = 120
+        XCTAssertTrue(cadence.usesDisplayLink(connected: true, hasTrack: true, visible: true,
+                                             suspended: false, lowLatency: false))
+        XCTAssertEqual(cadence.framesPerSecond(requested: 0, maximum: 120), 120)
+        XCTAssertEqual(cadence.framesPerSecond(requested: 120, maximum: 60), 60)
+        cadence.negotiated = 30
+        XCTAssertEqual(cadence.framesPerSecond(requested: 120, maximum: 120), 30)
+        cadence.negotiated = nil
+        XCTAssertEqual(cadence.framesPerSecond(requested: 120, maximum: 120), 120)
+        XCTAssertFalse(cadence.usesDisplayLink(connected: true, hasTrack: true, visible: true,
+                                              suspended: false, lowLatency: true))
+    }
+
     func testHardwareAndOverlayKeysShareStateWithoutReleasingEachOther() {
         var keys = PeripheralKeys()
         XCTAssertTrue(keys.update(0xe0, down: true))

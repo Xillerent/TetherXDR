@@ -117,5 +117,29 @@ int main() {
     const uint8_t invalidUtf8[]{0xf0, 0x9f};
     assert(!keyboard.SendText(invalidUtf8));
     assert(vk_mock::events.size() == 8);
+
+    // High-rate complete snapshots must reconcile without losing transitions.
+    // This runs entirely through the mocked SendInput API.
+    vk_mock::events.clear();
+    for (int i = 0; i < 10000; ++i) {
+        const uint8_t snapshot[]{static_cast<uint8_t>(4 + (i % 3))};
+        assert(keyboard.SetPressedKeys(snapshot));
+    }
+    const uint8_t finalKey[]{6};
+    assert(keyboard.SetPressedKeys(finalKey));
+    keyboard.ReleaseAll();
+    assert(vk_mock::events.size() == 20002);
+    assert((vk_mock::events.front().ki.dwFlags & KEYEVENTF_KEYUP) == 0);
+    assert((vk_mock::events.back().ki.dwFlags & KEYEVENTF_KEYUP) != 0);
+    vk_mock::events.clear();
+    for (int i = 0; i < 5000; ++i) {
+        assert(keyboard.SetPressedKeys(held));
+        assert(keyboard.SetPressedKeys({}));
+        const auto& press = vk_mock::events.at(i * 2).ki;
+        const auto& release = vk_mock::events.at(i * 2 + 1).ki;
+        assert(press.wScan == 0x1e && !(press.dwFlags & KEYEVENTF_KEYUP));
+        assert(release.wScan == 0x1e && (release.dwFlags & KEYEVENTF_KEYUP));
+    }
+    assert(vk_mock::events.size() == 10000);
     std::cout << "virtual_keyboard_mock passed\n";
 }

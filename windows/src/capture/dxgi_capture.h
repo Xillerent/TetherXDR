@@ -5,6 +5,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <cstdint>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -44,6 +45,9 @@ public:
     void NotifyRemoteMouseActivity();
     void ClearRemoteMouseActivity();
     void SetRemoteMouseMode(bool enabled);
+    // Thread-safe cursor policy: 0 = legacy mouse-activity behavior,
+    // 1 = force the platform cursor visible, 2 = force it hidden.
+    void SetCursorMode(uint8_t mode) { cursor_mode_.store(mode <= 2 ? mode : 0, std::memory_order_release); }
 
     // Acquires the latest desktop frame and converts it to P010 or NV12 on the encoding GPU.
     // Returns: 1 = new frame ready, 0 = timeout (no screen change), -1 = access lost (need reinit)
@@ -68,6 +72,7 @@ private:
     std::unique_ptr<GraphicsCapture> graphics_capture_;
     RemoteCursorActivity remote_mouse_activity_;
     bool remote_cursor_hidden_ = false; // capture thread only
+    std::atomic<uint8_t> cursor_mode_{0};
 
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_p010_luma_dual_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> cb_params_;

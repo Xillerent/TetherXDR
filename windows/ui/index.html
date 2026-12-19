@@ -1425,9 +1425,10 @@ window.setWebRtcInterfaces = function(interfaces, savedIpv4) {
   const select = document.getElementById('webrtcBindSelect');
   const zh = lang === 'zh';
   const defaultOption = select.options[0];
-  const customOption = select.options[1];
+  const customOption = select.querySelector('option[value="custom"]');
   select.replaceChildren(defaultOption);
   for (const nic of interfaces) {
+    if (!nic.up || nic.ip.startsWith('169.254.') || nic.ip.startsWith('127.')) continue;
     const option = document.createElement('option');
     option.value = nic.ip;
     option.textContent = `${nic.name} · ${nic.ip}${nic.up ? '' : (zh ? '（未连接）' : ' (disconnected)')}`;

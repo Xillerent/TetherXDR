@@ -136,6 +136,21 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     private var helloAcknowledged = false
     private var reconnectEnabled = false
     private var reconnectAttempt = 0
+    // The host allows 18 s for ICE/DTLS/SCTP. A shorter watchdog replaces
+    // the peer just as a slow TURN route becomes usable. A confirmed failure
+    // may still bring the next attempt forward.
+    struct ReconnectDeadline {
+        static let handshakeTimeout: TimeInterval = 22
+        private(set) var due: TimeInterval?
+        mutating func schedule(now: TimeInterval, delay: TimeInterval) -> Bool {
+            let next = now + delay
+            if let due, due <= next { return false }
+            due = next
+            return true
+        }
+        mutating func clear() { due = nil }
+    }
+    private var reconnectDeadline = ReconnectDeadline()
     private var reconnectWork: DispatchWorkItem?
     private var priorVideoPackets: [String: (received: Int64, lost: Int64)] = [:]
     private var priorVideoBytes: (streamID: String, bytes: UInt64, uptime: TimeInterval)?
@@ -518,6 +533,7 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             request.httpBody = Data(nonce.utf8)
             request.timeoutInterval = 10
             let (_, response) = try await signalingSession.data(for: request)
+            try Task.checkCancellation()
             guard (response as? HTTPURLResponse)?.statusCode == 204 else { throw Self.error("Room request failed") }
             onStatus?(false, "Waiting for Windows offer")
 
@@ -570,10 +586,12 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
             answerRequest.httpBody = body
             answerRequest.timeoutInterval = 10
             let (_, answerResponse) = try await signalingSession.data(for: answerRequest)
+            try Task.checkCancellation()
+            guard self.peer === peer else { return }
             guard (answerResponse as? HTTPURLResponse)?.statusCode == 204 else { throw Self.error("Answer submission failed") }
             if !helloAcknowledged {
                 onStatus?(false, "Negotiated; waiting for reliable control channel")
-                scheduleReconnect(after: 8)
+                scheduleReconnect(after: ReconnectDeadline.handshakeTimeout)
             }
         } catch is CancellationError {
             return
@@ -728,13 +746,17 @@ final class WebRTCRemoteClient: NSObject, RTCPeerConnectionDelegate, RTCDataChan
     private func cancelReconnect() {
         reconnectWork?.cancel()
         reconnectWork = nil
+        reconnectDeadline.clear()
     }
 
     private func scheduleReconnect(after delay: TimeInterval) {
-        guard reconnectEnabled, !backgrounded, reconnectWork == nil, reconnectAttempt < 6 else { return }
+        guard reconnectEnabled, !backgrounded, reconnectAttempt < 6,
+              reconnectDeadline.schedule(now: ProcessInfo.processInfo.systemUptime, delay: delay) else { return }
+        reconnectWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.reconnectWork = nil
+            self.reconnectDeadline.clear()
             guard self.reconnectEnabled, !self.backgrounded else { return }
             self.reconnectAttempt += 1
             self.resetConnection()

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/config.h"
+#include "transport/webrtc_attempt.h"
 
 #include <memory>
 #include <mutex>
@@ -41,6 +42,7 @@ private:
 
     WebRtcConfig config_;
     std::string key_;
+    WebRtcAttempt attempt_; // Only touched by the joined listener thread.
     std::jthread worker_;
     std::mutex pending_mu_;
     std::shared_ptr<WebRtcSession> pending_;

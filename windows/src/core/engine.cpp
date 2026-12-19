@@ -30,7 +30,7 @@ constexpr uint32_t kWebRtcDetailDirectKbps = 11000;
 constexpr uint32_t kWebRtcHighRateDetailDirectKbps = 8500;
 constexpr uint32_t kWebRtcMaxColorDirectKbps = 14000;
 constexpr uint32_t kWebRtcHighRateMaxColorDirectKbps = 11000;
-constexpr uint32_t kWebRtcRelayKbps = 450;
+constexpr uint32_t kWebRtcRelayKbps = 1800;
 constexpr uint32_t kWebRtcBoundRelayKbps = 2500;
 constexpr uint32_t kH264Level52MacroblocksPerSecond = 2073600;
 
@@ -1100,6 +1100,8 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
     // Keep an established input target usable while only video capture or encoding recovers.
     input_target_ready_.store(transport_.IsConnected());
 
+    if (sdrH264 && transport_.ActiveType() != ActiveTransport::WebRtcDirect)
+        FitRelayFrame(outputWidth, outputHeight, bitrateKbps);
     bool dual444 = (cfg.chroma_mode == ChromaMode::DualHw444BaseY);
     if (!capture_.Initialize(capture_monitor_.device_name, outputWidth, outputHeight, dual444, cfg.color_space,
                              sdrH264, sdrH264 && cfg.web_rtc_color_quality >= 2)) {
@@ -1255,6 +1257,7 @@ void TetherEngine::MainLoop() {
     uint32_t adaptiveBitrateKbps = 0;
     uint16_t adaptiveSendFps = 0;
     WebRtcFeedbackController adaptiveRate;
+    WebRtcRefresh refresh;
     bool firstFrameSent = false;
     FrameDeadlineWaiter frameWaiter;
     SteadyClock::time_point nextCaptureDeadline{};
@@ -1535,9 +1538,16 @@ void TetherEngine::MainLoop() {
                     const auto budgetKbps = streamConfig.refresh_hz > 60 ? highRefreshKbps : nominalKbps;
                     streamBitrateKbps = std::clamp(scaledKbps, 1000u, budgetKbps);
                 }
-                const uint32_t bitrateCap = quality.target_bitrate_mbps != 0
+                uint32_t bitrateCap = quality.target_bitrate_mbps != 0
                     ? quality.target_bitrate_mbps * 1000u : streamBitrateKbps;
+                if (!direct) {
+                    // An explicit 120 Hz/native request used to override the TURN
+                    // budget, leaving only 2.6 kB per 4 MP frame at 2.5 Mbps.
+                    streamConfig.refresh_hz = std::min<uint16_t>(30, streamConfig.refresh_hz);
+                    bitrateCap = std::min(bitrateCap, 6000u);
+                }
                 streamBitrateKbps = std::min(streamBitrateKbps, bitrateCap);
+                refresh = {};
                 streamConfig.codec = VideoCodec::H264;
                 streamConfig.chroma_mode = ChromaMode::Yuv420;
                 streamConfig.color_space = ColorSpace::SrgbRec709;
@@ -1878,6 +1888,7 @@ void TetherEngine::MainLoop() {
                     });
                     const bool haveStats = has_client_webrtc_stats_;
                     const auto net = client_webrtc_stats_;
+                    if (haveStats) refresh.Observe(MonotonicClock::NowMicros(), client_webrtc_stats_us_, net.video_loss_ppm);
                     lk.unlock();
                     if (tracePerformance && haveStats) {
                         TXDR_LOG_INFO("[rtc-feedback] target_kbps=" + std::to_string(adaptiveBitrateKbps) +
@@ -2028,7 +2039,9 @@ void TetherEngine::MainLoop() {
             reconfig_requested_.store(true);
             continue;
         }
-        if (transport_.ConsumeWebRtcKeyframeRequest()) idr_requested_.store(true);
+        if (transport_.ConsumeWebRtcKeyframeRequest() ||
+            (streamConfig.codec == VideoCodec::H264 && refresh.Due(MonotonicClock::NowMicros())))
+            idr_requested_.store(true);
         if (capStatus == 0 && ((!lastFrame.base_p010 && !lastFrame.base_nv12) || !idr_requested_.load())) continue;
 
         const bool forceIdr = idr_requested_.exchange(false);
@@ -2051,6 +2064,7 @@ void TetherEngine::MainLoop() {
         }
 
         const auto& cfg = streamConfig;
+        if (enc.is_keyframe) refresh.Sent(MonotonicClock::NowMicros());
         uint32_t fid = frame_id_counter_++;
         if (tracePerformance && cfg.codec == VideoCodec::H264 && enc.is_keyframe) {
             TXDR_LOG_INFO("[perf] WebRTC keyframe id=" + std::to_string(fid) +

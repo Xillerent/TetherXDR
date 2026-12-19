@@ -45,6 +45,13 @@ int main() {
         return 4;
     }
 
+    auto offline = applied;
+    offline.bind_ipv4 = "169.254.1.2";
+    if (!SaveWebRtcSettings(offline, key)) return 7;
+    WebRtcConfig recovered;
+    LoadWebRtcSettings(recovered, key);
+    offline.bind_ipv4.clear();
+    if (recovered != offline) return 8;
     if (!SaveWebRtcSettings(WebRtcConfig{}, key)) return 5;
     WebRtcConfig cleared = applied;
     LoadWebRtcSettings(cleared, key);

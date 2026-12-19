@@ -1,10 +1,10 @@
 {
-  "version": "1.0.7",
-  "versionTag": "v1.0.7",
-  "displayVersion": "1.0.7",
-  "buildNumber": 76,
+  "version": "1.0.8",
+  "versionTag": "v1.0.8",
+  "displayVersion": "1.0.8",
+  "buildNumber": 77,
   "major": 1,
   "minor": 0,
-  "patch": 7,
+  "patch": 8,
   "status": "stable"
 }

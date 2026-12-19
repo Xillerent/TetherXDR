@@ -1,4 +1,5 @@
 #include "encode/webrtc_feedback.h"
+#include "transport/webrtc_attempt.h"
 
 using namespace tetherxdr;
 
@@ -91,5 +92,49 @@ int main() {
     sample.target_kbps = 13000;
     net.received_video_kbps = sample.host_payload_kbps = 100;
     if (tick(130).bitrate_kbps != 13000) return 18;
+    // Reproduce a distant but stable TURN path with matching Build 76 stats.
+    controller.Reset(2500, 2500, 30);
+    net = {420000, 0, 2400, 60000};
+    sample = {2500, 2400, &net, 0, 480000, 0, 0};
+    for (uint64_t i = 131; i < 170; ++i) {
+        sample.pong_received_us = i * second;
+        if (tick(i).bitrate_kbps != 2500) return 19;
+    }
+    net.rtt_us += 200000;
+    tick(170);
+    if (tick(171).bitrate_kbps >= 2500) return 20;
+    uint16_t width = 2420, height = 1668;
+    FitRelayFrame(width, height, 2500);
+    if (width != 1280 || height != 882) return 21;
+    width = 960; height = 540;
+    FitRelayFrame(width, height, 1800);
+    if (width != 960 || height != 540) return 22;
+
+    WebRtcRefresh refresh;
+    refresh.Sent(second);
+    refresh.Observe(2*second, 2*second, 60000);
+    refresh.Observe(3*second, 2*second, 0);
+    if (refresh.Due(3*second)) return 23;
+    refresh.Observe(3*second, 3*second, 0);
+    if (!refresh.Due(3*second)) return 24;
+    refresh.Sent(3*second);
+    refresh.Observe(4*second, 4*second, 90000);
+    if (refresh.Due(5*second) || !refresh.Due(6*second)) return 25;
+    refresh.Sent(6*second);
+    refresh.Observe(20*second, 7*second, 90000);
+    if (refresh.Due(22*second)) return 26;
+
+    WebRtcAttempt attempt;
+    using namespace std::chrono_literals;
+    auto now = WebRtcAttempt::Clock::time_point{};
+    for (int i = 0; i < 40; ++i) {
+        std::string id(32, '0');
+        id.replace(28, 4, std::to_string(1000+i));
+        if (!attempt.IsNew(200, id) || attempt.IsNew(404, id) || attempt.IsNew(200, "invalid")) return 27;
+        attempt.Begin(id, now);
+        if (attempt.IsNew(200, id) || attempt.CheckDue(now + 100ms)) return 28;
+        if (!attempt.CheckDue(now + 1s) || attempt.CheckDue(now + 1100ms)) return 29;
+        now += 8s;
+    }
     return 0;
 }

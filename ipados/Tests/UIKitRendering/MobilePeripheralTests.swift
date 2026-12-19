@@ -5,6 +5,21 @@ import WebRTC
 
 @MainActor
 final class MobilePeripheralTests: XCTestCase {
+    func testWebRTCSlowHandshakeAndEarlierFailure() {
+        var schedule = WebRTCRemoteClient.ReconnectDeadline()
+        let timeout = WebRTCRemoteClient.ReconnectDeadline.handshakeTimeout
+        XCTAssertGreaterThan(timeout, 18)
+        XCTAssertTrue(schedule.schedule(now: 0, delay: timeout))
+        XCTAssertFalse(schedule.schedule(now: 8, delay: timeout))
+        XCTAssertEqual(schedule.due, timeout)
+        XCTAssertTrue(schedule.schedule(now: 9, delay: 2))
+        XCTAssertFalse(schedule.schedule(now: 10, delay: 2))
+        XCTAssertEqual(schedule.due, 11)
+        schedule.clear()
+        XCTAssertNil(schedule.due)
+        XCTAssertTrue(schedule.schedule(now: 12, delay: timeout))
+    }
+
     func testPointerSelectionPersistsAndFallsBackWhenLockIsUnavailable() {
         let suite = "pointer.\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!

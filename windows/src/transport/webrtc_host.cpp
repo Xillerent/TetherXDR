@@ -133,7 +133,7 @@ public:
         if (!connection_.Get()) return {};
         HttpHandle request(WinHttpOpenRequest(connection_.Get(), method, (path_ + path).c_str(),
                                              nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                             endpoint_.secure ? WINHTTP_FLAG_SECURE : 0));
+                                             WINHTTP_FLAG_REFRESH | (endpoint_.secure ? WINHTTP_FLAG_SECURE : 0)));
         if (!request.Get()) return {};
         DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         if (!WinHttpSetOption(request.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirect, sizeof(redirect))) return {};
@@ -162,12 +162,6 @@ private:
     HttpHandle http_;
     HttpHandle connection_;
 };
-
-bool IsRequestId(std::string_view id) {
-    return id.size() == 32 && std::all_of(id.begin(), id.end(), [](char c) {
-        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-    });
-}
 
 std::string SignalInput(const std::string& id, std::string_view kind, std::string_view sdp) {
     std::string input = "TetherXDR WebRTC signal v1\n" + id + "\n";
@@ -201,6 +195,8 @@ rtc::Configuration PeerConfig(const WebRtcConfig& config) {
             (ntohl(address.S_un.S_addr) >> 28) >= 14) {
             throw std::invalid_argument("Invalid local WebRTC IPv4 address");
         }
+        if ((ntohl(address.S_un.S_addr) >> 16) == 0xa9feu || (ntohl(address.S_un.S_addr) >> 24) == 127u)
+            throw std::invalid_argument("WebRTC requires a routable local interface");
         peer.bindAddress = config.bind_ipv4;
     }
     if (!config.stun_url.empty() && !config.relay_only) {
@@ -246,7 +242,7 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
                                                             rtc::H264RtpPacketizer::ClockRate);
         auto packetizer = std::make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, rtp, 1100);
         packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(rtp));
-        packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>());
+        packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>(2048));
         const auto weak = weak_from_this();
         packetizer->addToChain(std::make_shared<rtc::PliHandler>([weak] {
             if (auto self = weak.lock()) self->keyframe.store(true);
@@ -500,11 +496,18 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
     if (!endpoint || room.empty()) return;
     Rendezvous http(*endpoint, room);
     if (!config.bind_ipv4.empty()) TXDR_LOG_INFO("WebRTC media will bind to " + config.bind_ipv4 + ".");
-    std::string lastId;
+    const auto& lastId = attempt_.last_id;
+    const auto superseded = [&] {
+        if (!attempt_.CheckDue(std::chrono::steady_clock::now())) return false;
+        const auto current = http.Request(L"GET", L"/request");
+        if (!attempt_.IsNew(current.status, current.body)) return false;
+        TXDR_LOG_INFO("New WebRTC request superseded an unfinished handshake.");
+        return true;
+    };
     bool unavailable = false;
     while (!stop.stop_requested()) {
         const auto request = http.Request(L"GET", L"/request");
-        if (request.status != 200 || !IsRequestId(request.body) || request.body == lastId) {
+        if (!attempt_.IsNew(request.status, request.body)) {
             const bool error = request.status != 200 && request.status != 404;
             if (error && !unavailable) TXDR_LOG_WARN("WebRTC signaling is unavailable.");
             unavailable = error;
@@ -512,15 +515,19 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
             continue;
         }
         unavailable = false;
-        lastId = request.body;
+        attempt_.Begin(request.body, std::chrono::steady_clock::now());
         const std::wstring prefix = L"/" + std::wstring(lastId.begin(), lastId.end());
         try {
             auto impl = std::make_shared<WebRtcSession::Impl>(config);
             auto session = std::shared_ptr<WebRtcSession>(new WebRtcSession(impl));
             impl->Start();
+            bool replaced = false;
             auto deadline = std::chrono::steady_clock::now() + 15s;
             while (impl->peer->gatheringState() != rtc::PeerConnection::GatheringState::Complete &&
-                   std::chrono::steady_clock::now() < deadline && WaitStep(stop, 50ms)) {}
+                   std::chrono::steady_clock::now() < deadline && WaitStep(stop, 50ms)) {
+                if (superseded()) { replaced = true; break; }
+            }
+            if (replaced) continue;
             if (stop.stop_requested()) return;
             const auto description = impl->peer->localDescription();
             const auto sdp = description ? std::string(*description) : std::string{};
@@ -530,7 +537,14 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
                 continue;
             }
             const auto offer = SignOffer(key, lastId, sdp);
-            if (offer.empty() || http.Request(L"PUT", prefix + L"/offer", offer).status != 204) continue;
+            if (offer.empty()) continue;
+            bool sent = false;
+            for (int retry = 0; retry < 3 && !stop.stop_requested(); ++retry) {
+                const auto status = http.Request(L"PUT", prefix + L"/offer", offer).status;
+                if (status == 204) { sent = true; break; }
+                if ((status && status < 500) || !WaitStep(stop, 350ms) || superseded()) break;
+            }
+            if (!sent) { TXDR_LOG_WARN("WebRTC could not publish the offer."); continue; }
             deadline = std::chrono::steady_clock::now() + 40s;
             std::optional<std::string> answer;
             while (std::chrono::steady_clock::now() < deadline && WaitStep(stop, 350ms)) {
@@ -540,8 +554,7 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
                     if (!answer) TXDR_LOG_WARN("WebRTC answer authentication failed.");
                     break;
                 }
-                auto current = http.Request(L"GET", L"/request");
-                if (current.status == 200 && current.body != lastId) break;
+                if (superseded()) break;
             }
             if (!answer || stop.stop_requested()) continue;
             rtc::Description remote(*answer, rtc::Description::Type::Answer);
@@ -552,7 +565,10 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
             impl->peer->setRemoteDescription(std::move(remote));
             deadline = std::chrono::steady_clock::now() + 18s;
             while (!impl->control->isOpen() && !impl->closed.load() &&
-                   std::chrono::steady_clock::now() < deadline && WaitStep(stop, 50ms)) {}
+                   std::chrono::steady_clock::now() < deadline && WaitStep(stop, 50ms)) {
+                if (superseded()) { replaced = true; break; }
+            }
+            if (replaced) continue;
             if (!impl->control->isOpen() || impl->closed.load() || stop.stop_requested()) {
                 TXDR_LOG_WARN("WebRTC did not establish a control channel.");
                 continue;
@@ -575,6 +591,7 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
                 pending_ = session;
             }
             while (!impl->closed.load() && WaitStep(stop, 100ms)) {}
+            session->Close();
             {
                 std::lock_guard lock(pending_mu_);
                 if (pending_ == session) pending_.reset();

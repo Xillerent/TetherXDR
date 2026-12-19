@@ -35,6 +35,10 @@ void LoadWebRtcSettings(WebRtcConfig& config, const wchar_t* registryPath) {
     if (data >> std::quoted(restored.signaling_url) >> std::quoted(restored.stun_url) >>
         std::quoted(restored.turn_url) >> std::quoted(restored.turn_user) >>
         std::quoted(restored.turn_password) >> std::quoted(restored.bind_ipv4) >> restored.relay_only) {
+        // Older builds listed link-local addresses from disconnected adapters.
+        // Ignore that unusable Internet binding without rewriting saved settings.
+        if (restored.bind_ipv4.starts_with("169.254.") || restored.bind_ipv4.starts_with("127."))
+            restored.bind_ipv4.clear();
         if ((data >> std::ws).eof()) config = std::move(restored);
     }
 }

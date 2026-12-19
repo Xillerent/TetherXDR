@@ -4,9 +4,41 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <utility>
 
 namespace tetherxdr {
+
+// Scale only the encoded picture. The iPad desktop, input coordinates and
+// display placement keep their selected mode. NV12 needs even dimensions.
+inline void FitRelayFrame(uint16_t& width, uint16_t& height, uint32_t kbps) {
+    const double bound = kbps >= 1800 ? 1280.0 : 960.0;
+    if (!width || !height || (width <= bound && height <= bound * 0.75)) return;
+    const double fit = std::min(bound / width, (bound * 0.75) / height);
+    width = static_cast<uint16_t>(width * fit) & ~1u;
+    height = static_cast<uint16_t>(height * fit) & ~1u;
+}
+
+// A lost reference can remain visible after packet delivery recovers. Send
+// one clean refresh on recovery, with a timed fallback for continuing loss.
+class WebRtcRefresh {
+public:
+    void Observe(uint64_t now, uint64_t report, uint32_t ppm) {
+        if (!report || report == last_report_ || report > now || now - report > 6000000) return;
+        last_report_ = report;
+        if (ppm == UINT32_MAX) return;
+        if (ppm >= 20000 && !loss_since_) loss_since_ = now;
+        recovered_ = ppm < 20000;
+    }
+    bool Due(uint64_t now) const {
+        return loss_since_ && (recovered_ || now - loss_since_ >= 1500000) &&
+               now - last_idr_ >= 1500000;
+    }
+    void Sent(uint64_t now) { last_idr_ = now; loss_since_ = 0; }
+private:
+    uint64_t last_report_ = 0, loss_since_ = 0, last_idr_ = 0;
+    bool recovered_ = false;
+};
 
 struct WebRtcFeedbackSample {
     uint32_t target_kbps;
@@ -24,6 +56,7 @@ public:
     void Reset(uint32_t initialKbps, uint32_t capKbps, uint16_t capFps) {
         rate_.Reset(initialKbps, capKbps, capFps);
         previous_host_kbps_ = 0;
+        min_rtt_ = min_ping_ = UINT32_MAX;
         last_network_us_ = last_pong_us_ = 0;
     }
 
@@ -43,14 +76,21 @@ public:
         if (newPing) last_pong_us_ = sample.pong_received_us;
         if (newNetwork) last_network_us_ = sample.network_received_us;
         // A cached report is neither a second loss event nor a clean recovery sample.
-        // Independent high RTT still signals congestion. Older peers can use ping alone.
-        if (!newNetwork && !(newPing && (!net || pingRtt >= 280000)))
+        // A cached report and a new pong must not double count one event.
+        if (!newNetwork && (net || !newPing))
             return {rate_.BitrateKbps(), rate_.SendFps(), rate_.State(), false};
 
         const auto loss = newNetwork && net->video_loss_ppm != UINT32_MAX ? net->video_loss_ppm : 0u;
-        const auto rtt = std::max(pingRtt, newNetwork ? net->rtt_us : 0u);
+        // Propagation delay on a distant path is not a growing queue. Keep
+        // separate baselines for ICE and application pings (different clocks).
+        const auto ice = newNetwork ? net->rtt_us : 0u;
+        if (ice) min_rtt_ = std::min(min_rtt_, ice);
+        if (pingRtt) min_ping_ = std::min(min_ping_, pingRtt);
+        const auto excess = std::max(ice ? ice - min_rtt_ : 0u,
+                                     pingRtt ? pingRtt - min_ping_ : 0u);
+        const auto rtt = net ? excess : pingRtt;
         const bool highJitter = newNetwork && net->jitter_buffer_us >= 180000;
-        const bool networkPressure = loss >= 20000 || rtt >= 280000 || highJitter;
+        const bool networkPressure = loss >= 20000 || rtt >= (net ? 150000u : 280000u) || highJitter;
         const bool queuePressure = (newNetwork || !net) && sample.decode_queue_us >= 120000;
 
         // The iPad sends the previous half-second sample before polling again. A
@@ -72,6 +112,7 @@ public:
 
 private:
     AdaptiveRateController rate_;
+    uint32_t min_rtt_ = UINT32_MAX, min_ping_ = UINT32_MAX;
     uint32_t previous_host_kbps_ = 0;
     uint64_t last_network_us_ = 0;
     uint64_t last_pong_us_ = 0;

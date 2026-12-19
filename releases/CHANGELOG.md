@@ -2,6 +2,12 @@
 
 面向用户的逐版更新说明和可下载附件见 [GitHub Releases](https://github.com/Xillerent/TetherXDR/releases)。
 
+## v1.0.9 正式版 · Build 78 · 2026-12-19
+
+- Windows 在正常断开、放弃协商或换线时，通过原 UDP 套接字向 TURN 发送经过认证的零租期 Refresh，减少旧分配占用配额的时间。强制退出、断网或丢包时，残留分配仍需服务器到期清理。
+- 保留 v1.0.7 和 v1.0.8 iPad 的信令与控制协议。iPad 包同步版本，现有 iPad 可继续使用。
+- 新增单个用户仅允许一个分配的本机 TURN 回归测试，连续 20 次创建和关闭连接。
+
 ## v1.0.8 正式版 · Build 77 · 2026-12-19
 
 - Windows 可先单独升级，继续使用 iPad v1.0.7 Build 76 的配对、信令、统计与 H.264 渲染。TURN 中继按比例缩小编码画面，最高 1280×960、30 fps、6 Mbps，保留桌面布局。WebRTC 直连保留原画质选项。

@@ -2,7 +2,7 @@
 
 TetherXDR 把 iPad 用作 Windows 的扩展屏或数位屏。项目以 11 寸 M4 iPad Pro 和带 NVIDIA NVENC 的 Windows 11 主机为主要实测组合。
 
-[下载 v1.0.8 正式版（Windows 与 iPadOS）](https://github.com/Xillerent/TetherXDR/releases/tag/v1.0.8) · [无线连接与中继](docs/无线连接.md) · [贡献者](CONTRIBUTORS.md) · [安全问题报告](SECURITY.md)
+[下载 v1.0.9 正式版（Windows 与 iPadOS）](https://github.com/Xillerent/TetherXDR/releases/tag/v1.0.9) · [无线连接与中继](docs/无线连接.md) · [贡献者](CONTRIBUTORS.md) · [安全问题报告](SECURITY.md)
 
 ## 连接与输入
 

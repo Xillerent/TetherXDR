@@ -25,6 +25,11 @@ final class MobilePeripheralTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         var prefs = PointerPreferences.load(from: defaults)
+        XCTAssertFalse(prefs.reverseWheel)
+        XCTAssertEqual(prefs.wheelDelta(120), 120)
+        prefs.reverseWheel = true
+        XCTAssertEqual(prefs.wheelDelta(120), -120)
+        XCTAssertEqual(prefs.wheelDelta(-120), 120)
         XCTAssertEqual(prefs.sensitivity, 40)
         XCTAssertEqual(prefs.presentation(active: true, locked: true), .windows)
         XCTAssertEqual(prefs.presentation(active: true, locked: false), .iPad)
@@ -34,6 +39,45 @@ final class MobilePeripheralTests: XCTestCase {
         prefs.save(to: defaults)
         XCTAssertEqual(PointerPreferences.load(from: defaults), prefs)
         XCTAssertEqual(prefs.presentation(active: true, locked: true), .iPad)
+    }
+
+    func testWheelNotchesAndDualDelivery() {
+        var wheel = PeripheralWheel()
+        XCTAssertNil(wheel.consume(.nan, from: .controller, at: 0))
+        XCTAssertNil(wheel.consume(0, from: .continuous, at: 0))
+        XCTAssertEqual(wheel.consume(12, from: .discrete, at: 1), 120)
+        XCTAssertNil(wheel.consume(1, from: .controller, at: 1.01))
+        XCTAssertEqual(wheel.consume(-8, from: .discrete, at: 1.02), -120)
+        XCTAssertEqual(wheel.consume(1, from: .controller, at: 2), 120)
+        XCTAssertNil(wheel.consume(10, from: .discrete, at: 2.02))
+        XCTAssertEqual(wheel.consume(-1, from: .controller, at: 2.03), -120)
+        XCTAssertEqual(wheel.consume(40, from: .continuous, at: 3), 120)
+        XCTAssertEqual(wheel.consume(-0.25, from: .continuous, at: 3.01), nil)
+        XCTAssertEqual(wheel.consume(-0.25, from: .continuous, at: 3.02), -1)
+        XCTAssertEqual(wheel.consume(1e30, from: .controller, at: 4), 1920)
+        XCTAssertEqual(TxdrMouseWheel(delta: -120).encode(), Data([0x88, 0xff]))
+        XCTAssertEqual(TxdrMouseWheel(delta: 120).encode(), Data([0x78, 0]))
+    }
+
+    func testWheelOnlyRecognizersAndInputSuspension() throws {
+        let surface = UIView()
+        let input = MobilePeripheralInput()
+        input.installScrollGestures(on: surface)
+        let pans = try XCTUnwrap(surface.gestureRecognizers as? [UIPanGestureRecognizer])
+        XCTAssertEqual(pans.map(\.allowedScrollTypesMask), [.discrete, .continuous])
+        XCTAssertTrue(pans.allSatisfy { $0.allowedTouchTypes.isEmpty && !$0.cancelsTouchesInView })
+        var forwarded = [Int16]()
+        input.onWheel = { forwarded.append($0) }
+        input.canForward = { true }
+        input.forwardWheel(1, from: .discrete)
+        input.refresh(mouseEnabled: true)
+        input.forwardWheel(1, from: .discrete)
+        input.canForward = { false }
+        input.forwardWheel(1, from: .discrete)
+        input.refresh(mouseEnabled: false)
+        input.canForward = { true }
+        input.forwardWheel(1, from: .discrete)
+        XCTAssertEqual(forwarded, [120])
     }
 
     func testSmallMotionsAccumulateAtMinimumAndMaximumSpeed() {

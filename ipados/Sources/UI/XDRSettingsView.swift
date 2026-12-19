@@ -331,6 +331,11 @@ struct XDRSettingsView: View {
                     }
                     .disabled(!values.inputCaptureEnabled)
                 }
+                option("反转外接鼠标滚轮", "Reverse External Mouse Wheel", isOn: $values.peripheralPointer.reverseWheel)
+                    .accessibilityIdentifier("input.reverseMouseWheel")
+                    .disabled(!values.inputCaptureEnabled)
+                Text(text("关闭时保持系统滚动方向。", "When off, scrolling follows the system direction."))
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             option("ZBrush Ctrl + 笔遮罩", "ZBrush Ctrl + Pencil Mask", isOn: $values.zbrushMaskEnabled)
             option("掌拒防误触", "Palm Rejection", isOn: $values.palmRejectionEnabled)

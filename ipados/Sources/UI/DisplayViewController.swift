@@ -1549,6 +1549,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func setupPeripherals() {
+        peripherals.installScrollGestures(on: metalTouchView)
         peripherals.sensitivity = pointerPreferences.sensitivity
         peripherals.canForward = { [weak self] in self?.canForwardPeripherals == true }
         peripherals.pointerLocked = { [weak self] in self?.ownsPointer == true }
@@ -1567,8 +1568,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             self.metalTouchView.onMouseRelative?(movement)
         }
         peripherals.onButtons = { [weak self] mask in self?.metalTouchView.setPeripheralButtons(mask) }
-        peripherals.onWheel = { [weak self] delta in
+        peripherals.onWheel = { [weak self] movement in
             guard let self else { return }
+            let delta = self.pointerPreferences.wheelDelta(movement)
             self.wakeFromOledBlack()
             if self.connectionPreferences.webRTC { self.webRTC.sendMouseWheel(delta) }
             else { self.server.sendMouseWheel(delta) }

@@ -186,7 +186,16 @@ int main() {
           mock::inputCalls.back().size() == 1 && mock::inputCalls.back()[0].mi.dwFlags == MOUSEEVENTF_WHEEL &&
           mock::inputCalls.back()[0].mi.mouseData == 120,
           "mouse wheel sends signed 120-unit notch without pointer positioning");
-    check(!injector.InjectMouseRelative({0, 0}) && mock::inputCalls.size() == mouseCalls + 1,
+    mouseCalls = mock::inputCalls.size();
+    check(injector.InjectMouseWheel({-120}) && mock::inputCalls.size() == mouseCalls + 1 &&
+          mock::inputCalls.back().size() == 1 && mock::inputCalls.back()[0].type == INPUT_MOUSE &&
+          mock::inputCalls.back()[0].mi.dwFlags == MOUSEEVENTF_WHEEL &&
+          mock::inputCalls.back()[0].mi.mouseData == static_cast<DWORD>(-120),
+          "negative mouse wheel preserves signed delta");
+    mouseCalls = mock::inputCalls.size();
+    check(!injector.InjectMouseWheel({0}) && mock::inputCalls.size() == mouseCalls,
+          "zero mouse wheel does not inject input");
+    check(!injector.InjectMouseRelative({0, 0}) && mock::inputCalls.size() == mouseCalls,
           "stationary relative samples do not inject input");
     mouse.buttons = 3;
     injector.InjectMouseEvent(mouse);

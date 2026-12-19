@@ -4,20 +4,9 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cmath>
 #include <utility>
 
 namespace tetherxdr {
-
-// Scale only the encoded picture. The iPad desktop, input coordinates and
-// display placement keep their selected mode. NV12 needs even dimensions.
-inline void FitRelayFrame(uint16_t& width, uint16_t& height, uint32_t kbps) {
-    const double bound = kbps >= 1800 ? 1280.0 : 960.0;
-    if (!width || !height || (width <= bound && height <= bound * 0.75)) return;
-    const double fit = std::min(bound / width, (bound * 0.75) / height);
-    width = static_cast<uint16_t>(width * fit) & ~1u;
-    height = static_cast<uint16_t>(height * fit) & ~1u;
-}
 
 // A lost reference can remain visible after packet delivery recovers. Send
 // one clean refresh on recovery, with a timed fallback for continuing loss.

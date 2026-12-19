@@ -5,6 +5,7 @@
 #include "core/logger.h"
 #include "core/webrtc_settings_store.h"
 #include "encode/webrtc_feedback.h"
+#include "encode/webrtc_profile.h"
 #include "transport/usbmux_client.h"
 #include "transport/wired_port_candidates.h"
 
@@ -24,16 +25,6 @@
 namespace {
 using SteadyClock = std::chrono::steady_clock;
 constexpr auto kUserDisplaySettings = L"Software\\TetherXDR";
-constexpr uint32_t kWebRtcDirectKbps = 8000;
-constexpr uint32_t kWebRtcHighRateDirectKbps = 6500;
-constexpr uint32_t kWebRtcDetailDirectKbps = 11000;
-constexpr uint32_t kWebRtcHighRateDetailDirectKbps = 8500;
-constexpr uint32_t kWebRtcMaxColorDirectKbps = 14000;
-constexpr uint32_t kWebRtcHighRateMaxColorDirectKbps = 11000;
-constexpr uint32_t kWebRtcRelayKbps = 1800;
-constexpr uint32_t kWebRtcBoundRelayKbps = 2500;
-constexpr uint32_t kH264Level52MacroblocksPerSecond = 2073600;
-
 bool IsAppDesktopActive() {
     const HDESK input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
     if (!input) return false;
@@ -1100,8 +1091,6 @@ TetherEngine::SetupResult TetherEngine::StartStreamingPipeline(const AppConfig& 
     // Keep an established input target usable while only video capture or encoding recovers.
     input_target_ready_.store(transport_.IsConnected());
 
-    if (sdrH264 && transport_.ActiveType() != ActiveTransport::WebRtcDirect)
-        FitRelayFrame(outputWidth, outputHeight, bitrateKbps);
     bool dual444 = (cfg.chroma_mode == ChromaMode::DualHw444BaseY);
     if (!capture_.Initialize(capture_monitor_.device_name, outputWidth, outputHeight, dual444, cfg.color_space,
                              sdrH264, sdrH264 && cfg.web_rtc_color_quality >= 2)) {
@@ -1495,58 +1484,19 @@ void TetherEngine::MainLoop() {
             streamBitrateKbps = streamConfig.bitrate_mbps * 1000u;
             if (webRtc) {
                 const bool direct = transport_.ActiveType() == ActiveTransport::WebRtcDirect;
-                const bool boundRelay = !direct && !streamConfig.webrtc.bind_ipv4.empty();
-                streamConfig.width = direct ? 1920 : boundRelay ? 1280 : 960;
-                streamConfig.height = direct ? 1080 : boundRelay ? 720 : 540;
-                streamConfig.refresh_hz = direct ? 60 : 30;
                 WebRtcQualityPayload quality;
                 {
                     std::lock_guard<std::mutex> lk(cfg_mu_);
                     quality = web_rtc_quality_;
                 }
-                if (quality.width != 0) {
-                    streamConfig.width = quality.width;
-                    streamConfig.height = quality.height;
-                }
-                if (quality.fps != 0) streamConfig.refresh_hz = quality.fps;
-                streamConfig.web_rtc_color_quality = static_cast<uint8_t>(quality.color_quality);
-                const bool highRate = transport_.SupportsHighRateWebRtcVideo();
-                if (!highRate) {
-                    if (streamConfig.width > 1920 || streamConfig.height > 1080) {
-                        streamConfig.width = 1920;
-                        streamConfig.height = 1080;
-                    }
-                    streamConfig.refresh_hz = std::min<uint16_t>(streamConfig.refresh_hz, 60);
-                } else {
-                    const uint32_t macroblocks = ((streamConfig.width + 15u) / 16u) * ((streamConfig.height + 15u) / 16u);
-                    for (const uint16_t fps : {uint16_t(90), uint16_t(60), uint16_t(30)}) {
-                        if (macroblocks * streamConfig.refresh_hz <= kH264Level52MacroblocksPerSecond) break;
-                        streamConfig.refresh_hz = std::min(streamConfig.refresh_hz, fps);
-                    }
-                }
-                streamBitrateKbps = direct ? kWebRtcDirectKbps : boundRelay ? kWebRtcBoundRelayKbps : kWebRtcRelayKbps;
-                if (direct) {
-                    const uint32_t pixelsPerSecond = uint32_t(streamConfig.width) * streamConfig.height * streamConfig.refresh_hz;
-                    const bool maxColor = streamConfig.web_rtc_color_quality == 2;
-                    const bool detail = streamConfig.web_rtc_color_quality != 0;
-                    const uint32_t nominalKbps = maxColor ? kWebRtcMaxColorDirectKbps
-                        : detail ? kWebRtcDetailDirectKbps : kWebRtcDirectKbps;
-                    const auto scaledKbps = static_cast<uint32_t>(
-                        uint64_t(nominalKbps) * pixelsPerSecond / (1920u * 1080u * 60u));
-                    const uint32_t highRefreshKbps = maxColor ? kWebRtcHighRateMaxColorDirectKbps
-                        : detail ? kWebRtcHighRateDetailDirectKbps : kWebRtcHighRateDirectKbps;
-                    const auto budgetKbps = streamConfig.refresh_hz > 60 ? highRefreshKbps : nominalKbps;
-                    streamBitrateKbps = std::clamp(scaledKbps, 1000u, budgetKbps);
-                }
-                uint32_t bitrateCap = quality.target_bitrate_mbps != 0
-                    ? quality.target_bitrate_mbps * 1000u : streamBitrateKbps;
-                if (!direct) {
-                    // An explicit 120 Hz/native request used to override the TURN
-                    // budget, leaving only 2.6 kB per 4 MP frame at 2.5 Mbps.
-                    streamConfig.refresh_hz = std::min<uint16_t>(30, streamConfig.refresh_hz);
-                    bitrateCap = std::min(bitrateCap, 6000u);
-                }
-                streamBitrateKbps = std::min(streamBitrateKbps, bitrateCap);
+                const auto profile = SelectWebRtcProfile(quality, direct,
+                    !direct && !streamConfig.webrtc.bind_ipv4.empty(), transport_.SupportsHighRateWebRtcVideo());
+                streamConfig.width = profile.width;
+                streamConfig.height = profile.height;
+                streamConfig.refresh_hz = profile.fps;
+                streamConfig.web_rtc_color_quality = profile.color;
+                streamBitrateKbps = profile.initial_kbps;
+                const auto bitrateCap = profile.cap_kbps;
                 refresh = {};
                 streamConfig.codec = VideoCodec::H264;
                 streamConfig.chroma_mode = ChromaMode::Yuv420;

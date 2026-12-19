@@ -1,4 +1,5 @@
 #include "encode/webrtc_feedback.h"
+#include "encode/webrtc_profile.h"
 #include "transport/webrtc_attempt.h"
 
 using namespace tetherxdr;
@@ -103,12 +104,24 @@ int main() {
     net.rtt_us += 200000;
     tick(170);
     if (tick(171).bitrate_kbps >= 2500) return 20;
-    uint16_t width = 2420, height = 1668;
-    FitRelayFrame(width, height, 2500);
-    if (width != 1280 || height != 882) return 21;
-    width = 960; height = 540;
-    FitRelayFrame(width, height, 1800);
-    if (width != 960 || height != 540) return 22;
+    // A TURN connection must preserve the iPad's explicit mode and ceiling.
+    for (bool bound : {false, true}) {
+        for (uint16_t fps : {30, 60, 90, 120}) {
+            const auto p = SelectWebRtcProfile({2420,1668,fps,2,40},false,bound,true);
+            if (p.width != 2420 || p.height != 1668 || p.fps != fps || p.color != 2 ||
+                p.cap_kbps != 40000 || p.initial_kbps < 8000) return 21;
+        }
+        auto p = SelectWebRtcProfile({1920,1080,120,1,4},false,bound,true);
+        if (p.initial_kbps != 4000 || p.cap_kbps != 4000 || p.fps != 120) return 22;
+        p = SelectWebRtcProfile({},false,bound,true);
+        if (p.fps != 30 || p.width != (bound ? 1280 : 960)) return 30;
+        p = SelectWebRtcProfile({0,0,120,0,0},false,bound,true);
+        if (p.fps != 120 || p.width != (bound ? 1280 : 960)) return 31;
+        p = SelectWebRtcProfile({2420,1668,120,1,0},false,bound,false);
+        if (p.fps != 60 || p.width != 1920 || p.height != 1080) return 32;
+        p = SelectWebRtcProfile({3840,2160,120,1,40},false,bound,true);
+        if (p.fps != 60) return 33;
+    }
 
     WebRtcRefresh refresh;
     refresh.Sent(second);

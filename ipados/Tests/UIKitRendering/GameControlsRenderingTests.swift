@@ -271,8 +271,14 @@ final class GameControlsRenderingTests: XCTestCase {
         let pickerState = DisplayTargetPickerState()
         pickerState.targets = [TxdrDisplayTarget(id: "monitor-1", name: "X30", width: 1920, height: 1080,
                                                scale: 100, refreshRate: 120, isPrimary: true, isHDR: false)]
-        pickerState.active = TxdrDisplayTargetStatus(requestID: 0, id: "monitor-1", sourceWidth: 1920,
-            sourceHeight: 1080, outputWidth: 1920, outputHeight: 1080, scale: 100, result: .active)
+        var displayReply = Data(repeating: 0, count: 36)
+        displayReply.replaceSubrange(4..<13, with: "monitor-1".utf8)
+        for value in [UInt16(1920), 1080, 1920, 1080, 100] {
+            displayReply.append(UInt8(truncatingIfNeeded: value))
+            displayReply.append(UInt8(truncatingIfNeeded: value >> 8))
+        }
+        displayReply.append(0)
+        pickerState.active = try XCTUnwrap(TxdrDisplayTargetStatus(data: displayReply))
         pickerState.currentHost = "test"
         pickerState.canSaveDefault = true
         pickerState.defaultID = "X30"

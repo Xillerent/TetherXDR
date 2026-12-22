@@ -215,5 +215,25 @@ int main() {
     }
     if (sample.target_kbps < 30000 || sample.target_kbps > 40000) return 45;
     if (SelectWebRtcProfile({2420,1668,120,2,0},true,false,true).cap_kbps != 40000) return 46;
+    // The first field run plateaued near 9 Mb/s with 1.6-2.4 Mb/s of
+    // successfully delivered 24 fps content on the 120 Hz encoder.
+    controller.Reset(9232,40000,120);
+    net = {22000,0,1902,3778};
+    sample = {9232,1567,&net,0,28000,400*second,0,24,120};
+    for (uint64_t i = 400; i <= 403; ++i) {
+        sample.pong_received_us = i*second;
+        if (i >= 402) sample.ping_rtt_us = 285386;
+        d = tick(i);
+    }
+    if (d.bitrate_kbps <= 9232) return 47;
+    WebRtcStillRefresh still;
+    if (still.Due(1)) return 48;
+    still.Fresh(second);
+    if (still.Due(second+89999)) return 49;
+    for (int i = 0; i < 5; ++i)
+        if (!still.Due(second+90000+i*33000)) return 50;
+    if (still.Due(2*second)) return 51;
+    still.Fresh(3*second);
+    if (still.Due(4*second)) return 52;
     return 0;
 }

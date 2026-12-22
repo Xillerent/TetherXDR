@@ -1303,6 +1303,7 @@ void TetherEngine::MainLoop() {
     uint64_t nextDesktopCheckUs = 0;
     uint64_t nextStateRetryUs = 0;
     uint64_t nextDesktopSyncUs = 0;
+    WebRtcStillRefresh stillRefresh;
     bool appDesktopActive = true;
     bool desktopPauseSent = false;
     UsbStreamingActivity usbActivity;
@@ -1887,7 +1888,8 @@ void TetherEngine::MainLoop() {
                         adaptiveBitrateKbps, hostPayloadKbps,
                         has_client_webrtc_stats_ ? &client_webrtc_stats_ : nullptr, client_webrtc_stats_us_,
                         telemetry_.rtt_us, last_pong_received_us_,
-                        telemetry_.has_client_decode_queue_wait ? telemetry_.client_decode_queue_wait_us : 0u
+                        telemetry_.has_client_decode_queue_wait ? telemetry_.client_decode_queue_wait_us : 0u,
+                        static_cast<uint32_t>(diagnostic.host_output_fps + 0.5f), streamConfig.refresh_hz
                     });
                     const bool haveStats = has_client_webrtc_stats_;
                     const auto net = client_webrtc_stats_;
@@ -1904,6 +1906,7 @@ void TetherEngine::MainLoop() {
                             " rtt_us=" + std::to_string(net.rtt_us) +
                             " ping_us=" + std::to_string(pingUs) +
                             " jitter_buffer_us=" + std::to_string(net.jitter_buffer_us) +
+                            " output_fps=" + std::to_string(static_cast<uint32_t>(diagnostic.host_output_fps + 0.5f)) +
                             " decode_queue_us=" + std::to_string(decodeQueueUs) +
                             " next_kbps=" + std::to_string(decision.bitrate_kbps));
                     }
@@ -2049,7 +2052,13 @@ void TetherEngine::MainLoop() {
         if (transport_.ConsumeWebRtcKeyframeRequest() ||
             (streamConfig.codec == VideoCodec::H264 && refresh.Due(MonotonicClock::NowMicros())))
             idr_requested_.store(true);
-        if (capStatus == 0 && ((!lastFrame.base_p010 && !lastFrame.base_nv12) || !idr_requested_.load())) continue;
+        if (capStatus == 0) {
+            if (!lastFrame.base_p010 && !lastFrame.base_nv12) continue;
+            if (!idr_requested_.load() && !(adaptiveBitrateKbps >= 1500 &&
+                transport_.IsWebRtc() && stillRefresh.Due(MonotonicClock::NowMicros()))) continue;
+        } else if (adaptiveBitrateKbps && transport_.IsWebRtc()) {
+            stillRefresh.Fresh(MonotonicClock::NowMicros());
+        }
 
         const bool forceIdr = idr_requested_.exchange(false);
         if (capStatus > 0) {

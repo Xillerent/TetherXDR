@@ -8,6 +8,24 @@
 
 namespace tetherxdr {
 
+// Refine the last desktop update with a bounded number of predicted frames.
+// They let a low-latency encoder spend residual bits on static text/gradients
+// without padding the stream or generating another large keyframe.
+class WebRtcStillRefresh {
+public:
+    void Fresh(uint64_t now) { due_ = now + 90000; remaining_ = 5; }
+    bool Due(uint64_t now) {
+        if (!remaining_ || now < due_) return false;
+        if (now - due_ > 500000) { remaining_ = 0; return false; }
+        --remaining_;
+        due_ = now + 33000;
+        return true;
+    }
+private:
+    uint64_t due_ = 0;
+    unsigned remaining_ = 0;
+};
+
 // A lost reference can remain visible after packet delivery recovers. Send
 // one clean refresh on recovery, with a timed fallback for continuing loss.
 class WebRtcRefresh {
@@ -37,6 +55,8 @@ struct WebRtcFeedbackSample {
     uint32_t ping_rtt_us;
     uint64_t pong_received_us;
     uint32_t decode_queue_us;
+    uint32_t output_fps = 0;
+    uint32_t encoder_fps = 0;
 };
 
 // Convert the latest telemetry snapshot to independent observations for rate control.
@@ -96,8 +116,12 @@ public:
         // still react to a real ICE queue, decode backlog or feedback blackout.
         const auto loadFloor = std::min(1200u, sample.target_kbps / 3);
         const bool busy = !net || sample.host_payload_kbps >= loadFloor;
+        // Control-channel scheduling can delay a pong in isolation. At low
+        // load, require corroboration before treating that as a network queue.
+        const bool usePing = busy && (!ice || ice - min_rtt_ >= 50000 ||
+                                      sample.host_payload_kbps >= sample.target_kbps / 2);
         const auto excess = std::max(ice ? ice - min_rtt_ : 0u,
-                                     busy && pingRtt ? pingRtt - min_ping_ : 0u);
+                                     usePing && pingRtt ? pingRtt - min_ping_ : 0u);
         const auto rtt = net ? excess : pingRtt;
         const bool highJitter = busy && newNetwork && net->jitter_buffer_us >= 180000;
         const bool networkPressure = (busy && loss >= 20000) ||
@@ -115,7 +139,13 @@ public:
         // The two sampling windows are offset. A desktop encoder may
         // undershoot its ceiling even during motion. Require actual delivery
         // relative to the offered load, not simultaneous near-CBR windows.
-        const auto probeFloor = uint64_t(sample.target_kbps) * 30 / 100;
+        // A 24 fps video on a 120 Hz desktop can consume its entire
+        // per-frame allocation at just 20% of the nominal encoder rate.
+        // Use the captured cadence, with a floor to exclude sparse updates.
+        const auto share = sample.encoder_fps && sample.output_fps
+            ? std::clamp(50u * sample.output_fps / sample.encoder_fps, 12u, 30u) : 30u;
+        const auto probeFloor = std::min(uint64_t(sample.target_kbps) * 30 / 100,
+            std::max<uint64_t>(1000, uint64_t(sample.target_kbps) * share / 100));
         const bool trafficConfirmed = sample.host_payload_kbps >= probeFloor &&
             (!net || (newNetwork && net->received_video_kbps >= probeFloor / 2 &&
                      uint64_t(net->received_video_kbps) * 4 >=

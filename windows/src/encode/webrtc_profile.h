@@ -12,6 +12,15 @@ struct WebRtcVideoProfile {
     uint32_t initial_kbps, cap_kbps;
 };
 
+// Only the first encoder budget is path dependent. The selected resolution,
+// display refresh and user ceiling remain intact for subsequent probing.
+inline uint32_t WebRtcStartKbps(const WebRtcVideoProfile& profile, bool direct,
+                               bool onLink, uint32_t sessionKbps) {
+    if (sessionKbps) return std::min(sessionKbps, profile.cap_kbps);
+    const auto startup = direct ? (onLink ? profile.initial_kbps : 4500u) : 2500u;
+    return std::min(profile.initial_kbps, startup);
+}
+
 // Input is the validated Hello quality extension. A zero field selects the
 // automatic setting for that field only. A manual bitrate is a ceiling.
 inline WebRtcVideoProfile SelectWebRtcProfile(const WebRtcQualityPayload& quality,
@@ -64,7 +73,13 @@ inline WebRtcVideoProfile SelectWebRtcProfile(const WebRtcQualityPayload& qualit
         const auto budgetKbps = fpsCap > 60 ? highRefreshKbps : nominalKbps;
         streamBitrateKbps = std::clamp(scaledKbps, 1000u, budgetKbps);
     }
-    const auto cap = quality.target_bitrate_mbps ? quality.target_bitrate_mbps * 1000u : streamBitrateKbps;
+    // Keep startup bounded independently of the sustainable resolution budget.
+    // In particular 2420x1668@120 should not have a lower ceiling than 1080p60.
+    const auto base = color == 2 ? kWebRtcMaxColorDirectKbps :
+                      color == 1 ? kWebRtcDetailDirectKbps : kWebRtcDirectKbps;
+    const auto scaled = uint64_t(base) * width * height * fpsCap / (1920u * 1080u * 60u);
+    const auto autoCap = std::max(streamBitrateKbps, static_cast<uint32_t>(std::min<uint64_t>(40000, scaled)));
+    const auto cap = quality.target_bitrate_mbps ? quality.target_bitrate_mbps * 1000u : autoCap;
     return {width, height, fpsCap, color, std::min(streamBitrateKbps, cap), cap};
 }
 

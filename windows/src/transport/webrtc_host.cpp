@@ -1,5 +1,6 @@
 #include <cmath>
 #include "transport/webrtc_host.h"
+#include "transport/webrtc_control.h"
 #include "transport/wireless_crypto.h"
 
 #include "core/logger.h"
@@ -7,6 +8,7 @@
 #include <rtc/rtc.hpp>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <winhttp.h>
 
 #include <algorithm>
@@ -253,12 +255,14 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
             if (auto self = weak.lock()) self->Enqueue(std::move(bytes));
         }, nullptr);
         control->onClosed([weak] {
-            if (auto self = weak.lock()) self->SignalClosed();
+            if (auto self = weak.lock()) self->SignalClosed("data channel closed");
         });
         peer->onStateChange([weak](rtc::PeerConnection::State state) {
             if (state == rtc::PeerConnection::State::Failed || state == rtc::PeerConnection::State::Closed ||
                 state == rtc::PeerConnection::State::Disconnected) {
-                if (auto self = weak.lock()) self->SignalClosed();
+                if (auto self = weak.lock()) self->SignalClosed(
+                    state == rtc::PeerConnection::State::Failed ? "peer failed" :
+                    state == rtc::PeerConnection::State::Disconnected ? "peer disconnected" : "peer closed");
             }
         });
         peer->setLocalDescription(rtc::Description::Type::Offer);
@@ -271,7 +275,12 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
         if (closed.load()) return;
         if (bytes.size() < sizeof(PacketHeader) || bytes.size() > kMessageLimit) {
             lock.unlock();
-            SignalClosed();
+            SignalClosed("invalid control packet size");
+            return;
+        }
+        health.Received();
+        if (packets.size() >= 24 && MergeQueuedMouseDelta(packets.back().bytes, bytes)) {
+            packets.back() = QueuedPacket{std::move(bytes), enqueuedAt};
             return;
         }
         // Replace only adjacent absolute motion with unchanged buttons.
@@ -297,7 +306,7 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
         }
         if (queued + bytes.size() > kQueueLimit || packets.size() >= 256) {
             lock.unlock();
-            SignalClosed();
+            SignalClosed("receive queue full");
             return;
         }
         queued += bytes.size();
@@ -305,10 +314,22 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
         cv.notify_one();
     }
 
-    void SignalClosed() {
+    bool Stalled() {
         std::lock_guard lock(mu);
-        closed.store(true);
-        cv.notify_all();
+        return !closed.load() && health.Stalled(std::chrono::steady_clock::now());
+    }
+
+    void SignalClosed(const char* reason = nullptr, bool requireStalled = false) {
+        size_t depth;
+        {
+            std::lock_guard lock(mu);
+            if (requireStalled && !health.Stalled(std::chrono::steady_clock::now())) return;
+            if (closed.exchange(true)) return;
+            depth = packets.size();
+            cv.notify_all();
+        }
+        if (reason) TXDR_LOG_INFO(std::string("WebRTC ended: ") + reason +
+                                  ", pending packets=" + std::to_string(depth));
     }
 
     std::shared_ptr<rtc::PeerConnection> peer;
@@ -322,6 +343,7 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
     bool high_rate_video = false; // Written before the session is published.
     std::mutex mu;
     std::condition_variable cv;
+    WebRtcControlHealth health;
     struct QueuedPacket {
         rtc::binary bytes;
         std::chrono::steady_clock::time_point enqueued_at;
@@ -364,6 +386,10 @@ bool WebRtcSession::Receive(PacketHeader& header, std::vector<uint8_t>& payload,
 
 bool WebRtcSession::Send(const PacketHeader& header, const void* payload) {
     auto& s = *impl_;
+    if (header.type == static_cast<uint16_t>(PacketType::Ping)) {
+        std::lock_guard lock(s.mu);
+        s.health.Ping(std::chrono::steady_clock::now());
+    }
     const auto size = sizeof(header) + header.payload_size;
     if (s.closed.load() || !s.control->isOpen() || size > kMessageLimit ||
         s.control->bufferedAmount() > kQueueLimit) return false;
@@ -411,6 +437,27 @@ bool WebRtcSession::ConsumeKeyframeRequest() {
 }
 
 bool WebRtcSession::SupportsHighRateVideo() const { return impl_->high_rate_video; }
+
+bool WebRtcSession::IsOnLink() const {
+    // A direct ICE pair can still traverse the public Internet. Only use the
+    // LAN startup budget when Windows knows a direct route to this peer.
+    rtc::Candidate local, remote;
+    if (!impl_->peer->getSelectedCandidatePair(&local, &remote)) return false;
+    const auto address = remote.address();
+    if (!address) return false;
+    SOCKADDR_INET dest{};
+    if (InetPtonA(AF_INET, address->c_str(), &dest.Ipv4.sin_addr) == 1) {
+        dest.si_family = AF_INET;
+    } else if (InetPtonA(AF_INET6, address->c_str(), &dest.Ipv6.sin6_addr) == 1) {
+        dest.si_family = AF_INET6;
+    } else return false;
+    MIB_IPFORWARD_ROW2 route{};
+    SOCKADDR_INET source{};
+    if (GetBestRoute2(nullptr, 0, nullptr, &dest, 0, &route, &source) != NO_ERROR ||
+        route.DestinationPrefix.PrefixLength == 0) return false;
+    return dest.si_family == AF_INET ? route.NextHop.Ipv4.sin_addr.s_addr == INADDR_ANY
+                                     : IN6_IS_ADDR_UNSPECIFIED(&route.NextHop.Ipv6.sin6_addr);
+}
 
 void WebRtcSession::SetImmediatePlayout(bool enabled) {
     auto& rtp = *impl_->rtp;
@@ -590,7 +637,15 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
                 std::lock_guard lock(pending_mu_);
                 pending_ = session;
             }
-            while (!impl->closed.load() && WaitStep(stop, 100ms)) {}
+            // A half-open SCTP channel used to occupy the listener indefinitely.
+            // Never interrupt a responsive session or infer a disconnect from
+            // silence alone. A new attempt still completes normal authentication.
+            while (!impl->closed.load() && WaitStep(stop, 100ms)) {
+                if (!impl->Stalled() || !attempt_.CheckDue(std::chrono::steady_clock::now())) continue;
+                const auto newer = http.Request(L"GET", L"/request");
+                if (attempt_.IsNew(newer.status, newer.body))
+                    impl->SignalClosed("new request after control channel stalled", true);
+            }
             session->Close();
             {
                 std::lock_guard lock(pending_mu_);

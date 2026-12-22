@@ -125,6 +125,14 @@ static void ApplyMouseButtons(uint8_t& held, uint8_t next, const POINT* position
     if (changed & 16) add((next & 16) ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP, XBUTTON2, 16);
     if (!count) return;
     const UINT sent = SendInput(count, events, sizeof(INPUT));
+    if (sent < count && changed) {
+        static thread_local ULONGLONG lastWarning = 0;
+        const auto now = GetTickCount64();
+        if (!lastWarning || now - lastWarning >= 5000) {
+            TXDR_LOG_WARN("Windows did not apply the complete remote mouse button update.");
+            lastWarning = now;
+        }
+    }
     for (UINT i = 0; i < sent; ++i) held ^= toggled[i];
 }
 
@@ -132,14 +140,24 @@ void InputInjector::InjectMouseEvent(const MouseEventPayload& event) {
     if (!std::isfinite(event.x) || !std::isfinite(event.y) ||
         event.x < 0 || event.x > 1 || event.y < 0 || event.y > 1 || event.buttons > kMouseButtonMask) return;
     std::lock_guard<std::mutex> lock(state_mu_);
+    if (mouse_release_pending_.load()) {
+        ReleaseMouseButtons();
+        if (mouse_release_pending_.load()) return;
+    }
     const POINT screen = SyntheticPointerPosition(event.x, event.y, POINT{0, 0});
     ApplyMouseButtons(mouse_buttons_, event.buttons, &screen);
+    if (event.buttons == 0 && mouse_buttons_ != 0) mouse_release_pending_.store(true);
 }
 
 void InputInjector::InjectMouseButtons(uint8_t buttons) {
     if (buttons > kMouseButtonMask) return;
     std::lock_guard<std::mutex> lock(state_mu_);
+    if (mouse_release_pending_.load()) {
+        ReleaseMouseButtons();
+        if (mouse_release_pending_.load()) return;
+    }
     ApplyMouseButtons(mouse_buttons_, buttons);
+    if (buttons == 0 && mouse_buttons_ != 0) mouse_release_pending_.store(true);
 }
 
 bool InputInjector::InjectMouseRelative(const MouseRelativePayload& movement) {
@@ -211,6 +229,9 @@ bool InputInjector::InjectMouseWheel(const MouseWheelPayload& wheel) {
 
 void InputInjector::ReleaseMouseButtons() {
     ApplyMouseButtons(mouse_buttons_, 0);
+    // A failed SendInput must not leave the host believing the button is held
+    // indefinitely when the peer has already disconnected or stopped sending.
+    mouse_release_pending_.store(mouse_buttons_ != 0);
 }
 
 bool InputInjector::SendSyntheticControl(bool down) {
@@ -329,6 +350,10 @@ void InputInjector::RefreshPenDeviceAfterZBrush() {
 }
 
 void InputInjector::ValidateActiveInputTarget() {
+    if (mouse_release_pending_.load()) {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (mouse_release_pending_.load()) ReleaseMouseButtons();
+    }
     if (!zbrush_focus_watch_.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(state_mu_);
     if (zbrush_cleanup_pending_) {

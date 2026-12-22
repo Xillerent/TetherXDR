@@ -319,6 +319,7 @@ bool WiredTransport::Connect(const AppConfig& cfg, std::string& outActiveTranspo
     if (s == INVALID_SOCKET) {
         if (auto session = webrtc_host_.Poll(cfg.webrtc, cfg.wireless_pairing_key)) {
             type = session->Type();
+            webrtc_on_link_.store(type == ActiveTransport::WebRtcDirect && session->IsOnLink());
             outActiveTransport = type == ActiveTransport::WebRtcDirect ? "WebRTC Direct" :
                 type == ActiveTransport::WebRtcRelay ? "WebRTC TURN" : "WebRTC";
             wireless_acceptor_.Stop();
@@ -410,6 +411,7 @@ void WiredTransport::Disconnect() {
         std::lock_guard<std::mutex> sendLock(send_mu_);
         wireless_crypto_.reset();
         active_type_.store(ActiveTransport::None);
+        webrtc_on_link_.store(false);
     }
     if (wasConnected) {
         TXDR_LOG_INFO("WiredTransport disconnected.");
@@ -628,13 +630,19 @@ void WiredTransport::ReceiveWebRtc(const std::shared_ptr<WebRtcSession>& session
     uint64_t queueWaitMaxUs = 0;
     uint64_t dispatchTotalUs = 0;
     uint64_t dispatchMaxUs = 0;
+    uint64_t mousePackets = 0, keyboardPackets = 0;
     while (connected_.load()) {
         uint64_t queueWaitUs = 0;
         if (!session->Receive(header, payload, traceInput ? &queueWaitUs : nullptr)) break;
         if (on_packet_) {
+            const auto type = static_cast<PacketType>(header.type);
+            if (type == PacketType::InputMouse || type == PacketType::InputMouseRelative ||
+                type == PacketType::InputMouseWheel) ++mousePackets;
+            if (type == PacketType::InputKeyboard) ++keyboardPackets;
             const bool inputPacket = header.type == static_cast<uint16_t>(PacketType::InputPen) ||
                                      header.type == static_cast<uint16_t>(PacketType::InputTouch) ||
-                                     header.type == static_cast<uint16_t>(PacketType::InputMouse);
+                                     type == PacketType::InputMouse || type == PacketType::InputMouseRelative ||
+                                     type == PacketType::InputKeyboard || type == PacketType::InputMouseWheel;
             const auto dispatchStart = traceInput && inputPacket ? std::chrono::steady_clock::now()
                                                                   : std::chrono::steady_clock::time_point{};
             on_packet_(header, payload);
@@ -660,6 +668,8 @@ void WiredTransport::ReceiveWebRtc(const std::shared_ptr<WebRtcSession>& session
         }
     }
     const bool trigger = connected_.exchange(false);
+    TXDR_LOG_INFO("WebRTC input packets: mouse=" + std::to_string(mousePackets) +
+                  ", keyboard=" + std::to_string(keyboardPackets));
     session->Close();
     if (trigger && on_disconnect_) on_disconnect_();
 }

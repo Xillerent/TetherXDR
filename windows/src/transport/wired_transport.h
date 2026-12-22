@@ -46,6 +46,7 @@ public:
     }
     bool ConsumeWebRtcKeyframeRequest();
     bool SupportsHighRateWebRtcVideo();
+    bool WebRtcOnLink() const { return webrtc_on_link_.load(); }
     void SetWebRtcImmediatePlayout(bool enabled);
 
     bool SendPacket(PacketType type, const void* payload, uint32_t payloadSize, uint32_t flags = 0);
@@ -77,6 +78,7 @@ private:
     std::unique_ptr<WirelessCrypto> wireless_crypto_;
     std::vector<uint8_t> wireless_send_buffer_;
     std::atomic<ActiveTransport> active_type_{ActiveTransport::None};
+    std::atomic<bool> webrtc_on_link_{false};
     std::atomic<bool> connected_{false};
     std::atomic<uint32_t> active_nic_index_{0};
     std::atomic<uint16_t> active_port_{0};

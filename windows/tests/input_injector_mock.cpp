@@ -219,6 +219,19 @@ int main() {
           mock::inputCalls.back()[0].mi.dwFlags == MOUSEEVENTF_LEFTUP,
           "input reset releases the final held mouse button");
     mouseCalls = mock::inputCalls.size();
+    injector.InjectMouseButtons(1);
+    mock::failNextMouseUp = true;
+    injector.ResetActivePointers();
+    check(mock::injectedMouseLeftDown, "failed reset retains the held button");
+    injector.ValidateActiveInputTarget();
+    check(!mock::injectedMouseLeftDown, "periodic validation retries a failed reset without peer input");
+    injector.InjectMouseButtons(1);
+    mock::failNextMouseUp = true;
+    injector.InjectMouseButtons(0);
+    check(mock::injectedMouseLeftDown, "failed peer release retains the held button");
+    injector.ValidateActiveInputTarget();
+    check(!mock::injectedMouseLeftDown, "periodic validation retries a failed peer release");
+    mouseCalls = mock::inputCalls.size();
     injector.InjectMouseButtons(5);
     check(mock::inputCalls.size() == mouseCalls + 1 && mock::inputCalls.back().size() == 1 &&
           mock::inputCalls.back()[0].mi.dwFlags == (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_MIDDLEDOWN) &&

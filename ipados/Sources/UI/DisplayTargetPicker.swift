@@ -1,6 +1,10 @@
 import SwiftUI
 
 final class DisplayTargetPickerState: ObservableObject {
+    @Published var currentHost: String?
+    @Published var defaultID: String?
+    @Published var canSaveDefault = false
+    @Published var savedDefaults: [String: String] = [:]
     @Published var targets: [TxdrDisplayTarget]?
     @Published var active: TxdrDisplayTargetStatus?
     @Published var pending = false
@@ -14,6 +18,8 @@ final class DisplayTargetPickerState: ObservableObject {
 struct DisplayTargetPicker: View {
     @ObservedObject var state: DisplayTargetPickerState
     let chinese: Bool
+    let onDefault: (String?) -> Void
+    let onRemoveDefault: (String) -> Void
     let onRefresh: () -> Void
     let onSelect: (TxdrDisplaySelection) -> Void
     let onReconnect: () -> Void
@@ -83,6 +89,33 @@ struct DisplayTargetPicker: View {
                         Text(chinese
                              ? "镜像画面以原比例居中显示。缩放决定 iPad 上的逻辑画幅，Windows 显示设置保持原样。"
                              : "The mirrored image is centered at its original aspect ratio. Scaling sets its logical size on iPad. Windows display settings stay the same.")
+                    }
+                }
+                Section {
+                    Button(chinese ? "设为启动默认屏幕" : "Set as startup display") {
+                        onDefault(selectedTarget?.name ?? "")
+                    }.disabled(!state.canSaveDefault || state.defaultID == (selectedTarget?.name ?? "") ||
+                               (!selection.id.isEmpty && !(selectedTarget.map {
+                                    DisplayDefaults.canSave($0, targets: state.targets ?? [])
+                               } ?? false)))
+                    if state.defaultID != nil {
+                        Button(chinese ? "删除启动默认屏幕" : "Remove startup display", role: .destructive) {
+                            onDefault(nil)
+                        }
+                    }
+                    ForEach(state.savedDefaults.keys.sorted(), id: \.self) { host in
+                        if host != state.currentHost, let name = state.savedDefaults[host] {
+                            Button((chinese ? "删除已保存：" : "Remove saved: ") +
+                                   (name.isEmpty ? (chinese ? "XDR 扩展屏" : "XDR Extended Display") : name), role: .destructive) {
+                                onRemoveDefault(host)
+                            }
+                        }
+                    }
+                } footer: {
+                    if let id = state.defaultID {
+                        Text((chinese ? "启动默认：" : "Startup display: ") +
+                             (id.isEmpty ? (chinese ? "XDR 扩展屏" : "XDR Extended Display") :
+                                id))
                     }
                 }
                 if let message = statusMessage {

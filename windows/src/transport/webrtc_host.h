@@ -19,6 +19,7 @@ public:
     bool SendVideo(const VideoFrameMeta& meta, const uint8_t* data, size_t size);
     bool ConsumeKeyframeRequest();
     bool SupportsHighRateVideo() const;
+    bool IsOnLink() const;
     void SetImmediatePlayout(bool enabled);
     ActiveTransport Type() const;
     void Close();

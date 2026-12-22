@@ -94,6 +94,14 @@ jobs:
             Tests/DisplayTargetProtocolTests.swift \
             -o "$RUNNER_TEMP/display-target-tests"
           "$RUNNER_TEMP/display-target-tests"
+          swiftc -swift-version 5 \
+            Sources/Network/Protocol.swift \
+            Sources/Network/DisplayTargets.swift \
+            Sources/Network/WirelessCrypto.swift \
+            Sources/Network/DisplayDefaults.swift \
+            Tests/DisplayDefaultsTests.swift \
+            -o "$RUNNER_TEMP/display-default-tests"
+          "$RUNNER_TEMP/display-default-tests"
 
       - name: Run stream readiness regression tests
         working-directory: ipados

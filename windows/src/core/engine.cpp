@@ -448,6 +448,9 @@ void TetherEngine::NotifyPowerEvent(bool isSuspendingOrLocked) {
         DisplayStatePayload st{};
         st.state = static_cast<uint8_t>(isSuspendingOrLocked ? DisplayPowerState::PcLockedOrSleep : DisplayPowerState::Active);
         transport_.SendPacket(PacketType::DisplayState, &st, sizeof(st));
+        // Reassert the current power state on the stream thread, including
+        // transitions delivered while the client was returning to foreground.
+        display_state_retry_.store(true);
     }
     if (!isSuspendingOrLocked) {
         TXDR_LOG_INFO("System resumed/unlocked -> verifying wired link & requesting IDR.");
@@ -485,9 +488,15 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
             suspended_or_locked_.load() || desktop_input_paused_.load()) return;
         if (keyboard_.SetPressedKeys(payload)) {
             last_keyboard_packet_us_ = payload.empty() ? 0 : MonotonicClock::NowMicros();
-        } else if (last_keyboard_packet_us_ == 0) {
+        } else {
+            static thread_local uint64_t lastWarning = 0;
+            const auto now = MonotonicClock::NowMicros();
+            if (!lastWarning || now - lastWarning >= 5000000ULL) {
+                TXDR_LOG_WARN("Keyboard snapshot rejected or not fully applied by Windows.");
+                lastWarning = now;
+            }
             // Bound cleanup even if Windows only accepted part of the first snapshot.
-            last_keyboard_packet_us_ = MonotonicClock::NowMicros();
+            if (!last_keyboard_packet_us_) last_keyboard_packet_us_ = now;
         }
         return;
     }
@@ -1220,6 +1229,7 @@ void TetherEngine::MainLoop() {
     uint64_t handshakeDeadlineUs = 0;
     uint64_t nextSetupAttemptUs = 0;
     uint64_t lastPingUs = 0;
+    uint64_t nextFeedbackLogUs = 0;
     uint64_t previousTcpConnectionMs = 0;
     uint64_t previousTcpBytesOut = 0;
     uint32_t previousTcpBytesRetrans = 0;
@@ -1244,6 +1254,8 @@ void TetherEngine::MainLoop() {
     AppConfig streamConfig;
     uint32_t streamBitrateKbps = 0;
     uint32_t adaptiveBitrateKbps = 0;
+    uint32_t adaptiveCapKbps = 0;
+    uint16_t adaptiveCapFps = 0;
     uint16_t adaptiveSendFps = 0;
     WebRtcFeedbackController adaptiveRate;
     WebRtcRefresh refresh;
@@ -1289,6 +1301,8 @@ void TetherEngine::MainLoop() {
 
     uint64_t nextTouchKeepAliveUs = 0;
     uint64_t nextDesktopCheckUs = 0;
+    uint64_t nextStateRetryUs = 0;
+    uint64_t nextDesktopSyncUs = 0;
     bool appDesktopActive = true;
     bool desktopPauseSent = false;
     UsbStreamingActivity usbActivity;
@@ -1326,6 +1340,11 @@ void TetherEngine::MainLoop() {
         }
         const uint64_t pollTimeUs = MonotonicClock::NowMicros();
         if (appDesktopActive) PumpVirtualKeyboard(pollTimeUs);
+        // Retry rejected releases even after the receiver or capture pipeline stops.
+        if (appDesktopActive && !suspended_or_locked_.load() && pollTimeUs - lastInputValidationUs >= 50000ULL) {
+            lastInputValidationUs = pollTimeUs;
+            input_.ValidateActiveInputTarget();
+        }
         if (pollTimeUs >= nextTouchKeepAliveUs && transport_.IsWebRtc() && input_target_ready_.load() &&
             transport_.IsConnected() && !suspended_or_locked_.load() && !desktop_input_paused_.load()) {
             nextTouchKeepAliveUs = pollTimeUs + 60'000;
@@ -1394,6 +1413,8 @@ void TetherEngine::MainLoop() {
                                                           retainedUsbId);
                 if (displayHeld && retainedUsbId != 0 && !usbDevicePresent) releaseDisplay();
                 if (connected) {
+                    adaptiveBitrateKbps = adaptiveCapKbps = adaptiveCapFps = 0;
+                    display_state_retry_.store(true);
                     nextSetupAttemptUs = 0;
                     hasTcpBaseline = false;
                     usbDiagQueried = false;
@@ -1447,6 +1468,17 @@ void TetherEngine::MainLoop() {
                 desktopPauseSent = transport_.SendPacket(PacketType::DesktopCapturePaused, &paused, sizeof(paused));
             }
         }
+        // A failed unlock notification leaves the existing iPad app gating
+        // both mouse and keyboard. Retry the current state, never a stale unlock.
+        if (pollTimeUs >= nextStateRetryUs && display_state_retry_.exchange(false)) {
+            nextStateRetryUs = pollTimeUs + 250000;
+            const bool locked = suspended_or_locked_.load();
+            DisplayStatePayload state{};
+            state.state = static_cast<uint8_t>(locked ? DisplayPowerState::PcLockedOrSleep : DisplayPowerState::Active);
+            if (!transport_.SendPacket(PacketType::DisplayState, &state, sizeof(state)) ||
+                locked != suspended_or_locked_.load())
+                display_state_retry_.store(true);
+        }
         if (!appDesktopActive || suspended_or_locked_.load()) {
             if (pollTimeUs - lastPingUs >= 500'000) {
                 lastPingUs = pollTimeUs;
@@ -1495,7 +1527,7 @@ void TetherEngine::MainLoop() {
                 streamConfig.height = profile.height;
                 streamConfig.refresh_hz = profile.fps;
                 streamConfig.web_rtc_color_quality = profile.color;
-                streamBitrateKbps = profile.initial_kbps;
+                streamBitrateKbps = WebRtcStartKbps(profile, direct, transport_.WebRtcOnLink(), adaptiveBitrateKbps);
                 const auto bitrateCap = profile.cap_kbps;
                 refresh = {};
                 streamConfig.codec = VideoCodec::H264;
@@ -1508,15 +1540,21 @@ void TetherEngine::MainLoop() {
                 TXDR_LOG_INFO(std::string("WebRTC color profile: ") + colorProfileName +
                               ", initial video bitrate " + std::to_string(streamBitrateKbps) +
                               " kb/s, cap " + std::to_string(bitrateCap) + " kb/s.");
-                adaptiveRate.Reset(streamBitrateKbps, bitrateCap, streamConfig.refresh_hz);
+                // A monitor switch restarts NVENC on the same connection.
+                // Do not discard the path's loss history or reset its send rate.
+                if (adaptiveCapKbps != bitrateCap || adaptiveCapFps != streamConfig.refresh_hz) {
+                    adaptiveCapKbps = bitrateCap;
+                    adaptiveCapFps = streamConfig.refresh_hz;
+                    adaptiveRate.Reset(streamBitrateKbps, bitrateCap, streamConfig.refresh_hz);
+                    adaptiveSendFps = streamConfig.refresh_hz;
+                }
                 adaptiveBitrateKbps = streamBitrateKbps;
-                adaptiveSendFps = streamConfig.refresh_hz;
             } else {
                 adaptiveBitrateKbps = 0;
                 adaptiveSendFps = 0;
             }
             const auto& cfg = streamConfig;
-            const uint16_t targetFps = std::max<uint16_t>(1, cfg.refresh_hz);
+            const uint16_t targetFps = std::max<uint16_t>(1, webRtc ? adaptiveSendFps : cfg.refresh_hz);
             framePeriod = std::chrono::ceil<SteadyClock::duration>(
                 std::chrono::duration<double>(1.0 / targetFps));
             const bool recoveringDesktop = desktop_input_paused_.load();
@@ -1640,9 +1678,24 @@ void TetherEngine::MainLoop() {
 
         ReconcilePcmAudio();
         uint64_t nowUs = MonotonicClock::NowMicros();
-        if (nowUs - lastInputValidationUs >= 50000ULL) {
-            lastInputValidationUs = nowUs;
-            input_.ValidateActiveInputTarget();
+        // Retry resume even on a static desktop. There may be no second
+        // video frame after the first recovered frame was delivered.
+        if (firstFrameSent && desktop_input_paused_.load() && nowUs >= nextStateRetryUs) {
+            nextStateRetryUs = nowUs + 250000;
+            const uint8_t paused = 0;
+            if (!desktopPauseSent || transport_.SendPacket(PacketType::DesktopCapturePaused, &paused, sizeof(paused))) {
+                desktopPauseSent = false;
+                desktop_input_paused_.store(false);
+                TXDR_LOG_INFO("Windows desktop capture recovered; remote input resumed on the same connection.");
+            }
+        }
+        // Reliable delivery does not imply the foreground UI consumed a
+        // resume while switching scenes. Reassert only after capture recovered.
+        if (firstFrameSent && appDesktopActive && !desktop_input_paused_.load() &&
+            !suspended_or_locked_.load() && nowUs >= nextDesktopSyncUs) {
+            const uint8_t resumed = 0;
+            nextDesktopSyncUs = nowUs + 3000000ULL;
+            transport_.SendPacket(PacketType::DesktopCapturePaused, &resumed, sizeof(resumed));
         }
         // Windows can move the virtual display to any side of the physical desktop.
         // Refresh its desktop-space origin periodically so normalized Pencil/touch
@@ -1838,16 +1891,20 @@ void TetherEngine::MainLoop() {
                     });
                     const bool haveStats = has_client_webrtc_stats_;
                     const auto net = client_webrtc_stats_;
+                    const auto pingUs = telemetry_.rtt_us;
+                    const auto decodeQueueUs = telemetry_.has_client_decode_queue_wait ? telemetry_.client_decode_queue_wait_us : 0u;
                     if (haveStats) refresh.Observe(MonotonicClock::NowMicros(), client_webrtc_stats_us_, net.video_loss_ppm);
                     lk.unlock();
-                    if (tracePerformance && haveStats) {
+                    if ((tracePerformance || decision.changed || nowUs >= nextFeedbackLogUs) && haveStats) {
+                        nextFeedbackLogUs = nowUs + 5000000ULL;
                         TXDR_LOG_INFO("[rtc-feedback] target_kbps=" + std::to_string(adaptiveBitrateKbps) +
                             " host_kbps=" + std::to_string(hostPayloadKbps) +
                             " rx_kbps=" + std::to_string(net.received_video_kbps) +
                             " loss_ppm=" + std::to_string(net.video_loss_ppm) +
                             " rtt_us=" + std::to_string(net.rtt_us) +
-                            " ping_us=" + std::to_string(telemetry_.rtt_us) +
+                            " ping_us=" + std::to_string(pingUs) +
                             " jitter_buffer_us=" + std::to_string(net.jitter_buffer_us) +
+                            " decode_queue_us=" + std::to_string(decodeQueueUs) +
                             " next_kbps=" + std::to_string(decision.bitrate_kbps));
                     }
                     if (decision.bitrate_kbps != adaptiveBitrateKbps &&
@@ -2067,15 +2124,6 @@ void TetherEngine::MainLoop() {
                           (dual444 ? ", base + chroma" : ", base only"));
             firstFrameSent = true;
         }
-        if (desktop_input_paused_.load()) {
-            const uint8_t paused = 0;
-            if (!desktopPauseSent || transport_.SendPacket(PacketType::DesktopCapturePaused, &paused, sizeof(paused))) {
-                desktopPauseSent = false;
-                desktop_input_paused_.store(false);
-                TXDR_LOG_INFO("Windows desktop capture recovered; remote input resumed on the same connection.");
-            }
-        }
-
         ++framesWindow;
         encodeUsWindow += enc.encode_us;
         sendUsWindow += MonotonicClock::NowMicros() - sendStartUs;

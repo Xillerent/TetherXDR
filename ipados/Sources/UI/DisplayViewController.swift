@@ -278,6 +278,10 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var virtualKeyboardSceneActive = false
     private var hostSupportsVirtualKeyboard = false
     private var hostSupportsInputText = false
+    private var displayPairingKey: String {
+        connectionPreferences.webRTC || connectionPreferences.wireless ? connectionPreferences.key : ""
+    }
+    private var startupDisplayPending = false
     private var hostSupportsDisplayTargets = false
     private var hostSupportsMouseInput = false
     private var hostSupportsMouseButtonOnly = false
@@ -611,7 +615,17 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     func setVirtualKeyboardSceneActive(_ active: Bool) {
         if !active { deviceKeyboard.close() }
         virtualKeyboardSceneActive = active
-        if isViewLoaded { updateVirtualKeyboard() }
+        guard isViewLoaded else { return }
+        if !active {
+            keyboardOverlay.releaseAll()
+            gameControlsOverlay.releaseAll()
+            mouseModeOverlay.releaseAll()
+            releasePhysicalKeys()
+            refreshPeripherals(suspend: true)
+            metalTouchView.setInputCaptureEnabled(false)
+            if telemetry.connected && !manuallyDisconnected { sendInputReset() }
+        }
+        updateInputForwarding()
     }
 
     private func updateVirtualKeyboard() {
@@ -983,12 +997,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func updateInputForwarding() {
-        metalTouchView.setMouseInputEnabled(inputCaptureEnabled && telemetry.connected &&
+        metalTouchView.setMouseInputEnabled(virtualKeyboardSceneActive && inputCaptureEnabled && telemetry.connected &&
                                             hostSupportsMouseInput &&
                                             !hostInputPaused && !manuallyDisconnected && !editingHudPosition &&
                                             !editingKeyboardPosition && !editingGameControls && pendingDisplayRequest == nil &&
                                             !waitingForDisplaySnapshot)
-        metalTouchView.setInputCaptureEnabled(inputCaptureEnabled && telemetry.connected && !editingMouseButtons &&
+        metalTouchView.setInputCaptureEnabled(virtualKeyboardSceneActive && inputCaptureEnabled && telemetry.connected && !editingMouseButtons &&
                                              !hostInputPaused && !manuallyDisconnected && !editingHudPosition && !editingKeyboardPosition && !editingGameControls &&
                                              pendingDisplayRequest == nil && !waitingForDisplaySnapshot)
         updateVirtualKeyboard()
@@ -1314,8 +1328,26 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         state.supportsDisplayTargets = hostSupportsDisplayTargets
         state.connectionStatus = localizedConnectionStatus
         state.active = activeDisplayTarget
+        let host = DisplayDefaults.hostKey(pairingKey: displayPairingKey, targets: [])
+        state.savedDefaults = DisplayDefaults.entries()
+        state.currentHost = host
+        state.canSaveDefault = false
+        state.defaultID = host.flatMap { DisplayDefaults.load($0) }
         displayPickerState = state
-        let form = DisplayTargetPicker(state: state, chinese: isChinese, onRefresh: { [weak self] in
+        let form = DisplayTargetPicker(state: state, chinese: isChinese, onDefault: { [weak self, weak state] id in
+            guard let self, let state, let host = DisplayDefaults.hostKey(pairingKey: self.displayPairingKey,
+                                                                  targets: state.targets ?? []) else { return }
+            DisplayDefaults.save(id, host: host)
+            state.defaultID = id
+            state.savedDefaults = DisplayDefaults.entries()
+        }, onRemoveDefault: { [weak self, weak state] host in
+            DisplayDefaults.save(nil, host: host)
+            state?.savedDefaults = DisplayDefaults.entries()
+            if let self, let state, let current = DisplayDefaults.hostKey(pairingKey: self.displayPairingKey,
+                                                                targets: state.targets ?? []) {
+                state.defaultID = DisplayDefaults.load(current)
+            }
+        }, onRefresh: { [weak self] in
             self?.refreshDisplayTargets()
         }, onSelect: { [weak self] selection in
             self?.selectDisplayTarget(selection)
@@ -1349,20 +1381,22 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     private func selectDisplayTarget(_ selection: TxdrDisplaySelection) {
+        startupDisplayPending = false
         if selection.id.isEmpty && (!telemetry.connected || !hostSupportsDisplayTargets) {
             recoverExtendedDisplay()
             return
         }
         guard telemetry.connected, !hostInputPaused, !waitingForDisplaySnapshot,
               hostSupportsDisplayTargets,
-              let state = displayPickerState, pendingDisplayRequest == nil else { return }
+              pendingDisplayRequest == nil else { return }
+        let state = displayPickerState
         displayRequestID &+= 1
         if displayRequestID == 0 { displayRequestID = 1 }
         let request = displayRequestID
         pendingDisplayRequest = request
-        state.pending = true
-        state.timedOut = false
-        state.error = nil
+        state?.pending = true
+        state?.timedOut = false
+        state?.error = nil
         updateInputForwarding()
         sendInputReset()
         wakeFromOledBlack()
@@ -1873,6 +1907,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         let connectionStatus: (Bool, String, Bool) -> Void = { [weak self] connected, msg, fromRTC in
             DispatchQueue.main.async {
                 guard let self, !self.manuallyDisconnected, self.connectionPreferences.webRTC == fromRTC else { return }
+                let wasConnected = self.telemetry.connected
+                if !connected { self.startupDisplayPending = false }
+                if connected && !wasConnected {
+                    self.startupDisplayPending = true
+                    if self.hostSupportsDisplayTargets { self.requestDisplayTargets() }
+                }
                 self.telemetry.connected = connected
                 self.updateDisplayLinks()
                 self.telemetry.statusText = msg
@@ -1909,9 +1949,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             }
         }
 
-        server.onHelloAck = { [weak self] ack in
+        let handleHelloAck: (TxdrHelloAck, Bool) -> Void = { [weak self] ack, fromRTC in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, !self.manuallyDisconnected, self.connectionPreferences.webRTC == fromRTC else { return }
                 self.telemetry.width = ack.streamWidth
                 self.telemetry.height = ack.streamHeight
                 self.telemetry.refreshHz = ack.refreshHz
@@ -1938,6 +1978,9 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                 self.activeTransport = ack.transportActive
                 self.hostSupportsVirtualKeyboard = ack.supportsVirtualKeyboard
                 self.hostSupportsDisplayTargets = ack.supportsDisplayTargets
+                if ack.supportsDisplayTargets && self.startupDisplayPending {
+                    self.requestDisplayTargets()
+                }
                 self.displayPickerState?.isConnected = self.telemetry.connected
                 self.displayPickerState?.supportsDisplayTargets = ack.supportsDisplayTargets
                 self.displayPickerState?.connectionStatus = self.localizedConnectionStatus
@@ -1968,10 +2011,32 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             }
         }
 
+        server.onHelloAck = { handleHelloAck($0, false) }
+        webRTC.onHelloAck = { handleHelloAck($0, true) }
         server.onDisplayTargets = { [weak self] targets in
             DispatchQueue.main.async {
                 guard let self, self.telemetry.connected, self.hostSupportsDisplayTargets else { return }
                 self.displayPickerState?.targets = targets
+                if let state = self.displayPickerState {
+                    let host = DisplayDefaults.hostKey(pairingKey: self.displayPairingKey, targets: targets)
+                    state.currentHost = host
+                    state.canSaveDefault = host != nil && self.telemetry.connected && self.hostSupportsDisplayTargets
+                    state.defaultID = host.flatMap { DisplayDefaults.load($0) }
+                }
+                if self.startupDisplayPending {
+                    self.startupDisplayPending = false
+                    guard self.pendingDisplayRequest == nil,
+                          let host = DisplayDefaults.hostKey(pairingKey: self.displayPairingKey, targets: targets),
+                          let id = DisplayDefaults.load(host) else { return }
+                    if id.isEmpty {
+                        if self.activeDisplayTarget?.id.isEmpty == false {
+                            self.selectDisplayTarget(TxdrDisplaySelection())
+                        }
+                    } else if let selection = DisplayDefaults.resolve(id, targets: targets),
+                              self.activeDisplayTarget?.id != selection.id {
+                        self.selectDisplayTarget(selection)
+                    }
+                }
             }
         }
 
@@ -2113,7 +2178,6 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
             }
         }
         webRTC.onSetupFailure = { [weak self] stage, code in self?.server.onSetupFailure?(stage, code) }
-        webRTC.onHelloAck = { [weak self] ack in self?.server.onHelloAck?(ack) }
         webRTC.onDisplayTargets = { [weak self] targets in self?.server.onDisplayTargets?(targets) }
         webRTC.onDisplayTargetStatus = { [weak self] status in self?.server.onDisplayTargetStatus?(status) }
         webRTC.onDisplayState = { [weak self] state in self?.server.onDisplayState?(state) }

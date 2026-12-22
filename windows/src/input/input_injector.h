@@ -60,6 +60,7 @@ private:
     RECT target_rect_{0, 0, 2420, 1668};
     bool mouse_mode_active_ = false;
     uint8_t mouse_buttons_ = 0;
+    std::atomic<bool> mouse_release_pending_{false};
     bool pen_in_contact_ = false;
     bool pen_in_range_ = false;
     bool pen_recovery_contact_pending_ = false;

@@ -27,6 +27,8 @@ private:
     uint64_t congestion_since_us_ = 0;
     uint64_t clean_since_us_ = 0;
     uint64_t probe_since_us_ = 0;
+    uint64_t last_rate_reduction_us_ = 0;
+    uint64_t last_fps_reduction_us_ = 0;
     uint32_t cap_kbps_ = 0;
     uint32_t bitrate_kbps_ = 0;
     uint16_t cap_fps_ = 0;

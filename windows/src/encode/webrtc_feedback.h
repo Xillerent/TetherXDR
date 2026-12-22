@@ -47,6 +47,7 @@ public:
         previous_host_kbps_ = 0;
         min_rtt_ = min_ping_ = UINT32_MAX;
         last_network_us_ = last_pong_us_ = 0;
+        last_silence_cut_us_ = 0;
     }
 
     AdaptiveRateDecision Update(uint64_t nowUs, const WebRtcFeedbackSample& sample) {
@@ -56,6 +57,18 @@ public:
                                     nowUs - sample.network_received_us > 6000000ULL);
         const bool validPing = sample.ping_rtt_us && sample.pong_received_us <= nowUs &&
                                nowUs - sample.pong_received_us <= 3000000ULL;
+        // A remote iPad normally sends both stats and pongs. When both stall
+        // during motion, continuing at full rate can starve the control channel.
+        // Keep legacy peers and idle desktops out of this fallback.
+        if (net && last_network_us_ && nowUs >= last_network_us_ &&
+            nowUs - last_network_us_ >= 3000000ULL && !validPing &&
+            sample.network_received_us == last_network_us_ &&
+            sample.host_payload_kbps >= sample.target_kbps / 2) {
+            if (last_silence_cut_us_ && nowUs - last_silence_cut_us_ < 2000000ULL)
+                return {rate_.BitrateKbps(), rate_.SendFps(), rate_.State(), false};
+            last_silence_cut_us_ = nowUs;
+            return rate_.Update(nowUs, true, false, true, true, true, 0, false);
+        }
         if (stale || (!net && !validPing))
             return rate_.Update(nowUs, net != nullptr, stale, false, false, false);
 
@@ -63,7 +76,10 @@ public:
         const bool newPing = validPing && sample.pong_received_us != last_pong_us_;
         const auto pingRtt = newPing ? sample.ping_rtt_us : 0u;
         if (newPing) last_pong_us_ = sample.pong_received_us;
-        if (newNetwork) last_network_us_ = sample.network_received_us;
+        if (newNetwork) {
+            last_network_us_ = sample.network_received_us;
+            last_silence_cut_us_ = 0;
+        }
         // A cached report is neither a second loss event nor a clean recovery sample.
         // A cached report and a new pong must not double count one event.
         if (!newNetwork && (net || !newPing))
@@ -75,11 +91,17 @@ public:
         const auto ice = newNetwork ? net->rtt_us : 0u;
         if (ice) min_rtt_ = std::min(min_rtt_, ice);
         if (pingRtt) min_ping_ = std::min(min_ping_, pingRtt);
+        // At a few dozen kb/s a single late packet looks like 16% loss.
+        // Ignore sparse loss/jitter and delayed control pongs while idle, but
+        // still react to a real ICE queue, decode backlog or feedback blackout.
+        const auto loadFloor = std::min(1200u, sample.target_kbps / 3);
+        const bool busy = !net || sample.host_payload_kbps >= loadFloor;
         const auto excess = std::max(ice ? ice - min_rtt_ : 0u,
-                                     pingRtt ? pingRtt - min_ping_ : 0u);
+                                     busy && pingRtt ? pingRtt - min_ping_ : 0u);
         const auto rtt = net ? excess : pingRtt;
-        const bool highJitter = newNetwork && net->jitter_buffer_us >= 180000;
-        const bool networkPressure = loss >= 20000 || rtt >= (net ? 150000u : 280000u) || highJitter;
+        const bool highJitter = busy && newNetwork && net->jitter_buffer_us >= 180000;
+        const bool networkPressure = (busy && loss >= 20000) ||
+                                     rtt >= (net ? 150000u : 280000u) || highJitter;
         const bool queuePressure = (newNetwork || !net) && sample.decode_queue_us >= 120000;
 
         // The iPad sends the previous half-second sample before polling again. A
@@ -90,11 +112,16 @@ public:
         const bool lowThroughput = newNetwork && net->received_video_kbps != 0 &&
             baseline > sample.target_kbps * 55u / 100u &&
             uint64_t(net->received_video_kbps) * 100 < uint64_t(baseline) * 75;
-        const auto probeFloor = uint64_t(sample.target_kbps) * 75 / 100;
+        // The two sampling windows are offset. A desktop encoder may
+        // undershoot its ceiling even during motion. Require actual delivery
+        // relative to the offered load, not simultaneous near-CBR windows.
+        const auto probeFloor = uint64_t(sample.target_kbps) * 30 / 100;
         const bool trafficConfirmed = sample.host_payload_kbps >= probeFloor &&
-            (!net || (newNetwork && net->received_video_kbps >= probeFloor));
+            (!net || (newNetwork && net->received_video_kbps >= probeFloor / 2 &&
+                     uint64_t(net->received_video_kbps) * 4 >=
+                         uint64_t(std::min(previousHost, sample.host_payload_kbps)) * 3));
         return rate_.Update(nowUs, true, false, networkPressure || lowThroughput || queuePressure,
-                            loss >= 80000 || rtt >= 600000, queuePressure || highJitter,
+                            (busy && loss >= 80000) || rtt >= 600000, queuePressure || highJitter,
                             lowThroughput && networkPressure ? net->received_video_kbps : 0u,
                             trafficConfirmed);
     }
@@ -105,6 +132,7 @@ private:
     uint32_t previous_host_kbps_ = 0;
     uint64_t last_network_us_ = 0;
     uint64_t last_pong_us_ = 0;
+    uint64_t last_silence_cut_us_ = 0;
 };
 
 } // namespace tetherxdr

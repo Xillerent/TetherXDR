@@ -1,6 +1,8 @@
 #include "encode/webrtc_feedback.h"
 #include "encode/webrtc_profile.h"
 #include "transport/webrtc_attempt.h"
+#include "transport/webrtc_control.h"
+#include <array>
 
 using namespace tetherxdr;
 
@@ -86,13 +88,13 @@ int main() {
     for (uint64_t i = 47; i < 108; ++i)
         if (tick(i).bitrate_kbps != 11000) return 15;
     sample.host_payload_kbps = net.received_video_kbps = 10500;
-    for (uint64_t i = 108; i < 118; ++i)
+    for (uint64_t i = 108; i < 111; ++i)
         if (tick(i).bitrate_kbps != 11000) return 16;
-    if (tick(118).bitrate_kbps != 13000) return 17;
+    if (tick(111).bitrate_kbps != 13750) return 17;
     // Returning to idle resets the probe timer, even if delivery was healthy.
-    sample.target_kbps = 13000;
+    sample.target_kbps = 13750;
     net.received_video_kbps = sample.host_payload_kbps = 100;
-    if (tick(130).bitrate_kbps != 13000) return 18;
+    if (tick(130).bitrate_kbps != 13750) return 18;
     // Reproduce a distant but stable TURN path with matching Build 76 stats.
     controller.Reset(2500, 2500, 30);
     net = {420000, 0, 2400, 60000};
@@ -149,5 +151,69 @@ int main() {
         if (!attempt.CheckDue(now + 1s) || attempt.CheckDue(now + 1100ms)) return 29;
         now += 8s;
     }
+    // The actual 2420x1668@120 / 40 Mb/s ceiling must not cause a full-rate
+    // burst on TURN, an Internet direct pair, or a monitor switch.
+    const auto maxDetail = SelectWebRtcProfile({2420,1668,120,2,40},true,false,true);
+    if (WebRtcStartKbps(maxDetail,true,true,0) != 11000 ||
+        WebRtcStartKbps(maxDetail,true,false,0) != 4500 ||
+        WebRtcStartKbps(maxDetail,false,false,0) != 2500 ||
+        WebRtcStartKbps(maxDetail,true,false,742) != 742 ||
+        WebRtcStartKbps(maxDetail,true,false,8000) != 8000) return 34;
+    const auto low = SelectWebRtcProfile({1920,1080,60,1,1},true,false,true);
+    if (WebRtcStartKbps(low,true,false,0) != 1000 || WebRtcStartKbps(low,true,false,4000) != 1000) return 35;
+    controller.Reset(4500,40000,120);
+    net = {20000,0,4300,0};
+    sample = {4500,4400,&net,0,20000,200*second,0};
+    tick(200);
+    if (controller.Update(202*second,sample).changed) return 36;
+    controller.Update(204*second,sample);
+    if (controller.Update(206*second,sample).bitrate_kbps >= 4500) return 37;
+    sample.host_payload_kbps = 0;
+    if (controller.Update(209*second,sample).changed) return 38;
+    using namespace std::chrono_literals;
+    WebRtcControlHealth channel;
+    const auto start = WebRtcControlHealth::Clock::now();
+    channel.Ping(start);
+    channel.Ping(start+2s);
+    if (channel.Stalled(start+20s)) return 39;
+    channel.Ping(start+4s);
+    if (channel.Stalled(start+5999ms) || !channel.Stalled(start+6s)) return 40;
+    channel.Received();
+    if (channel.Stalled(start+20s)) return 41;
+    const auto delta = [](int16_t x, int16_t y, PacketType kind = PacketType::InputMouseRelative) {
+        std::array<std::byte,sizeof(PacketHeader)+sizeof(MouseRelativePayload)> data{};
+        PacketHeader h{kProtocolMagic,kProtocolVersion,static_cast<uint16_t>(kind),0,sizeof(MouseRelativePayload)};
+        MouseRelativePayload m{x,y};
+        std::memcpy(data.data(),&h,sizeof(h));
+        std::memcpy(data.data()+sizeof(h),&m,sizeof(m));
+        return data;
+    };
+    auto a = delta(12,-4), b = delta(8,-6), c = delta(1,2), big = delta(INT16_MAX,0);
+    auto keys = delta(8,-6,PacketType::InputKeyboard);
+    if (!MergeQueuedMouseDelta(a,b) || b != delta(20,-10) || MergeQueuedMouseDelta(a,c) ||
+        MergeQueuedMouseDelta(a,big) || MergeQueuedMouseDelta(a,keys) ||
+        MergeQueuedMouseDelta(keys,b) || MergeQueuedMouseDelta({},b)) return 42;
+    // Build 79 field trace: sparse frames, 1/6 packet loss, a slow pong
+    // and a jitter spike used to drive 3690 down to 850 on an idle desktop.
+    controller.Reset(3690,40000,120);
+    sample = {3690,26,&net,0,35000,300*second,0};
+    net = {35000,166667,31,146};
+    tick(300);
+    net = {36000,0,47,207463};
+    sample.host_payload_kbps = 29;
+    if (tick(301).bitrate_kbps != 3690) return 43;
+    net = {36000,166667,31,140};
+    tick(302);
+    sample.ping_rtt_us = 339583;
+    sample.pong_received_us = 303*second;
+    net = {36000,0,35,4202};
+    if (tick(303).bitrate_kbps != 3690) return 44;
+    // Smooth content at half the target must still permit sustained growth.
+    for (uint64_t i = 304; i < 340; ++i) {
+        sample.host_payload_kbps = net.received_video_kbps = sample.target_kbps/2;
+        sample.target_kbps = tick(i).bitrate_kbps;
+    }
+    if (sample.target_kbps < 30000 || sample.target_kbps > 40000) return 45;
+    if (SelectWebRtcProfile({2420,1668,120,2,0},true,false,true).cap_kbps != 40000) return 46;
     return 0;
 }

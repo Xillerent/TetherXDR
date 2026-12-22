@@ -88,7 +88,9 @@ public:
             config.rcParams.aqStrength = colorQuality >= 2 ? 12 : colorQuality == 1 ? 10 : 6;
             if (bitrate < 1000000 || fps > 60 || width > 1920 || height > 1080) {
                 // Keep high-refresh and low-bandwidth streams from overspending the packet budget.
-                const uint32_t frameBudget = config.rcParams.averageBitRate / fps;
+                // At 120 Hz give text, gradients and IDRs up to 25 ms of
+                // headroom instead of forcing each frame into 8 ms.
+                const uint32_t frameBudget = config.rcParams.averageBitRate / std::min<uint32_t>(fps, 40);
                 config.rcParams.vbvBufferSize = frameBudget;
                 config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
                 config.rcParams.strictGOPTarget = 1;
@@ -148,10 +150,10 @@ public:
         NV_ENC_CONFIG config = config_;
         config.rcParams.averageBitRate = std::max<uint32_t>(bitrate, sdr_h264_ ? 100000u : 1000000u);
         config.rcParams.maxBitRate = config.rcParams.averageBitRate;
-        // Keep the low-latency one-frame VBV bound after a congestion cut.
+        // Keep the low-latency bounded VBV bound after a congestion cut.
         // Leaving the original buffer in place permits bursts at the old rate.
         if (sdr_h264_ && config.rcParams.strictGOPTarget && init_.frameRateNum) {
-            const uint32_t frameBudget = config.rcParams.averageBitRate / init_.frameRateNum;
+            const uint32_t frameBudget = config.rcParams.averageBitRate / std::min<uint32_t>(init_.frameRateNum, 40);
             config.rcParams.vbvBufferSize = frameBudget;
             config.rcParams.vbvInitialDelay = frameBudget;
         }

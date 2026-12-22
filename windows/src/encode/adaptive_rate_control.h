@@ -16,6 +16,7 @@ struct AdaptiveRateDecision {
 class AdaptiveRateController {
 public:
     void Reset(uint32_t initial_kbps, uint32_t cap_kbps, uint16_t cap_fps);
+    AdaptiveRateDecision Protect(uint64_t now_us, uint32_t budget_kbps, uint16_t fps);
     AdaptiveRateDecision Update(uint64_t now_us, bool feedback_present, bool feedback_stale,
                                 bool congested, bool severe, bool queue_pressure, uint32_t delivered_kbps = 0,
                                 bool allow_bitrate_probe = true);

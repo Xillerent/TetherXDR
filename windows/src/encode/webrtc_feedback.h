@@ -35,16 +35,25 @@ public:
         last_report_ = report;
         if (ppm == UINT32_MAX) return;
         if (ppm >= 20000 && !loss_since_) loss_since_ = now;
+        if (ppm >= 80000) need_clean_idr_ = true;
         recovered_ = ppm < 20000;
     }
     bool Due(uint64_t now) const {
+        // An IDR sent into a lossy path is not proof of decoder recovery.
+        // Reserve one refresh after the first clean report even if the
+        // sender already serviced a PLI during the loss burst.
+        if (need_clean_idr_ && recovered_) return now - last_idr_ >= 750000;
         return loss_since_ && (recovered_ || now - loss_since_ >= 1500000) &&
                now - last_idr_ >= 1500000;
     }
-    void Sent(uint64_t now) { last_idr_ = now; loss_since_ = 0; }
+    void Sent(uint64_t now) {
+        last_idr_ = now;
+        loss_since_ = 0;
+        if (recovered_) need_clean_idr_ = false;
+    }
 private:
     uint64_t last_report_ = 0, loss_since_ = 0, last_idr_ = 0;
-    bool recovered_ = false;
+    bool recovered_ = false, need_clean_idr_ = false;
 };
 
 struct WebRtcFeedbackSample {
@@ -79,15 +88,14 @@ public:
                                nowUs - sample.pong_received_us <= 3000000ULL;
         // A remote iPad normally sends both stats and pongs. When both stall
         // during motion, continuing at full rate can starve the control channel.
-        // Keep legacy peers and idle desktops out of this fallback.
+        // Protect the next motion burst even when this window is static.
         if (net && last_network_us_ && nowUs >= last_network_us_ &&
             nowUs - last_network_us_ >= 3000000ULL && !validPing &&
-            sample.network_received_us == last_network_us_ &&
-            sample.host_payload_kbps >= sample.target_kbps / 2) {
+            sample.network_received_us == last_network_us_) {
             if (last_silence_cut_us_ && nowUs - last_silence_cut_us_ < 2000000ULL)
                 return {rate_.BitrateKbps(), rate_.SendFps(), rate_.State(), false};
             last_silence_cut_us_ = nowUs;
-            return rate_.Update(nowUs, true, false, true, true, true, 0, false);
+            return rate_.Protect(nowUs, 1500, 30);
         }
         if (stale || (!net && !validPing))
             return rate_.Update(nowUs, net != nullptr, stale, false, false, false);
@@ -123,6 +131,20 @@ public:
         const auto excess = std::max(ice ? ice - min_rtt_ : 0u,
                                      usePing && pingRtt ? pingRtt - min_ping_ : 0u);
         const auto rtt = net ? excess : pingRtt;
+        // Receiver windows lag by one sample. Require two busy host windows
+        // for throughput alone, or severe loss for an immediate emergency cut.
+        const auto offered = std::min(previousHost, sample.host_payload_kbps);
+        const bool collapse = newNetwork && ((busy && loss >= 500000) ||
+            (offered >= 1200 && net->received_video_kbps > 0 &&
+             uint64_t(net->received_video_kbps) * 8 < offered &&
+             (ice >= 250000 || rtt >= 120000 || loss >= 80000)));
+        if (collapse) return rate_.Protect(nowUs, 1000, 30);
+        if (busy && loss >= 120000) {
+            const auto ceiling = std::max(1000u, sample.target_kbps / 2);
+            const auto delivered = net->received_video_kbps;
+            const auto budget = delivered ? std::min(ceiling, std::max(1000u, delivered / 4 * 3)) : ceiling;
+            return rate_.Protect(nowUs, budget, 60);
+        }
         const bool highJitter = busy && newNetwork && net->jitter_buffer_us >= 180000;
         const bool networkPressure = (busy && loss >= 20000) ||
                                      rtt >= (net ? 150000u : 280000u) || highJitter;
@@ -146,7 +168,7 @@ public:
             ? std::clamp(50u * sample.output_fps / sample.encoder_fps, 12u, 30u) : 30u;
         const auto probeFloor = std::min(uint64_t(sample.target_kbps) * 30 / 100,
             std::max<uint64_t>(1000, uint64_t(sample.target_kbps) * share / 100));
-        const bool trafficConfirmed = sample.host_payload_kbps >= probeFloor &&
+        const bool trafficConfirmed = loss < 10000 && rtt < 80000 && sample.host_payload_kbps >= probeFloor &&
             (!net || (newNetwork && net->received_video_kbps >= probeFloor / 2 &&
                      uint64_t(net->received_video_kbps) * 4 >=
                          uint64_t(std::min(previousHost, sample.host_payload_kbps)) * 3));

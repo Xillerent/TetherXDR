@@ -1255,6 +1255,7 @@ void TetherEngine::MainLoop() {
     uint32_t streamBitrateKbps = 0;
     uint32_t adaptiveBitrateKbps = 0;
     uint32_t adaptiveCapKbps = 0;
+    uint64_t cautiousReconnectUntilUs = 0;
     uint16_t adaptiveCapFps = 0;
     uint16_t adaptiveSendFps = 0;
     WebRtcFeedbackController adaptiveRate;
@@ -1355,6 +1356,9 @@ void TetherEngine::MainLoop() {
             releaseDisplay();
         }
         if (forcedReconnect || !transport_.IsConnected() || client_backgrounded_.load()) {
+            if (!forcedReconnect && !client_backgrounded_.load() && streaming_active_.load() &&
+                transport_.IsWebRtc() && !transport_.WebRtcOnLink())
+                cautiousReconnectUntilUs = pollTimeUs + 90000000ULL;
             nextDesktopCheckUs = 0;
             appDesktopActive = true;
             desktopPauseSent = false;
@@ -1529,6 +1533,11 @@ void TetherEngine::MainLoop() {
                 streamConfig.refresh_hz = profile.fps;
                 streamConfig.web_rtc_color_quality = profile.color;
                 streamBitrateKbps = WebRtcStartKbps(profile, direct, transport_.WebRtcOnLink(), adaptiveBitrateKbps);
+                if (!adaptiveBitrateKbps && !transport_.WebRtcOnLink() &&
+                    MonotonicClock::NowMicros() < cautiousReconnectUntilUs) {
+                    streamBitrateKbps = std::min(streamBitrateKbps, 1500u);
+                    TXDR_LOG_INFO("WebRTC restarting with a reduced budget after an interrupted remote session.");
+                }
                 const auto bitrateCap = profile.cap_kbps;
                 refresh = {};
                 streamConfig.codec = VideoCodec::H264;
@@ -2080,7 +2089,6 @@ void TetherEngine::MainLoop() {
         }
 
         const auto& cfg = streamConfig;
-        if (enc.is_keyframe) refresh.Sent(MonotonicClock::NowMicros());
         uint32_t fid = frame_id_counter_++;
         if (tracePerformance && cfg.codec == VideoCodec::H264 && enc.is_keyframe) {
             TXDR_LOG_INFO("[perf] WebRTC keyframe id=" + std::to_string(fid) +
@@ -2114,6 +2122,11 @@ void TetherEngine::MainLoop() {
         if (!transport_.SendVideoFrame(baseMeta, enc.base_bitstream.data(), static_cast<uint32_t>(enc.base_bitstream.size()))) {
             transport_.Disconnect();
             continue;
+        }
+        if (enc.is_keyframe && transport_.IsWebRtc()) {
+            refresh.Sent(MonotonicClock::NowMicros());
+            TXDR_LOG_INFO("WebRTC IDR submitted, bytes=" + std::to_string(enc.base_bitstream.size()) +
+                          " target_kbps=" + std::to_string(adaptiveBitrateKbps));
         }
         bytesWindow += enc.base_bitstream.size();
 

@@ -235,5 +235,46 @@ int main() {
     if (still.Due(2*second)) return 51;
     still.Fresh(3*second);
     if (still.Due(4*second)) return 52;
+    // Build 80, 16:05:26 and 16:16:04. Do not wait for another feedback
+    // sample when the next interval might already be a complete blackout.
+    controller.Reset(16760,40000,120);
+    net = {25000,221344,9394,0};
+    sample = {16760,16051,&net,0,83913,500*second,0,120,120};
+    d = tick(500);
+    if (d.bitrate_kbps > 8380 || d.send_fps != 60 || !d.changed) return 53;
+    controller.Reset(4500,40000,120);
+    net = {104000,942029,61,0};
+    sample = {4500,2667,&net,0,0,0,0,111,120};
+    d = tick(501);
+    if (d.bitrate_kbps != 1000 || d.send_fps != 30) return 54;
+    if (controller.Update(501*second+1,sample).changed) return 55;
+    net = {16000,0,950,0};
+    for (int i = 502; i <= 513; ++i) {
+        sample.target_kbps = d.bitrate_kbps;
+        sample.host_payload_kbps = net.received_video_kbps = d.bitrate_kbps;
+        d = tick(i);
+    }
+    if (d.bitrate_kbps <= 1000 || d.send_fps <= 30) return 56;
+    // Feedback disappeared with just 4 kb/s of desktop updates at 16:15:48.
+    controller.Reset(40000,40000,120);
+    net = {64000,0,52,42106};
+    sample = {40000,4,&net,0,41610,520*second,0,23,120};
+    tick(520);
+    d = controller.Update(525*second,sample);
+    if (d.bitrate_kbps != 1500 || d.send_fps != 30) return 57;
+    controller.Reset(4500,40000,120);
+    net = {356000,0,35,0};
+    sample = {4500,2504,&net,0,358436,530*second,0,116,120};
+    tick(530);
+    d = tick(531);
+    if (d.bitrate_kbps != 1000 || d.send_fps != 30) return 58;
+    // A PLI serviced during heavy loss must not cancel the clean refresh.
+    refresh = {};
+    refresh.Observe(10*second,10*second,221344);
+    refresh.Sent(11*second);
+    refresh.Observe(11500000,11500000,0);
+    if (refresh.Due(11500000) || !refresh.Due(11750000)) return 59;
+    refresh.Sent(11750000);
+    if (refresh.Due(14*second)) return 60;
     return 0;
 }

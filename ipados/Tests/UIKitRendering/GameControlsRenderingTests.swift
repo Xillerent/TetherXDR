@@ -268,6 +268,20 @@ final class GameControlsRenderingTests: XCTestCase {
         })
         try saveScreenshot(window, file: "MobilePeripherals.png")
 
+        let pickerState = DisplayTargetPickerState()
+        pickerState.targets = [TxdrDisplayTarget(id: "monitor-1", name: "X30", width: 1920, height: 1080,
+                                               scale: 100, refreshRate: 120, isPrimary: true, isHDR: false)]
+        pickerState.active = TxdrDisplayTargetStatus(requestID: 0, id: "monitor-1", sourceWidth: 1920,
+            sourceHeight: 1080, outputWidth: 1920, outputHeight: 1080, scale: 100, result: .active)
+        pickerState.currentHost = "test"
+        pickerState.canSaveDefault = true
+        pickerState.defaultID = "X30"
+        pickerState.savedDefaults = ["test": "X30"]
+        window.rootViewController = UIHostingController(rootView: DisplayTargetPicker(
+            state: pickerState, chinese: true, onDefault: { _ in }, onRemoveDefault: { _ in },
+            onRefresh: {}, onSelect: { _ in }, onReconnect: {}, onClose: {}))
+        try saveScreenshot(window, file: "StartupDisplay.png")
+
         window.rootViewController = UIHostingController(rootView: NavigationStack {
             GameMappingSettingsView(profiles: .constant(profiles), isEnabled: .constant(true),
                                     touchClickEnabled: .constant(true), chinese: true,

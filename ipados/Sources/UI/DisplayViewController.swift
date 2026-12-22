@@ -2396,6 +2396,14 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private func startHudTimer() {
         hudTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self else { return }
+            // Repair missed scene callbacks (e.g. interruption during window
+            // restoration). The host lock and capture gates remain authoritative.
+            if let scene = self.viewIfLoaded?.window?.windowScene {
+                let foreground = scene.activationState == .foregroundActive
+                if self.virtualKeyboardSceneActive != foreground {
+                    self.setVirtualKeyboardSceneActive(foreground)
+                }
+            }
             self.refreshPeripherals()
             let now = CACurrentMediaTime()
             self.statsLock.lock()

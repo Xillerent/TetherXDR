@@ -6,6 +6,14 @@ SOURCE = (Path(__file__).resolve().parents[1] / "Sources/UI/DisplayViewControlle
 
 
 class SceneInputWiringTests(unittest.TestCase):
+    def test_missed_callback_uses_own_window_scene(self):
+        body = SOURCE.split("func startHudTimer()", 1)[1].split("self.refreshPeripherals()", 1)[0]
+        self.assertIn("viewIfLoaded?.window?.windowScene", body)
+        self.assertIn("scene.activationState == .foregroundActive", body)
+        self.assertIn("self.setVirtualKeyboardSceneActive(foreground)", body)
+        self.assertNotIn("keyboardHostLocked =", body)
+        self.assertNotIn("desktopCapturePaused =", body)
+
     def test_scene_resume_recomputes_all_forwarding(self):
         body = SOURCE.split("func setVirtualKeyboardSceneActive(", 1)[1].split("private func updateVirtualKeyboard()", 1)[0]
         self.assertIn("virtualKeyboardSceneActive = active", body)

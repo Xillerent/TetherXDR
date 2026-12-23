@@ -31,6 +31,7 @@ public:
     bool EncodeFrame(ID3D11Texture2D* baseTexture, ID3D11Texture2D* chromaP010,
                      bool forceIdr, DualEncodedResult& result);
     bool SetBitrateKbps(uint32_t bitrateKbps);
+    uint32_t BitrateKbps() const { return bitrate_kbps_; }
     const std::string& LastError() const { return last_error_; }
 
 private:

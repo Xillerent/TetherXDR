@@ -53,6 +53,7 @@ public:
     bool SendVideoFrame(const VideoFrameMeta& meta, const uint8_t* bitstream, uint32_t bitstreamSize);
     bool SendAudioPacket(const AudioPacketMeta& meta, const uint8_t* pcm, uint32_t pcmSize);
     bool SendPing(uint64_t hostSendUs = 0);
+    void SetWirelessTcpBitrate(uint32_t mbps);
     bool QueryWirelessTcpStats(WirelessTcpStats& out);
 
     using PacketCallback = std::function<void(const PacketHeader&, const std::vector<uint8_t>&)>;

@@ -44,6 +44,7 @@ bool ValidControlLength(const PacketHeader& header) {
     case PacketType::InputMouseWheel: return size == sizeof(MouseWheelPayload);
     case PacketType::AudioPreference: return size == 1;
     case PacketType::SelectDisplayTarget: return size == sizeof(SelectDisplayTargetPayload);
+    case PacketType::WiredBitrate: return size == sizeof(WiredBitratePayload);
     case PacketType::WirelessProfile: return size == sizeof(WirelessProfilePayload);
     case PacketType::Pong: return size >= sizeof(PingPongPayload) && size <= 4096;
     default: return true; // Unknown extensions retain the protocol-wide limit.
@@ -570,6 +571,21 @@ bool WiredTransport::SendPing(uint64_t hostSendUs) {
     PingPongPayload p{};
     p.host_send_us = hostSendUs ? hostSendUs : MonotonicClock::NowMicros();
     return SendPacket(PacketType::Ping, &p, sizeof(p));
+}
+
+void WiredTransport::SetWirelessTcpBitrate(uint32_t mbps) {
+    std::lock_guard<std::mutex> lock(send_mu_);
+    const auto type = active_type_.load();
+    if (!connected_.load() || sock_ == INVALID_SOCKET ||
+        (type != ActiveTransport::WirelessDirect && type != ActiveTransport::WirelessRelay)) return;
+    // Preserve the original queue depth for existing profiles. Above 80 Mbps,
+    // budget 20 ms on a LAN and 100 ms for relays or Tailscale.
+    const bool relay = type == ActiveTransport::WirelessRelay;
+    const bool tailnet = !relay && IsTailscaleConnection(sock_);
+    const int defaultBytes = tailnet ? 1024 * 1024 : 128 * 1024;
+    const int bytes = mbps > 80 ? static_cast<int>(mbps) * (relay || tailnet ? 12500 : 2500)
+                                : defaultBytes;
+    setsockopt(sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bytes), sizeof(bytes));
 }
 
 bool WiredTransport::QueryWirelessTcpStats(WirelessTcpStats& out) {

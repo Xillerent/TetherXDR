@@ -15,6 +15,17 @@ void AdaptiveRateController::Reset(uint32_t initialKbps, uint32_t capKbps, uint1
     state_ = WebRtcAdaptationState::Probing;
 }
 
+AdaptiveRateDecision AdaptiveRateController::RestoreDetail(uint64_t now) {
+    const auto old = bitrate_kbps_;
+    const auto limit = std::min(cap_kbps_, 6000u);
+    if (old < limit && (!last_rate_reduction_us_ || now - last_rate_reduction_us_ >= 2500000ULL)) {
+        bitrate_kbps_ = std::min(limit, old + std::clamp(old / 2, 350u, 1500u));
+        probe_since_us_ = 0;
+        state_ = WebRtcAdaptationState::Probing;
+    }
+    return {bitrate_kbps_, send_fps_, state_, old != bitrate_kbps_};
+}
+
 AdaptiveRateDecision AdaptiveRateController::Protect(uint64_t now, uint32_t budget, uint16_t fps) {
     const auto oldRate = bitrate_kbps_;
     const auto oldFps = send_fps_;

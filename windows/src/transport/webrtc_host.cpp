@@ -1,6 +1,7 @@
 #include <cmath>
 #include "transport/webrtc_host.h"
 #include "transport/webrtc_control.h"
+#include "transport/webrtc_path_fallback.h"
 #include "transport/wireless_crypto.h"
 
 #include "core/logger.h"
@@ -231,7 +232,8 @@ bool WaitStep(std::stop_token stop, std::chrono::milliseconds delay) {
 } // namespace
 
 struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
-    explicit Impl(const WebRtcConfig& config) : peer(std::make_shared<rtc::PeerConnection>(PeerConfig(config))) {}
+    explicit Impl(rtc::Configuration peerConfig)
+        : peer(std::make_shared<rtc::PeerConnection>(std::move(peerConfig))) {}
 
     void Start() {
         constexpr uint32_t ssrc = 0x54584452; // per isolated PeerConnection
@@ -244,7 +246,9 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
                                                             rtc::H264RtpPacketizer::ClockRate);
         auto packetizer = std::make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, rtp, 1100);
         packetizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(rtp));
-        packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>(2048));
+        // At 200 Mb/s, 2048 packets cover only about 90 ms of video.
+        // Keep a bounded retransmission history covering roughly 360 ms.
+        packetizer->addToChain(std::make_shared<rtc::RtcpNackResponder>(8192));
         const auto weak = weak_from_this();
         packetizer->addToChain(std::make_shared<rtc::PliHandler>([weak] {
             if (auto self = weak.lock()) self->keyframe.store(true);
@@ -324,7 +328,9 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
         {
             std::lock_guard lock(mu);
             if (requireStalled && !health.Stalled(std::chrono::steady_clock::now())) return;
-            if (closed.exchange(true)) return;
+            if (closed.load()) return;
+            transportLost.store(reason != nullptr);
+            closed.store(true);
             depth = packets.size();
             cv.notify_all();
         }
@@ -337,6 +343,7 @@ struct WebRtcSession::Impl : std::enable_shared_from_this<Impl> {
     std::shared_ptr<rtc::RtpPacketizationConfig> rtp;
     std::shared_ptr<rtc::DataChannel> control;
     std::atomic<bool> closed{false};
+    std::atomic<bool> transportLost{false};
     std::atomic<bool> closing{false};
     std::atomic<bool> keyframe{false};
     std::chrono::steady_clock::time_point last_keyframe_request{}; // Engine thread.
@@ -542,6 +549,7 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
     const auto room = WirelessCrypto::PairingHmac(key, kRoomLabel);
     if (!endpoint || room.empty()) return;
     Rendezvous http(*endpoint, room);
+    WebRtcPathFallback pathFallback;
     if (!config.bind_ipv4.empty()) TXDR_LOG_INFO("WebRTC media will bind to " + config.bind_ipv4 + ".");
     const auto& lastId = attempt_.last_id;
     const auto superseded = [&] {
@@ -563,9 +571,19 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
         }
         unavailable = false;
         attempt_.Begin(request.body, std::chrono::steady_clock::now());
+        const auto now = std::chrono::steady_clock::now();
+        const bool forceRelay = pathFallback.ForceRelay(!config.turn_url.empty(), config.relay_only, now);
+        const auto failedPath = [&] {
+            if (!stop.stop_requested())
+                pathFallback.FailedAttempt(!config.turn_url.empty(), config.relay_only, std::chrono::steady_clock::now());
+        };
         const std::wstring prefix = L"/" + std::wstring(lastId.begin(), lastId.end());
         try {
-            auto impl = std::make_shared<WebRtcSession::Impl>(config);
+            auto selected = config;
+            selected.relay_only = forceRelay;
+            if (forceRelay && !config.relay_only)
+                TXDR_LOG_INFO("WebRTC retry via TURN after an interrupted direct path.");
+            auto impl = std::make_shared<WebRtcSession::Impl>(PeerConfig(selected));
             auto session = std::shared_ptr<WebRtcSession>(new WebRtcSession(impl));
             impl->Start();
             bool replaced = false;
@@ -579,8 +597,9 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
             const auto description = impl->peer->localDescription();
             const auto sdp = description ? std::string(*description) : std::string{};
             if (sdp.find("a=candidate:") == std::string::npos ||
-                (config.relay_only && sdp.find(" typ relay") == std::string::npos)) {
-                TXDR_LOG_WARN(config.relay_only ? "WebRTC did not obtain a TURN candidate." : "WebRTC did not obtain an ICE candidate.");
+                (forceRelay && sdp.find(" typ relay") == std::string::npos)) {
+                failedPath();
+                TXDR_LOG_WARN(forceRelay ? "WebRTC did not obtain a TURN candidate." : "WebRTC did not obtain an ICE candidate.");
                 continue;
             }
             const auto offer = SignOffer(key, lastId, sdp);
@@ -615,13 +634,15 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
                    std::chrono::steady_clock::now() < deadline && WaitStep(stop, 50ms)) {
                 if (superseded()) { replaced = true; break; }
             }
-            if (replaced) continue;
+            if (replaced) { failedPath(); continue; }
             if (!impl->control->isOpen() || impl->closed.load() || stop.stop_requested()) {
+                failedPath();
                 TXDR_LOG_WARN("WebRTC did not establish a control channel.");
                 continue;
             }
             const auto path = session->Type();
-            if (config.relay_only && path != ActiveTransport::WebRtcRelay) {
+            if (forceRelay && path != ActiveTransport::WebRtcRelay) {
+                failedPath();
                 TXDR_LOG_WARN("WebRTC TURN-only test refused an ICE path without a relay candidate.");
                 continue;
             }
@@ -643,9 +664,13 @@ void WebRtcHost::Listen(std::stop_token stop, WebRtcConfig config, std::string k
             while (!impl->closed.load() && WaitStep(stop, 100ms)) {
                 if (!impl->Stalled() || !attempt_.CheckDue(std::chrono::steady_clock::now())) continue;
                 const auto newer = http.Request(L"GET", L"/request");
-                if (attempt_.IsNew(newer.status, newer.body))
+                const bool newRequest = attempt_.IsNew(newer.status, newer.body);
+                if (newRequest)
                     impl->SignalClosed("new request after control channel stalled", true);
             }
+            // A remote close may race a stall. Prefer relay only for a prompt
+            // reconnect after a direct transport loss, never evict a live peer.
+            if (path == ActiveTransport::WebRtcDirect && impl->transportLost.load()) failedPath();
             session->Close();
             {
                 std::lock_guard lock(pending_mu_);

@@ -14,6 +14,9 @@ namespace tetherxdr {
 class WebRtcStillRefresh {
 public:
     void Fresh(uint64_t now) { due_ = now + 90000; remaining_ = 5; }
+    // A budget increase often arrives after DXGI has stopped producing frames.
+    // Re-encode the retained source, paced and finite, even with no mouse input.
+    void Refine(uint64_t now) { due_ = now; remaining_ = 12; }
     bool Due(uint64_t now) {
         if (!remaining_ || now < due_) return false;
         if (now - due_ > 500000) { remaining_ = 0; return false; }
@@ -68,11 +71,58 @@ struct WebRtcFeedbackSample {
     uint32_t encoder_fps = 0;
 };
 
+// Issue a finite sequence of higher-quality P frames from the original texture.
+// The encoder runs at display Hz even when only a handful of frames change.
+// Charge actual bytes against the current link budget, not the temporary
+// encoder setting. Never raise the motion budget to the still-image rate.
+class WebRtcDetailPass {
+public:
+    void Observe(uint64_t now, uint64_t report, bool healthy, uint32_t payload,
+                 uint32_t target, uint32_t cap, uint32_t fps) {
+        if (!healthy || !report || report > now || now - report > 1800000 || target < 1200) {
+            Reset();
+            return;
+        }
+        if (report == report_) return;
+        report_ = report;
+        const auto sparse = std::min(1200u, target / 3);
+        if (payload > sparse && !remaining_) { ready_ = true; clean_ = 0; return; }
+        if (remaining_) {
+            if (payload > target * 9 / 10) Reset();
+            return;
+        }
+        if (!ready_ || ++clean_ < 2) return;
+        peak_ = std::min(cap, std::max(4000u, 32000u * std::min(fps, 120u) / 120));
+        if (peak_ <= target) return;
+        remaining_ = 24;
+        bytes_ = 0;
+        next_ = now;
+        ready_ = false;
+    }
+    uint32_t Due(uint64_t now, uint32_t target) const {
+        if (!remaining_ || now < next_ || now < report_ || now - report_ > 1800000) return 0;
+        return std::max(target, remaining_ > 12 ? peak_ / 2 : peak_);
+    }
+    void Sent(uint64_t now, uint32_t bytes, uint32_t target) {
+        if (!remaining_) return;
+        --remaining_;
+        bytes_ += bytes;
+        if (bytes_ >= 640000) remaining_ = 0;
+        next_ = now + std::max<uint64_t>(40000, uint64_t(bytes) * 16000 / std::max(target, 1u));
+    }
+    void Reset() { remaining_ = clean_ = 0; ready_ = true; }
+private:
+    uint64_t next_ = 0, report_ = 0;
+    uint32_t peak_ = 0, remaining_ = 0, bytes_ = 0, clean_ = 0;
+    bool ready_ = true;
+};
+
 // Convert the latest telemetry snapshot to independent observations for rate control.
 class WebRtcFeedbackController {
 public:
     void Reset(uint32_t initialKbps, uint32_t capKbps, uint16_t capFps) {
         rate_.Reset(initialKbps, capKbps, capFps);
+        quiet_since_ = 0;
         previous_host_kbps_ = 0;
         min_rtt_ = min_ping_ = UINT32_MAX;
         last_network_us_ = last_pong_us_ = 0;
@@ -82,6 +132,8 @@ public:
     AdaptiveRateDecision Update(uint64_t nowUs, const WebRtcFeedbackSample& sample) {
         const auto previousHost = std::exchange(previous_host_kbps_, sample.host_payload_kbps);
         const auto* net = sample.network;
+        if (!net || nowUs < last_network_us_ || nowUs - last_network_us_ > 2500000ULL)
+            quiet_since_ = 0;
         const bool stale = net && (nowUs < sample.network_received_us ||
                                     nowUs - sample.network_received_us > 6000000ULL);
         const bool validPing = sample.ping_rtt_us && sample.pong_received_us <= nowUs &&
@@ -138,6 +190,7 @@ public:
             (offered >= 1200 && net->received_video_kbps > 0 &&
              uint64_t(net->received_video_kbps) * 8 < offered &&
              (ice >= 250000 || rtt >= 120000 || loss >= 80000)));
+        if (collapse || (busy && loss >= 120000)) quiet_since_ = 0;
         if (collapse) return rate_.Protect(nowUs, 1000, 30);
         if (busy && loss >= 120000) {
             const auto ceiling = std::max(1000u, sample.target_kbps / 2);
@@ -172,16 +225,32 @@ public:
             (!net || (newNetwork && net->received_video_kbps >= probeFloor / 2 &&
                      uint64_t(net->received_video_kbps) * 4 >=
                          uint64_t(std::min(previousHost, sample.host_payload_kbps)) * 3));
-        return rate_.Update(nowUs, true, false, networkPressure || lowThroughput || queuePressure,
+        // Static frames may deliver only tens of kbit/s, or no packets at all.
+        // Require independent fresh feedback and working control, never extrapolate
+        // a quiet screen to a high-throughput path.
+        const bool quiet = newNetwork && validPing && pingRtt < 160000 &&
+            sample.ping_rtt_us < 160000 && ice && ice < 160000 && rtt < 60000 &&
+            loss < 10000 && net->jitter_buffer_us < 120000 &&
+            sample.decode_queue_us < 60000 && !lowThroughput &&
+            sample.host_payload_kbps < probeFloor && sample.target_kbps < 6000;
+        if (!quiet) quiet_since_ = 0;
+        else if (!quiet_since_) quiet_since_ = nowUs;
+        auto decision = rate_.Update(nowUs, true, false, networkPressure || lowThroughput || queuePressure,
                             (busy && loss >= 80000) || rtt >= 600000, queuePressure || highJitter,
                             lowThroughput && networkPressure ? net->received_video_kbps : 0u,
                             trafficConfirmed);
+        if (quiet && !decision.changed && nowUs - quiet_since_ >= 900000) {
+            quiet_since_ = nowUs;
+            return rate_.RestoreDetail(nowUs);
+        }
+        return decision;
     }
 
 private:
     AdaptiveRateController rate_;
     uint32_t min_rtt_ = UINT32_MAX, min_ping_ = UINT32_MAX;
     uint32_t previous_host_kbps_ = 0;
+    uint64_t quiet_since_ = 0;
     uint64_t last_network_us_ = 0;
     uint64_t last_pong_us_ = 0;
     uint64_t last_silence_cut_us_ = 0;

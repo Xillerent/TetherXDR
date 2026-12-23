@@ -1,4 +1,5 @@
 #include "encode/nvenc_encoder.h"
+#include "encode/nvenc_bitrate.h"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -19,6 +20,10 @@ bool Check(NVENCSTATUS s, std::string& error, const char* operation) {
     if (s == NV_ENC_SUCCESS) return true;
     error = std::string(operation) + " failed: " + StatusText(s);
     return false;
+}
+
+bool IsRateRejection(NVENCSTATUS status) {
+    return status == NV_ENC_ERR_INVALID_PARAM || status == NV_ENC_ERR_UNSUPPORTED_PARAM;
 }
 
 struct ApiHolder {
@@ -54,6 +59,8 @@ struct ApiHolder {
 class NvencSession {
 public:
     ~NvencSession() { Close(); }
+    bool RateRejected() const { return rate_rejected_; }
+    uint32_t BitrateBps() const { return config_.rcParams.averageBitRate; }
 
     bool Open(ApiHolder* sharedApi, ID3D11Device* device, uint32_t width, uint32_t height,
               uint32_t fps, uint32_t bitrate, GUID presetGuid, bool sdrH264, uint8_t colorQuality,
@@ -79,7 +86,7 @@ public:
         config.gopLength = NVENC_INFINITE_GOPLENGTH;
         config.frameIntervalP = 1;
         config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        config.rcParams.averageBitRate = std::max<uint32_t>(bitrate, sdr_h264_ ? 100000u : 1000000u);
+        config.rcParams.averageBitRate = bitrate;
         config.rcParams.maxBitRate = config.rcParams.averageBitRate;
         config.rcParams.enableLookahead = 0;
         config.rcParams.enableAQ = sdr_h264_;
@@ -96,9 +103,8 @@ public:
                 config.rcParams.strictGOPTarget = 1;
             }
             auto& h264 = config.encodeCodecConfig.h264Config;
-            const uint32_t macroblocks = ((width + 15u) / 16u) * ((height + 15u) / 16u);
-            h264.level = macroblocks <= 8704u && macroblocks * fps <= 522240u
-                ? NV_ENC_LEVEL_H264_42 : NV_ENC_LEVEL_H264_52;
+            // Let the driver select a level consistent with resolution, fps and bitrate.
+            h264.level = NV_ENC_LEVEL_AUTOSELECT;
             h264.repeatSPSPPS = 1;
             h264.chromaFormatIDC = 1;
             h264.inputBitDepth = NV_ENC_BIT_DEPTH_8;
@@ -129,7 +135,9 @@ public:
         init.enablePTD = 1; init.enableEncodeAsync = 0;
         init.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
         init.encodeConfig = &config;
-        if (!Check(api_->api.nvEncInitializeEncoder(encoder_, &init), error, "nvEncInitializeEncoder")) return false;
+        const NVENCSTATUS initStatus = api_->api.nvEncInitializeEncoder(encoder_, &init);
+        rate_rejected_ = IsRateRejection(initStatus);
+        if (!Check(initStatus, error, "nvEncInitializeEncoder")) return false;
         config_ = config;
         init_ = init;
         init_.encodeConfig = nullptr;
@@ -146,9 +154,10 @@ public:
     }
 
     bool ReconfigureBitrate(uint32_t bitrate, std::string& error) {
+        rate_rejected_ = false;
         if (!encoder_ || submission_pending_) { error = "NVENC bitrate change requires an idle initialized session."; return false; }
         NV_ENC_CONFIG config = config_;
-        config.rcParams.averageBitRate = std::max<uint32_t>(bitrate, sdr_h264_ ? 100000u : 1000000u);
+        config.rcParams.averageBitRate = bitrate;
         config.rcParams.maxBitRate = config.rcParams.averageBitRate;
         // Keep the low-latency bounded VBV bound after a congestion cut.
         // Leaving the original buffer in place permits bursts at the old rate.
@@ -162,7 +171,9 @@ public:
         NV_ENC_RECONFIGURE_PARAMS params{};
         params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
         params.reInitEncodeParams = init;
-        if (!Check(api_->api.nvEncReconfigureEncoder(encoder_, &params), error, "nvEncReconfigureEncoder")) return false;
+        const NVENCSTATUS status = api_->api.nvEncReconfigureEncoder(encoder_, &params);
+        rate_rejected_ = IsRateRejection(status);
+        if (!Check(status, error, "nvEncReconfigureEncoder")) return false;
         config_ = config;
         return true;
     }
@@ -285,6 +296,7 @@ private:
     NV_ENC_INPUT_PTR mapped_resource_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> registered_texture_;
     bool submission_pending_ = false;
+    bool rate_rejected_ = false;
     bool sdr_h264_ = false;
     uint32_t width_ = 0, height_ = 0, gop_ = 240;
     NV_ENC_CONFIG config_{};
@@ -313,12 +325,6 @@ bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t 
     static ApiHolder* const apiHolder = new ApiHolder();
     auto& api = *apiHolder;
     if (!api.module && !api.Load(last_error_)) return false;
-    base_ = std::make_unique<NvencSession>();
-    // Allocate the target bitrate in proportion to coded pixels; the two streams sum to
-    // the requested target instead of each independently consuming the full bitrate.
-    const uint64_t total = static_cast<uint64_t>(bitrateKbps) * 1000ULL;
-    const uint64_t divisor = dual444 ? 3ULL : 1ULL;
-    const uint32_t baseRate = static_cast<uint32_t>(std::min<uint64_t>(total / divisor, UINT32_MAX));
     // P2 leaves time for capture and TCP delivery within a high-refresh wireless frame.
     // P1 favors throughput for the two-session 4:4:4 path at high refresh.
     GUID presetGuid = preferFastPreset ? NV_ENC_PRESET_P2_GUID : NV_ENC_PRESET_P4_GUID;
@@ -332,15 +338,30 @@ bool DualNvEncEngine::Initialize(ID3D11Device* device, uint16_t width, uint16_t 
         if (chars > 0 && chars < ARRAYSIZE(presetOverride) && _wcsicmp(presetOverride, L"P4") == 0)
             presetGuid = NV_ENC_PRESET_P4_GUID;
     }
-    if (!base_->Open(&api, device, width, height, refreshHz, baseRate, presetGuid,
-                     sdrH264, colorQuality, last_error_)) { Shutdown(); return false; }
-    if (dual444) {
-        chroma_ = std::make_unique<NvencSession>();
-        const uint32_t chromaRate = static_cast<uint32_t>(std::min<uint64_t>(total * 2ULL / 3ULL, UINT32_MAX));
-        if (!chroma_->Open(&api, device, width, static_cast<uint32_t>(height) * 2u,
-                           refreshHz, chromaRate, presetGuid, false, false, last_error_)) { Shutdown(); return false; }
+    auto allocation = AllocateNvencBitrate(bitrateKbps, dual444);
+    for (;;) {
+        base_ = std::make_unique<NvencSession>();
+        bool opened = base_->Open(&api, device, width, height, refreshHz, allocation.base_bps,
+                                  presetGuid, sdrH264, colorQuality, last_error_);
+        bool rejected = !opened && base_->RateRejected();
+        if (opened && dual444) {
+            chroma_ = std::make_unique<NvencSession>();
+            opened = chroma_->Open(&api, device, width, static_cast<uint32_t>(height) * 2u,
+                                   refreshHz, allocation.chroma_bps, presetGuid, false, false, last_error_);
+            rejected = !opened && chroma_->RateRejected();
+        }
+        if (opened) break;
+        chroma_.reset(); base_.reset();
+        if (!rejected || allocation.total_kbps <= kNvencMinTotalKbps) { Shutdown(); return false; }
+        allocation = AllocateNvencBitrate(allocation.total_kbps / 2u, dual444);
     }
-    width_ = width; height_ = height; refresh_hz_ = refreshHz; bitrate_kbps_ = bitrateKbps; dual_ = dual444;
+    last_error_.clear();
+    width_ = width; height_ = height; refresh_hz_ = refreshHz;
+    bitrate_kbps_ = allocation.total_kbps; dual_ = dual444;
+    // An initialization rejection may be stricter than a later rate change.
+    // Try to improve the accepted target while keeping the working sessions.
+    if (AllocateNvencBitrate(bitrateKbps, dual444).total_kbps > bitrate_kbps_)
+        SetBitrateKbps(bitrateKbps);
     return true;
 }
 
@@ -351,25 +372,41 @@ void DualNvEncEngine::Shutdown() {
 
 bool DualNvEncEngine::SetBitrateKbps(uint32_t bitrateKbps) {
     if (!base_ || bitrateKbps < 1) { last_error_ = "NVENC bitrate change requires an initialized session and nonzero rate."; return false; }
-    if (bitrateKbps == bitrate_kbps_) return true;
-    const uint64_t total = static_cast<uint64_t>(bitrateKbps) * 1000ULL;
-    const uint32_t baseRate = static_cast<uint32_t>(std::min<uint64_t>(total / (dual_ ? 3ULL : 1ULL), UINT32_MAX));
-    if (!base_->ReconfigureBitrate(baseRate, last_error_)) return false;
-    if (dual_) {
-        const uint32_t chromaRate = static_cast<uint32_t>(std::min<uint64_t>(total * 2ULL / 3ULL, UINT32_MAX));
-        if (!chroma_->ReconfigureBitrate(chromaRate, last_error_)) {
-            const auto chromaError = last_error_;
-            const uint64_t oldTotal = static_cast<uint64_t>(bitrate_kbps_) * 1000ULL;
-            const auto oldBase = static_cast<uint32_t>(std::min<uint64_t>(oldTotal / 3ULL, UINT32_MAX));
-            std::string rollbackError;
-            const bool restored = base_->ReconfigureBitrate(oldBase, rollbackError);
-            last_error_ = "Chroma NVENC bitrate reconfiguration failed: " + chromaError +
-                (restored ? "; base bitrate restored." : "; base rollback failed: " + rollbackError);
-            return false;
+    auto allocation = AllocateNvencBitrate(bitrateKbps, dual_);
+    if (allocation.total_kbps == bitrate_kbps_) { last_error_.clear(); return true; }
+    const uint32_t oldBase = base_->BitrateBps();
+    unsigned retries = 0;
+    for (;;) {
+        bool changed = base_->ReconfigureBitrate(allocation.base_bps, last_error_);
+        bool rejected = !changed && base_->RateRejected();
+        if (changed && dual_) {
+            changed = chroma_->ReconfigureBitrate(allocation.chroma_bps, last_error_);
+            rejected = !changed && chroma_->RateRejected();
+            if (!changed) {
+                const auto chromaError = last_error_;
+                std::string rollbackError;
+                if (!base_->ReconfigureBitrate(oldBase, rollbackError)) {
+                    // Report the actual configured targets even if rollback itself fails.
+                    bitrate_kbps_ = static_cast<uint32_t>((static_cast<uint64_t>(base_->BitrateBps()) +
+                                                          chroma_->BitrateBps()) / 1000u);
+                    last_error_ = "Chroma reconfiguration failed: " + chromaError + "; base rollback failed: " + rollbackError;
+                    return false;
+                }
+                last_error_ = "Chroma reconfiguration failed: " + chromaError + "; base bitrate restored.";
+            }
         }
+        if (changed) {
+            bitrate_kbps_ = allocation.total_kbps;
+            last_error_.clear();
+            return true;
+        }
+        // Search toward the current working target after a driver rejection.
+        // Each failed dual-stream attempt has already been rolled back.
+        if (!rejected || allocation.total_kbps <= bitrate_kbps_ || ++retries > 8) return false;
+        const uint32_t next = bitrate_kbps_ + (allocation.total_kbps - bitrate_kbps_) / 2u;
+        if (next <= bitrate_kbps_) return false;
+        allocation = AllocateNvencBitrate(next, dual_);
     }
-    bitrate_kbps_ = bitrateKbps;
-    return true;
 }
 
 bool DualNvEncEngine::EncodeFrame(ID3D11Texture2D* baseTexture, ID3D11Texture2D* chromaP010,

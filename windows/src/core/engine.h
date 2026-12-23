@@ -50,6 +50,7 @@ private:
 
     std::mutex cfg_mu_;
     AppConfig config_;
+    std::atomic<uint16_t> wired_bitrate_mbps_{0}; // Session override, never persisted to host settings.
     WirelessProfilePayload wireless_profile_;
     WebRtcQualityPayload web_rtc_quality_{};
     ClientWebRtcNetworkStats client_webrtc_stats_{};

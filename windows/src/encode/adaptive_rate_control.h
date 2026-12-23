@@ -20,6 +20,8 @@ public:
     AdaptiveRateDecision Update(uint64_t now_us, bool feedback_present, bool feedback_stale,
                                 bool congested, bool severe, bool queue_pressure, uint32_t delivered_kbps = 0,
                                 bool allow_bitrate_probe = true);
+    // A quiet path can rebuild a modest detail budget, never the full motion ceiling.
+    AdaptiveRateDecision RestoreDetail(uint64_t now_us);
     uint32_t BitrateKbps() const { return bitrate_kbps_; }
     uint16_t SendFps() const { return send_fps_; }
     WebRtcAdaptationState State() const { return state_; }

@@ -1,4 +1,4 @@
-param([string]$VersionTag = "", [switch]$PrepareOnly, [switch]$Candidate)
+param([string]$VersionTag = "", [switch]$PrepareOnly, [switch]$Candidate, [switch]$ShowSelectedBuild)
 
 $ErrorActionPreference = "Stop"
 $releaseRoot = $PSScriptRoot
@@ -9,10 +9,14 @@ if (-not $VersionTag) {
     if (-not $catalog.latestWindows) { throw "No archived Windows release is available." }
     $runtimeDir = Join-Path $releaseRoot "Windows"
     $exe = Join-Path $runtimeDir "TetherXDR.exe"
+    if ($ShowSelectedBuild) {
+        $info = (Get-Item -LiteralPath $exe).VersionInfo
+        Write-Host "TetherXDR $($info.ProductVersion) Build $($info.FilePrivatePart)"
+    }
     if ($PrepareOnly) {
         Write-Output $exe
-    } elseif (!(Get-Process -Name TetherXDR -ErrorAction SilentlyContinue | Where-Object Path -eq $exe)) {
-        Start-Process -FilePath $exe -WorkingDirectory $runtimeDir
+    } elseif (!(Get-Process -Name TetherXDR -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq [System.Diagnostics.Process]::GetCurrentProcess().SessionId })) {
+        Start-Process -FilePath $exe -WorkingDirectory $runtimeDir -WindowStyle Normal
     }
     return
 }

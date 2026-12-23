@@ -61,17 +61,16 @@ inline WebRtcVideoProfile SelectWebRtcProfile(const WebRtcQualityPayload& qualit
     // Explicit iPad settings are transport-independent. Keep the
     // conservative TURN startup only for fully automatic profiles.
     if (direct || quality.width || quality.fps || quality.target_bitrate_mbps) {
-        const uint32_t pixelsPerSecond = uint32_t(width) * height * fpsCap;
+        const uint64_t pixelsPerSecond = uint64_t(width) * height * fpsCap;
         const bool maxColor = color == 2;
         const bool detail = color != 0;
         const uint32_t nominalKbps = maxColor ? kWebRtcMaxColorDirectKbps
             : detail ? kWebRtcDetailDirectKbps : kWebRtcDirectKbps;
-        const auto scaledKbps = static_cast<uint32_t>(
-            uint64_t(nominalKbps) * pixelsPerSecond / (1920u * 1080u * 60u));
+        const auto scaledKbps = uint64_t(nominalKbps) * pixelsPerSecond / (1920u * 1080u * 60u);
         const uint32_t highRefreshKbps = maxColor ? kWebRtcHighRateMaxColorDirectKbps
             : detail ? kWebRtcHighRateDetailDirectKbps : kWebRtcHighRateDirectKbps;
         const auto budgetKbps = fpsCap > 60 ? highRefreshKbps : nominalKbps;
-        streamBitrateKbps = std::clamp(scaledKbps, 1000u, budgetKbps);
+        streamBitrateKbps = static_cast<uint32_t>(std::clamp<uint64_t>(scaledKbps, 1000u, budgetKbps));
     }
     // Keep startup bounded independently of the sustainable resolution budget.
     // In particular 2420x1668@120 should not have a lower ceiling than 1080p60.

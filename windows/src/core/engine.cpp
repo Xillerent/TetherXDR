@@ -49,7 +49,7 @@ tetherxdr::WebRtcQualityPayload ReadWebRtcQuality(const std::vector<uint8_t>& he
     const auto qualitySize = tailSize >= sizeof(quality) ? sizeof(quality)
         : tailSize >= colorQualitySize ? colorQualitySize : legacyQualitySize;
     std::memcpy(&quality, hello.data() + helloSize, qualitySize);
-    if (quality.target_bitrate_mbps > 40) quality.target_bitrate_mbps = 0;
+    if (quality.target_bitrate_mbps > 200) quality.target_bitrate_mbps = 0;
     if (quality.color_quality > 2) quality.color_quality = 0;
     if (quality.width == UINT16_MAX && quality.height == UINT16_MAX) {
         quality.width = device.native_width & ~1u;
@@ -658,6 +658,14 @@ void TetherEngine::HandleIncomingPacket(const PacketHeader& hdr, const std::vect
         transport_.SendPacket(PacketType::WirelessPairingInfo, &pairing, sizeof(pairing));
         break;
     }
+    case PacketType::WiredBitrate: {
+        if (!hello_received_.load() || transport_.IsWireless() ||
+            payload.size() != sizeof(WiredBitratePayload)) break;
+        WiredBitratePayload request{};
+        std::memcpy(&request, payload.data(), sizeof(request));
+        if (IsValidWiredBitrate(request)) wired_bitrate_mbps_.store(request.mbps);
+        break;
+    }
     case PacketType::WirelessProfile: {
         if (!transport_.IsWireless() || transport_.IsWebRtc() || payload.size() != sizeof(WirelessProfilePayload)) break;
         WirelessProfilePayload requested;
@@ -1253,6 +1261,7 @@ void TetherEngine::MainLoop() {
     CapturedGpuFrame lastFrame{}; // Textures belong to the current capture pipeline.
     AppConfig streamConfig;
     uint32_t streamBitrateKbps = 0;
+    uint16_t appliedWiredRequest = 0;
     uint32_t adaptiveBitrateKbps = 0;
     uint32_t adaptiveCapKbps = 0;
     uint64_t cautiousReconnectUntilUs = 0;
@@ -1305,6 +1314,7 @@ void TetherEngine::MainLoop() {
     uint64_t nextStateRetryUs = 0;
     uint64_t nextDesktopSyncUs = 0;
     WebRtcStillRefresh stillRefresh;
+    WebRtcDetailPass detailPass;
     bool appDesktopActive = true;
     bool desktopPauseSent = false;
     UsbStreamingActivity usbActivity;
@@ -1412,6 +1422,7 @@ void TetherEngine::MainLoop() {
                 }
                 std::string activeTx;
                 hello_received_.store(false);
+                wired_bitrate_mbps_.store(0);
                 input_target_ready_.store(false);
                 bool usbDevicePresent = false;
                 const bool connected = transport_.Connect(cfg, activeTx, &usbDevicePresent, &connectedUsbId,
@@ -1501,6 +1512,8 @@ void TetherEngine::MainLoop() {
         }
         if (settingsChanged || !streaming_active_.load()) {
             lastFrame = {};
+            stillRefresh = {};
+            detailPass = {};
             firstFrameSent = false;
             bytesWindow = framesWindow = encodeUsWindow = sendUsWindow = 0;
             bwWindowStartUs = MonotonicClock::NowMicros();
@@ -1648,6 +1661,13 @@ void TetherEngine::MainLoop() {
                 reconfig_requested_.store(true);
                 continue;
             }
+            // Start with the known-good host configuration. Reapply the session
+            // override on the frame thread after any display/pipeline rebuild.
+            appliedWiredRequest = 0;
+            if (!webRtc) {
+                streamBitrateKbps = encoder_.BitrateKbps();
+                if (cfg.wireless_session) transport_.SetWirelessTcpBitrate(cfg.bitrate_mbps);
+            }
             HelloAckPayload ack{};
             ack.stream_width = capture_.GetOutWidth();
             ack.stream_height = capture_.GetOutHeight();
@@ -1670,7 +1690,8 @@ void TetherEngine::MainLoop() {
             ack.reserved0 |= kHelloAckFlagMouse | kHelloAckFlagMouseButtonOnly | kHelloAckFlagMouseSideButtons;
             if (!transport_.IsWebRtc()) ack.reserved0 |= kHelloAckFlagPcmPreference;
             const auto currentDisplay = SnapshotDisplayStatus(displayRequestId);
-            if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack), kHelloAckHeaderFlagMouseRelative | kHelloAckHeaderFlagMouseMode | kHelloAckHeaderFlagMouseRecenter | kHelloAckHeaderFlagCursorPresentation)) {
+            if (!transport_.SendPacket(PacketType::HelloAck, &ack, sizeof(ack), kHelloAckHeaderFlagMouseRelative | kHelloAckHeaderFlagMouseMode | kHelloAckHeaderFlagMouseRecenter | kHelloAckHeaderFlagCursorPresentation |
+                                       (cfg.wireless_session ? 0u : kHelloAckHeaderFlagWiredBitrate))) {
                 transport_.Disconnect();
                 HandleClientDisconnected();
                 continue;
@@ -1686,6 +1707,21 @@ void TetherEngine::MainLoop() {
             monitorRefreshUsWindow = monitorRefreshUsMax = monitorRefreshCallsWindow = monitorFallbacksWindow = 0;
         }
 
+        if (!streamConfig.wireless_session) {
+            // Consume only the latest slider value between frames, never in the
+            // receiver callback. A rejected rate must not trigger a retry every frame.
+            const auto requested = wired_bitrate_mbps_.load();
+            if (requested != appliedWiredRequest) {
+                appliedWiredRequest = requested;
+                const auto kbps = (requested ? requested : streamConfig.bitrate_mbps) * 1000u;
+                if (!encoder_.SetBitrateKbps(kbps)) {
+                    TXDR_LOG_WARN("Wired NVENC bitrate change rejected: " + encoder_.LastError());
+                }
+                streamBitrateKbps = encoder_.BitrateKbps();
+                TXDR_LOG_INFO("Wired video requested_kbps=" + std::to_string(kbps) +
+                              " target_kbps=" + std::to_string(streamBitrateKbps));
+            }
+        }
         ReconcilePcmAudio();
         uint64_t nowUs = MonotonicClock::NowMicros();
         // Retry resume even on a static desktop. There may be no second
@@ -1905,6 +1941,14 @@ void TetherEngine::MainLoop() {
                     const auto pingUs = telemetry_.rtt_us;
                     const auto decodeQueueUs = telemetry_.has_client_decode_queue_wait ? telemetry_.client_decode_queue_wait_us : 0u;
                     if (haveStats) refresh.Observe(MonotonicClock::NowMicros(), client_webrtc_stats_us_, net.video_loss_ppm);
+                    const auto detailNow = MonotonicClock::NowMicros();
+                    const bool healthy = haveStats && net.rtt_us && net.rtt_us < 160000 &&
+                        pingUs && pingUs < 160000 && detailNow >= last_pong_received_us_ &&
+                        detailNow - last_pong_received_us_ < 2000000 && decodeQueueUs < 60000 &&
+                        (net.video_loss_ppm < 10000 || net.video_loss_ppm == UINT32_MAX) &&
+                        net.jitter_buffer_us < 120000 && decision.bitrate_kbps >= adaptiveBitrateKbps;
+                    detailPass.Observe(detailNow, client_webrtc_stats_us_, healthy, hostPayloadKbps,
+                                       decision.bitrate_kbps, adaptiveCapKbps, streamConfig.refresh_hz);
                     lk.unlock();
                     if ((tracePerformance || decision.changed || nowUs >= nextFeedbackLogUs) && haveStats) {
                         nextFeedbackLogUs = nowUs + 5000000ULL;
@@ -1921,6 +1965,11 @@ void TetherEngine::MainLoop() {
                     }
                     if (decision.bitrate_kbps != adaptiveBitrateKbps &&
                         encoder_.SetBitrateKbps(decision.bitrate_kbps)) {
+                        if (decision.bitrate_kbps > adaptiveBitrateKbps && lastFrame.base_nv12) {
+                            stillRefresh.Refine(MonotonicClock::NowMicros());
+                        } else {
+                            stillRefresh = {};
+                        }
                         adaptiveBitrateKbps = decision.bitrate_kbps;
                         TXDR_LOG_INFO("WebRTC adaptive bitrate=" + std::to_string(adaptiveBitrateKbps) + " kb/s");
                     } else if (decision.bitrate_kbps != adaptiveBitrateKbps) {
@@ -2061,9 +2110,11 @@ void TetherEngine::MainLoop() {
         if (transport_.ConsumeWebRtcKeyframeRequest() ||
             (streamConfig.codec == VideoCodec::H264 && refresh.Due(MonotonicClock::NowMicros())))
             idr_requested_.store(true);
+        const auto detailKbps = adaptiveBitrateKbps && !idr_requested_.load()
+            ? detailPass.Due(MonotonicClock::NowMicros(), adaptiveBitrateKbps) : 0u;
         if (capStatus == 0) {
             if (!lastFrame.base_p010 && !lastFrame.base_nv12) continue;
-            if (!idr_requested_.load() && !(adaptiveBitrateKbps >= 1500 &&
+            if (!detailKbps && !idr_requested_.load() && !(adaptiveBitrateKbps &&
                 transport_.IsWebRtc() && stillRefresh.Due(MonotonicClock::NowMicros()))) continue;
         } else if (adaptiveBitrateKbps && transport_.IsWebRtc()) {
             stillRefresh.Fresh(MonotonicClock::NowMicros());
@@ -2081,6 +2132,8 @@ void TetherEngine::MainLoop() {
             gpuFrame.convert_us = 0;
         }
         auto* baseTexture = gpuFrame.base_nv12 ? gpuFrame.base_nv12 : gpuFrame.base_p010;
+        if (forceIdr) detailPass.Reset();
+        const bool refine = !forceIdr && detailKbps && encoder_.SetBitrateKbps(detailKbps);
         if (!encoder_.EncodeFrame(baseTexture, gpuFrame.chroma_p010, forceIdr, enc)) {
             TXDR_LOG_ERR("NVENC frame failed: " + encoder_.LastError());
             transport_.Disconnect();
@@ -2088,6 +2141,14 @@ void TetherEngine::MainLoop() {
             continue;
         }
 
+        if (refine) {
+            detailPass.Sent(MonotonicClock::NowMicros(), static_cast<uint32_t>(enc.base_bitstream.size()), adaptiveBitrateKbps);
+            if (!encoder_.SetBitrateKbps(adaptiveBitrateKbps)) {
+                TXDR_LOG_WARN("WebRTC detail budget restore failed; rebuilding the encoder.");
+                reconfig_requested_.store(true);
+                continue;
+            }
+        }
         const auto& cfg = streamConfig;
         uint32_t fid = frame_id_counter_++;
         if (tracePerformance && cfg.codec == VideoCodec::H264 && enc.is_keyframe) {

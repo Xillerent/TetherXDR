@@ -124,6 +124,7 @@ struct SharedState {
     std::mutex mutex;
     std::condition_variable cv;
     unsigned hellos = 0;
+    unsigned wiredUpdates = 0;
     unsigned disconnects = 0;
     bool callbackSendFailed = false;
     unsigned peerClosures = 0;
@@ -157,6 +158,21 @@ bool RunSession(WiredTransport& transport, SharedState& state, int malformed, bo
             SetServerError(state, "invalid HelloAck frame from transport"); return;
         }
         if (sendMedia) {
+            if (!(h.flags & kHelloAckHeaderFlagWiredBitrate)) {
+                SetServerError(state, "wired bitrate capability missing"); return;
+            }
+            PacketHeader request{};
+            request.magic = kProtocolMagic; request.version = kProtocolVersion;
+            request.type = static_cast<uint16_t>(PacketType::WiredBitrate);
+            request.payload_size = sizeof(WiredBitratePayload);
+            request.seq_id = 2;
+            for (uint16_t mbps : {5000, 0}) {
+                if (!SendFragmented(client.value, &request, sizeof(request)) ||
+                    !SendFragmented(client.value, &mbps, sizeof(mbps))) {
+                    SetServerError(state, "wired bitrate change failed"); return;
+                }
+                ++request.seq_id;
+            }
             if (!ReceivePacket(client.value, h, payload) || !ValidPacket(h, PacketType::AudioPacket, sizeof(AudioPacketMeta) + 8)) {
                 SetServerError(state, "audio frame header or length was corrupted"); return;
             }
@@ -219,6 +235,7 @@ bool RunSession(WiredTransport& transport, SharedState& state, int malformed, bo
 
     bool mediaOk = true;
     if (helloOk && sendMedia) {
+        helloOk = WaitFor(state, [&] { return state.wiredUpdates == 2 || !state.serverError.empty(); });
         AudioPacketMeta audio{}; audio.sample_rate = 48000; audio.channels = 2; audio.bits_per_sample = 16;
         const std::array<uint8_t, 8> pcm{0, 1, 2, 3, 4, 5, 6, 7};
         VideoFrameMeta video{}; video.frame_id = 77; video.width = 2420; video.height = 1668;
@@ -294,6 +311,15 @@ int main() {
         WiredTransport transport;
         SharedState state;
         transport.SetPacketCallback([&](const PacketHeader& header, const std::vector<uint8_t>& payload) {
+            if (header.type == static_cast<uint16_t>(PacketType::WiredBitrate)) {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                const WiredBitratePayload expected{static_cast<uint16_t>(state.wiredUpdates ? 0 : 5000)};
+                if (payload.size() != sizeof(expected) || std::memcmp(payload.data(), &expected, sizeof(expected)))
+                    state.serverError = "wrong wired bitrate value";
+                ++state.wiredUpdates;
+                state.cv.notify_all();
+                return;
+            }
             if (header.type != static_cast<uint16_t>(PacketType::HelloReq) || payload.size() != sizeof(HelloReqPayload)) return;
             HelloAckPayload ack{};
             ack.stream_width = 2420; ack.stream_height = 1668; ack.refresh_hz = 120;
@@ -301,7 +327,7 @@ int main() {
             ack.chroma_mode = static_cast<uint8_t>(ChromaMode::Yuv420);
             ack.transport_active = 2;
             ack.target_bitrate_kbps = 90000;
-            const bool sent = transport.SendPacket(PacketType::HelloAck, &ack, sizeof(ack));
+            const bool sent = transport.SendPacket(PacketType::HelloAck, &ack, sizeof(ack), kHelloAckHeaderFlagWiredBitrate);
             std::lock_guard<std::mutex> lock(state.mutex);
             ++state.hellos;
             state.callbackSendFailed |= !sent;

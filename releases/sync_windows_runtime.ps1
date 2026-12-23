@@ -31,9 +31,17 @@ if (!(Test-Path -LiteralPath $runtime) -and (Test-Path -LiteralPath $previous)) 
 }
 
 $packageHash = (Get-FileHash -LiteralPath $Package -Algorithm SHA256).Hash
+$productTag = $VersionTag -replace '-build[.-]?[0-9]+$', ''
+$buildNumber = if ($VersionTag -match '-build[.-]?([0-9]+)$') { [long]$Matches[1] } else { $null }
 $manifest = Join-Path (Split-Path -Parent (Split-Path -Parent $Package)) "artifacts.json"
 if (Test-Path -LiteralPath $manifest -PathType Leaf) {
     $details = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -ne $details.buildNumber) {
+        if ($null -ne $buildNumber -and $buildNumber -ne [long]$details.buildNumber) {
+            throw "Build number mismatch between $VersionTag and its release manifest."
+        }
+        $buildNumber = [long]$details.buildNumber
+    }
     $expected = $details.artifacts | Where-Object file -eq ([IO.Path]::GetFileName($Package)) | Select-Object -First 1
     if (!$expected -or $expected.sha256 -ne $packageHash) {
         throw "The Windows archive does not match its release manifest: $Package"
@@ -52,6 +60,7 @@ if (Test-Path -LiteralPath $runtime) {
     }
     if ($installed.versionTag -eq $VersionTag -and $installed.packageSha256 -eq $packageHash -and
         (Test-Path -LiteralPath $exe -PathType Leaf) -and (Test-Path -LiteralPath $ui -PathType Leaf) -and
+        ($null -eq $buildNumber -or (Get-Item -LiteralPath $exe).VersionInfo.FilePrivatePart -eq $buildNumber) -and
         (Get-FileHash -LiteralPath $exe).Hash -eq $installed.exeSha256 -and
         (Get-FileHash -LiteralPath $ui).Hash -eq $installed.uiSha256) {
         if (Test-Path -LiteralPath $previous) {
@@ -61,7 +70,7 @@ if (Test-Path -LiteralPath $runtime) {
     }
 }
 
-if (Get-Process -Name TetherXDR -ErrorAction SilentlyContinue | Where-Object Path -eq $exe) {
+if (Get-Process -Name TetherXDR -ErrorAction SilentlyContinue | Where-Object { !$_.Path -or $_.Path -eq $exe }) {
     throw "Close the TetherXDR window running from $runtime and retry the update."
 }
 
@@ -76,12 +85,15 @@ try {
             throw "Incomplete Windows package: missing $required"
         }
     }
-    if (!(Select-String -LiteralPath $newUi -SimpleMatch ($VersionTag -replace "^v", "") -Quiet)) {
+    if (!(Select-String -LiteralPath $newUi -SimpleMatch ($productTag -replace "^v", "") -Quiet)) {
         throw "The Windows UI version does not match $VersionTag."
     }
-    $productVersion = (Get-Item -LiteralPath $newExe).VersionInfo.ProductVersion
-    if ($productVersion -and ($productVersion -replace '^v', '') -ne ($VersionTag -replace '^v', '')) {
+    $versionInfo = (Get-Item -LiteralPath $newExe).VersionInfo
+    if ($versionInfo.ProductVersion -and ($versionInfo.ProductVersion -replace '^v', '') -ne ($productTag -replace '^v', '')) {
         throw "The Windows executable version does not match $VersionTag."
+    }
+    if ($null -ne $buildNumber -and $versionInfo.FilePrivatePart -ne $buildNumber) {
+        throw "Expected Windows Build $buildNumber, found $($versionInfo.FilePrivatePart)."
     }
 
     if (Test-Path -LiteralPath $runtime) {
@@ -94,6 +106,7 @@ try {
     }
     [ordered]@{
         versionTag = $VersionTag
+        buildNumber = $buildNumber
         packageSha256 = $packageHash
         exeSha256 = (Get-FileHash -LiteralPath $newExe).Hash
         uiSha256 = (Get-FileHash -LiteralPath $newUi).Hash

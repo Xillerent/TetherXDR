@@ -276,5 +276,49 @@ int main() {
     if (refresh.Due(11500000) || !refresh.Due(11750000)) return 59;
     refresh.Sent(11750000);
     if (refresh.Due(14*second)) return 60;
+
+    // A manual ceiling is transport independent, while automatic startup and
+    // the automatic ceiling remain unchanged.
+    for (bool direct : {false, true}) {
+        for (bool bound : {false, true}) {
+            const auto manual = SelectWebRtcProfile({3840,2160,60,2,200},direct,bound,true);
+            const auto automatic = SelectWebRtcProfile({3840,2160,60,2,0},direct,bound,true);
+            const auto low = SelectWebRtcProfile({3840,2160,60,2,1},direct,bound,true);
+            if (manual.cap_kbps != 200000 || manual.initial_kbps > 14000 ||
+                automatic.cap_kbps != 40000 || low.initial_kbps != 1000 || low.cap_kbps != 1000) return 61;
+            if (WebRtcStartKbps(manual,false,false,0) > 2500 ||
+                WebRtcStartKbps(manual,true,true,250000) != 200000) return 62;
+        }
+    }
+    // Real, sustained matching traffic can probe beyond the old 40 Mb/s cap.
+    controller.Reset(14000,200000,60);
+    net = {8000,0,1000,14000};
+    sample = {14000,14000,&net,0,8000,600*second,0,60,60};
+    d = {};
+    for (uint64_t i=600;i<700;++i) {
+        sample.target_kbps = sample.host_payload_kbps = net.received_video_kbps =
+            i == 600 ? 14000 : d.bitrate_kbps;
+        sample.pong_received_us = i*second;
+        d = tick(i);
+        if (d.bitrate_kbps > 200000) return 63;
+    }
+    if (d.bitrate_kbps != 200000) return 64;
+    // Severe loss at the high ceiling still immediately protects the link.
+    net.video_loss_ppm = 500000;
+    d = tick(700);
+    if (d.bitrate_kbps > 1000 || d.send_fps > 30) return 65;
+    // Idle traffic cannot prove a 200 Mb/s link.
+    controller.Reset(14000,200000,60);
+    net = {8000,0,1000,100};
+    sample = {14000,100,&net,0,8000,701*second,0,1,60};
+    for (uint64_t i=701;i<730;++i) {
+        sample.pong_received_us = i*second;
+        if (tick(i).bitrate_kbps != 14000) return 66;
+    }
+    // TCP wireless uses the same integer Mbps ceiling on the wire.
+    if (!IsValidWirelessProfile({1920,1080,60,3}) ||
+        !IsValidWirelessProfile({2560,1440,120,200}) ||
+        IsValidWirelessProfile({1920,1080,60,2}) ||
+        IsValidWirelessProfile({1920,1080,60,201})) return 67;
     return 0;
 }

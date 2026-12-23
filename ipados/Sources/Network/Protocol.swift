@@ -64,6 +64,7 @@ enum TxdrPacketType: UInt16 {
     case wirelessPairingReq = 0x0057
     case wirelessPairingInfo = 0x0058
     case desktopCapturePaused = 0x0059
+    case wiredBitrate = 0x005A
     case displayState = 0x0050
     case linkDiagnostics = 0x0051
 }
@@ -222,6 +223,7 @@ struct TxdrHelloAck {
     var supportsCursorPresentation: Bool
     var supportsMouseMode: Bool
     var supportsMouseRecenter: Bool
+    var supportsWiredBitrate: Bool
     var targetBitrateKbps: UInt32
     var hostTimeUs: UInt64
 
@@ -248,6 +250,7 @@ struct TxdrHelloAck {
         self.supportsCursorPresentation = headerFlags & 8 != 0
         self.supportsMouseMode = headerFlags & 2 != 0
         self.supportsMouseRecenter = headerFlags & 4 != 0
+        self.supportsWiredBitrate = headerFlags & 0x8000_0000 != 0
         self.targetBitrateKbps = data.readLE(UInt32.self, at: 12)
         self.hostTimeUs = data.readLE(UInt64.self, at: 16)
     }
@@ -575,5 +578,39 @@ extension Data {
     mutating func appendLE<T: FixedWidthInteger>(_ value: T) {
         var le = value.littleEndian
         Swift.withUnsafeBytes(of: &le) { self.append(contentsOf: $0) }
+    }
+}
+
+/// A zero value restores the host's configured bitrate.
+enum TxdrWiredBitrate {
+    static let range = 1...5000
+    static let confirmationThreshold = 500
+    static let preferenceKey = "TetherXDR.wiredBitrateMbps"
+
+    static func requiresConfirmation(from: Int, to: Int) -> Bool {
+        to > confirmationThreshold && to > from
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> Int {
+        let value = defaults.integer(forKey: preferenceKey)
+        return range.contains(value) ? value : 0
+    }
+
+    static func save(_ value: Int, to defaults: UserDefaults = .standard) {
+        guard value == 0 || range.contains(value) else { return }
+        defaults.set(value, forKey: preferenceKey)
+    }
+
+    static func encode(_ mbps: Int) -> Data? {
+        guard (0...5000).contains(mbps) else { return nil }
+        var data = Data()
+        data.appendLE(UInt16(mbps))
+        return data
+    }
+
+    static func decode(_ data: Data) -> Int? {
+        guard data.count == 2 else { return nil }
+        let mbps = Int(data.readLE(UInt16.self, at: 0))
+        return mbps <= 5000 ? mbps : nil
     }
 }

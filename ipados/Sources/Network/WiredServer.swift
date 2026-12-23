@@ -37,6 +37,8 @@ final class WiredStreamServer {
     private var pendingDisconnect: ((DisconnectResult) -> Void)?
     private var disconnectTimeout: DispatchWorkItem?
     private var wantsPCMAudio = PCMAudioPreference.load()
+    private var wiredBitrateOverride = 0
+    private var hostSupportsWiredBitrate = false
     private var hostSupportsPCMAudioPreference = false
     private var hostAllowsPCMAudio = false
     private var hostSupportsManualDisconnect: Bool?
@@ -69,6 +71,18 @@ final class WiredStreamServer {
     var onDisplayTargets: (([TxdrDisplayTarget]) -> Void)?
     var onDisplayTargetStatus: ((TxdrDisplayTargetStatus) -> Void)?
     var onVideoSourceChanged: (() -> Void)?
+
+    func setWiredBitrate(_ mbps: Int) {
+        guard let payload = TxdrWiredBitrate.encode(mbps) else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.wiredBitrateOverride = mbps
+            if let conn = self.activeConnection, self.hostSupportsWiredBitrate,
+               self.canSendPackets, !self.backgrounded, self.pendingDisconnect == nil {
+                self.sendWirePacket(type: .wiredBitrate, payload: payload, on: conn)
+            }
+        }
+    }
 
     func setPCMAudioRequested(_ enabled: Bool) {
         queue.async { [weak self] in
@@ -203,6 +217,7 @@ final class WiredStreamServer {
 
     private func closeActiveConnection() {
         hostSupportsPCMAudioPreference = false
+        hostSupportsWiredBitrate = false
         hostAllowsPCMAudio = false
         onAudioStopped?()
         clearKeyboardState()
@@ -750,7 +765,7 @@ final class WiredStreamServer {
         case .helloAck:
             return length >= TxdrProtocol.helloAckSize && length <= 4096
         case .ping, .pong, .setupStatus, .inputTextResult, .mouseRecenterStatus,
-             .hostDisconnectAck, .displayState, .desktopCapturePaused, .audioPreference:
+             .hostDisconnectAck, .displayState, .desktopCapturePaused, .audioPreference, .wiredBitrate:
             return length <= 4096
         default:
             // Preserve the existing bound for extensible and unknown packets.
@@ -850,6 +865,12 @@ final class WiredStreamServer {
         case .helloAck:
             if let ack = TxdrHelloAck(data: payload, headerFlags: header.flags) {
                 isUsbSession = ack.transportActive == 1 && wirelessCrypto == nil
+                hostSupportsWiredBitrate = wirelessCrypto == nil && (ack.transportActive == 1 || ack.transportActive == 2)
+                    && ack.supportsWiredBitrate
+                if hostSupportsWiredBitrate, let conn = activeConnection, !backgrounded, pendingDisconnect == nil,
+                   let payload = TxdrWiredBitrate.encode(wiredBitrateOverride) {
+                    sendWirePacket(type: .wiredBitrate, payload: payload, on: conn)
+                }
                 hostSupportsPCMAudioPreference = ack.supportsPCMAudioPreference
                 hostAllowsPCMAudio = ack.audioEnabled
                 if !hostAllowsPCMAudio { onAudioStopped?() }

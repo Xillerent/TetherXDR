@@ -24,6 +24,101 @@ struct XDRSettingsValues: Equatable {
     var gameProfiles: GameMappingProfiles
     var mouseMode: MouseModeSettings
     var wiredPortSettings: WiredPortSettings
+    var wiredBitrateMbps = 0
+}
+
+/// Changes are committed on slider release or explicit text entry submission.
+struct WiredBitrateSettingsView: View {
+    @Binding var mbps: Int
+    let chinese: Bool
+    @State private var draft = 100
+    @State private var entry = "100"
+    @State private var pending: Int?
+    @State private var confirming = false
+
+    private func text(_ zh: String, _ en: String) -> String { chinese ? zh : en }
+
+    var body: some View {
+        Picker(text("视频码率", "Video Bitrate"), selection: Binding(
+            get: { mbps != 0 },
+            set: { custom in
+                if custom { propose(draft) }
+                else { mbps = 0 }
+            })) {
+            Text(text("跟随主机", "Follow Host")).tag(false)
+            Text(text("自定义最高视频码率", "Custom Maximum Video Bitrate")).tag(true)
+        }
+        .pickerStyle(.segmented)
+        .onAppear {
+            if TxdrWiredBitrate.range.contains(mbps) {
+                draft = mbps
+                entry = String(mbps)
+            }
+        }
+        .alert(text("确认提高视频码率？", "Increase video bitrate?"), isPresented: $confirming) {
+            Button(text("取消", "Cancel"), role: .cancel) { restoreDraft() }
+            Button(text("确认提高", "Confirm Increase")) {
+                if let pending { mbps = pending; draft = pending; entry = String(pending) }
+                pending = nil
+            }
+        } message: {
+            Text(text("请求 \(pending ?? 0) Mbps。高码率可能导致卡顿或延迟增加。",
+                      "Request \(pending ?? 0) Mbps. High bitrates may cause stuttering or increased latency."))
+        }
+        if mbps != 0 {
+            LabeledContent(text("视频码率上限", "Video Bitrate Limit"), value: "\(draft) Mbps")
+            Slider(value: Binding(get: { Double(draft) }, set: {
+                draft = Int($0.rounded())
+                entry = String(draft)
+            }), in: 1...5000, step: 1, onEditingChanged: { editing in
+                if !editing { propose(draft) }
+            }) {
+                Text(text("视频码率上限", "Video Bitrate Limit"))
+            }
+            HStack {
+                TextField(text("Mbps", "Mbps"), text: $entry)
+                    .keyboardType(.numberPad)
+                    .onSubmit { submitEntry() }
+                Button(text("应用", "Apply")) { submitEntry() }
+                    .disabled(parsedEntry == nil)
+            }
+            Stepper(text("微调", "Fine Adjustment")) {
+                if draft < 5000 { propose(draft + 1) }
+            } onDecrement: {
+                if draft > 1 { propose(draft - 1) }
+            }
+            Text(text("范围 1–5000 Mbps。实际码率可能低于上限。",
+                      "Range 1–5000 Mbps. Actual bitrate may be below the limit."))
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private var parsedEntry: Int? {
+        guard let value = Int(entry), TxdrWiredBitrate.range.contains(value) else { return nil }
+        return value
+    }
+
+    private func submitEntry() {
+        if let value = parsedEntry { propose(value) }
+    }
+
+    private func propose(_ value: Int) {
+        guard TxdrWiredBitrate.range.contains(value) else { return }
+        if TxdrWiredBitrate.requiresConfirmation(from: mbps, to: value) {
+            pending = value
+            confirming = true
+        } else {
+            mbps = value
+            draft = value
+            entry = String(value)
+        }
+    }
+
+    private func restoreDraft() {
+        pending = nil
+        if mbps != 0 { draft = mbps }
+        entry = String(draft)
+    }
 }
 
 struct XDRSettingsView: View {
@@ -180,6 +275,7 @@ struct XDRSettingsView: View {
                 }
 
                 Section(text("有线连接", "Wired Connection")) {
+                    WiredBitrateSettingsView(mbps: $values.wiredBitrateMbps, chinese: chinese)
                     Toggle(isOn: $values.wiredPortSettings.automatic) {
                         Text(text("自动匹配端口", "Match Port Automatically"))
                     }

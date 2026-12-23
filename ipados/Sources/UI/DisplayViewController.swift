@@ -315,6 +315,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
     private var customGestureRecognizers: [CustomGestureID: UITapGestureRecognizer] = [:]
     private var manuallyDisconnected = UserDefaults.standard.bool(forKey: "TetherXDR.manuallyDisconnected")
     private var connectionPreferences = ConnectionPreferences.load()
+    private var wiredBitrateMbps = TxdrWiredBitrate.load()
     private var wiredPortSettings = WiredPortSettings.load()
     private var wirelessContentSize: CGSize?
     private var activeDisplayTarget: TxdrDisplayTargetStatus?
@@ -362,6 +363,7 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        server.setWiredBitrate(wiredBitrateMbps)
         view.backgroundColor = .black
         UIApplication.shared.isIdleTimerDisabled = true
         metalTouchView.pencilCursorSettings = pencilCursorSettings
@@ -1076,7 +1078,8 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
                                        gameTouchClickEnabled: gameTouchClickEnabled,
                                        gameProfiles: gameProfiles,
                                        mouseMode: mouseModeSettings,
-                                       wiredPortSettings: wiredPortSettings)
+                                       wiredPortSettings: wiredPortSettings,
+                                       wiredBitrateMbps: wiredBitrateMbps)
         let form = XDRSettingsView(chinese: isChinese,
                                    keyboardNeedsHostUpdate: telemetry.connected && !hostSupportsVirtualKeyboard,
                                    mouseNeedsHostUpdate: telemetry.connected &&
@@ -1175,6 +1178,12 @@ final class DisplayViewController: UIViewController, UIGestureRecognizerDelegate
         if PCMAudioPreference.load(from: defaults) != values.lowLatencyPCMAudio {
             defaults.set(values.lowLatencyPCMAudio, forKey: PCMAudioPreference.key)
             server.setPCMAudioRequested(values.lowLatencyPCMAudio)
+        }
+        if wiredBitrateMbps != values.wiredBitrateMbps,
+           values.wiredBitrateMbps == 0 || TxdrWiredBitrate.range.contains(values.wiredBitrateMbps) {
+            wiredBitrateMbps = values.wiredBitrateMbps
+            TxdrWiredBitrate.save(wiredBitrateMbps)
+            server.setWiredBitrate(wiredBitrateMbps)
         }
         if wiredPortSettings != values.wiredPortSettings {
             wiredPortSettings = values.wiredPortSettings

@@ -264,6 +264,14 @@ final class GameControlsRenderingTests: XCTestCase {
         window.makeKeyAndVisible()
         try saveScreenshot(window, file: "MappingSettings.png")
         window.rootViewController = UIHostingController(rootView: NavigationStack {
+            Form {
+                Section("有线连接") {
+                    WiredBitrateSettingsView(mbps: .constant(5000), chinese: true)
+                }
+            }.navigationTitle("设置")
+        })
+        try saveScreenshot(window, file: "WiredBitrate.png")
+        window.rootViewController = UIHostingController(rootView: NavigationStack {
             Form { settings.inputSection }.navigationTitle("设置")
         })
         try saveScreenshot(window, file: "MobilePeripherals.png")

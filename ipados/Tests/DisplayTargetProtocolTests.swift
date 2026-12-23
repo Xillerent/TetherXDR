@@ -15,6 +15,35 @@ struct DisplayTargetProtocolTests {
         defaults.set(false, forKey: PCMAudioPreference.key)
         precondition(!PCMAudioPreference.load(from: defaults))
         precondition(TxdrPacketType.audioPreference.rawValue == 0x21)
+        precondition(TxdrPacketType.wiredBitrate.rawValue == 0x005A)
+        precondition(TxdrWiredBitrate.encode(-1) == nil && TxdrWiredBitrate.encode(5001) == nil)
+        precondition(TxdrWiredBitrate.encode(0) == Data([0, 0]))
+        precondition(TxdrWiredBitrate.encode(5000) == Data([0x88, 0x13]))
+        for value in [0, 1, 500, 501, 5000] {
+            precondition(TxdrWiredBitrate.decode(TxdrWiredBitrate.encode(value)!) == value)
+        }
+        precondition(TxdrWiredBitrate.decode(Data([1])) == nil)
+        precondition(TxdrWiredBitrate.decode(Data([0x89, 0x13])) == nil)
+        precondition(TxdrWiredBitrate.decode(Data([0, 0, 0])) == nil)
+        precondition(!TxdrWiredBitrate.requiresConfirmation(from: 0, to: 500))
+        precondition(TxdrWiredBitrate.requiresConfirmation(from: 500, to: 501))
+        precondition(!TxdrWiredBitrate.requiresConfirmation(from: 5000, to: 4999))
+        precondition(!TxdrWiredBitrate.requiresConfirmation(from: 501, to: 501))
+        precondition(!TxdrWiredBitrate.requiresConfirmation(from: 5000, to: 0))
+        precondition(TxdrHelloAck(data: Data(repeating: 0, count: TxdrProtocol.helloAckSize),
+                                  headerFlags: 0x8000_0000)?.supportsWiredBitrate == true)
+        precondition(TxdrHelloAck(data: Data(repeating: 0, count: TxdrProtocol.helloAckSize),
+                                  headerFlags: 0x7FFF_FFFF)?.supportsWiredBitrate == false)
+        let wiredDefaultsName = "TetherXDR.tests.wired." + UUID().uuidString
+        let wiredDefaults = UserDefaults(suiteName: wiredDefaultsName)!
+        defer { wiredDefaults.removePersistentDomain(forName: wiredDefaultsName) }
+        precondition(TxdrWiredBitrate.load(from: wiredDefaults) == 0)
+        TxdrWiredBitrate.save(5000, to: wiredDefaults)
+        precondition(TxdrWiredBitrate.load(from: wiredDefaults) == 5000)
+        TxdrWiredBitrate.save(5001, to: wiredDefaults)
+        precondition(TxdrWiredBitrate.load(from: wiredDefaults) == 5000)
+        TxdrWiredBitrate.save(0, to: wiredDefaults)
+        precondition(TxdrWiredBitrate.load(from: wiredDefaults) == 0)
         precondition(PCMAudioPreference.decode(Data()) == nil)
         precondition(PCMAudioPreference.decode(Data([2])) == nil)
         precondition(PCMAudioPreference.decode(Data([1, 0])) == nil)

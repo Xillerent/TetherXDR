@@ -164,7 +164,7 @@ struct XDRConnectionView: View {
                         if preferences.profile.custom {
                             Slider(value: Binding(get: { Double(preferences.profile.customMbps) },
                                                   set: { preferences.profile.customMbps = Int($0) }),
-                                   in: 3...80, step: 1) { Text(text("目标视频码率", "Target video bitrate")) }
+                                   in: Double(ConnectionPreferences.wirelessBitrateRange.lowerBound)...Double(ConnectionPreferences.wirelessBitrateRange.upperBound), step: 1) { Text(text("目标视频码率", "Target video bitrate")) }
                         }
                         LabeledContent(text("目标视频码率", "Target video bitrate"), value: "\(preferences.profile.bitrate) Mbps")
                     } header: {

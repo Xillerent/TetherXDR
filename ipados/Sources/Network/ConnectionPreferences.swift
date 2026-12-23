@@ -52,7 +52,8 @@ struct WirelessPairingDetails {
 }
 
 struct ConnectionPreferences {
-    static let webRTCBitrateRange = 1...40
+    static let webRTCBitrateRange = 1...200
+    static let wirelessBitrateRange = 3...200
     private struct TurnCredentials: Codable {
         var username: String
         var password: String
@@ -147,7 +148,7 @@ struct ConnectionPreferences {
         let fps = d.integer(forKey: "TetherXDR.remote.fps")
         prefs.profile.fps = [30, 60, 90, 120].contains(fps) ? fps : 60
         prefs.profile.custom = d.bool(forKey: "TetherXDR.remote.custom")
-        prefs.profile.customMbps = min(80, max(3, d.object(forKey: "TetherXDR.remote.mbps") as? Int ?? 10))
+        prefs.profile.customMbps = min(Self.wirelessBitrateRange.upperBound, max(Self.wirelessBitrateRange.lowerBound, d.object(forKey: "TetherXDR.remote.mbps") as? Int ?? 10))
         return prefs
     }
 

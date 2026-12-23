@@ -52,6 +52,7 @@ enum class PacketType : uint16_t {
     WirelessProfile = 0x0056, // Paired iPad -> Host, WirelessProfilePayload
     WirelessPairingReq = 0x0057, // USB only, empty
     WirelessPairingInfo = 0x0058, // USB only, WirelessPairingInfoPayload
+    WiredBitrate = 0x005A, // iPad -> host, only on negotiated wired sessions
     DesktopCapturePaused = 0x0059, // Host -> Client, one byte: 1 paused, 0 restored
     DisplayState  = 0x0050, // Host -> Client active/sleep/idle-OLED state
     LinkDiagnostics = 0x0051, // Optional v1 extension; older peers may ignore
@@ -110,6 +111,7 @@ static constexpr uint8_t kHelloAckFlagMouse = 1u << 4;
 static constexpr uint8_t kHelloAckFlagMouseButtonOnly = 1u << 5; // InputMouse accepts NaN/NaN coordinates to preserve cursor position
 static constexpr uint8_t kHelloAckFlagPcmPreference = 1u << 6; // Host accepts live audio opt-in. Legacy clients never opt in.
 static constexpr uint8_t kHelloAckFlagMouseSideButtons = 1u << 7;
+static constexpr uint32_t kHelloAckHeaderFlagWiredBitrate = 1u << 31;
 static constexpr uint32_t kHelloAckHeaderFlagMouseRelative = 1u << 0;
 static constexpr uint32_t kHelloAckHeaderFlagMouseRecenter = 1u << 2;
 static constexpr uint32_t kHelloAckHeaderFlagCursorPresentation = 1u << 3;
@@ -225,7 +227,7 @@ struct WebRtcQualityPayload {
     uint16_t height;
     uint16_t fps;
     uint16_t color_quality; // Optional. 0 = balanced, 1 = detail, 2 = max detail.
-    uint16_t target_bitrate_mbps; // Optional. 0 = automatic, 1...40 = manual.
+    uint16_t target_bitrate_mbps; // Optional. 0 = automatic, 1...200 = manual.
 };
 static_assert(sizeof(WebRtcQualityPayload) == 10, "WebRtcQualityPayload must be 10 bytes");
 
@@ -286,6 +288,12 @@ struct InputTextResultPayload {
 };
 static_assert(sizeof(InputTextResultPayload) == 9);
 
+struct WiredBitratePayload {
+    uint16_t mbps; // Little-endian. Zero releases the session override.
+};
+static_assert(sizeof(WiredBitratePayload) == 2);
+constexpr bool IsValidWiredBitrate(WiredBitratePayload request) { return request.mbps <= 5000; }
+
 struct WirelessProfilePayload {
     uint16_t width = 1920;
     uint16_t height = 1080;
@@ -312,7 +320,7 @@ constexpr bool IsValidWirelessProfile(const WirelessProfilePayload& profile) {
                                  (profile.width % 2) == 0 && (profile.height % 2) == 0;
     const bool validSize = fixedSize || boundedEvenSize;
     const bool validFps = profile.fps == 30 || profile.fps == 60 || profile.fps == 90 || profile.fps == 120;
-    return validSize && validFps && profile.bitrate_mbps >= 3 && profile.bitrate_mbps <= 80;
+    return validSize && validFps && profile.bitrate_mbps >= 3 && profile.bitrate_mbps <= 200;
 }
 
 struct HostDisconnectAckPayload {

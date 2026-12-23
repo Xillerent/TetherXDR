@@ -26,7 +26,7 @@ permissions:
 
 jobs:
   build-ipados-ipa:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -278,4 +278,4 @@ jobs:
             ${{ runner.temp }}/USBFiles.png
             ${{ runner.temp }}/WiredBitrate.png
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 7\n
